@@ -1,9 +1,12 @@
-import { decodeEventLog, encodePacked, formatUnits, parseAbi, parseAbiItem } from 'viem';
+import {
+  BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError,
+  decodeEventLog, encodePacked, formatUnits, parseAbi, parseAbiItem, zeroAddress,
+} from 'viem';
 import type { Address, Hex, Log, TransactionReceipt } from 'viem';
 import { log } from './log.js';
 import { DiscoveryError } from './rpc.js';
 import type { Rpc } from './rpc.js';
-import { caseFile, isCase, mergeCases, readJson, writeJson } from './storage.js';
+import { caseFile, caseKey, isCase, mergeCases, readJson, writeJson } from './storage.js';
 import type { Case, CaseRow, Protocol } from './types.js';
 
 // BSC deployments supplied in Task 2. Oracle and market addresses come from the contracts.
@@ -26,6 +29,10 @@ const abi = parseAbi([
   'function oracle() view returns (address)',
   'function getUnderlyingPrice(address market) view returns (uint256)',
   'function getAccountLiquidity(address borrower) view returns (uint256 errorCode, uint256 liquidity, uint256 shortfall)',
+  'function liquidatorContract() view returns (address)',
+  'function liquidationIncentiveMantissa() view returns (uint256)',
+  'function getEffectiveLiquidationIncentive(address borrower, address vTokenCollateral) view returns (uint256)',
+  'function treasuryPercentMantissa() view returns (uint256)',
   'function closeFactorMantissa() view returns (uint256)',
   'function borrowBalanceStored(address borrower) view returns (uint256)',
   'function exchangeRateStored() view returns (uint256)',
@@ -79,6 +86,39 @@ export function decodeLiquidation(protocol: Protocol, entry: Log, emitters: Read
 
 export function capRepay(actualRepay: bigint, limit: bigint): bigint {
   return actualRepay < limit ? actualRepay : limit;
+}
+
+export function aaveCloseFactorLimit({
+  healthFactor, reserveDebt, totalDebtBase, debtPrice, debtUnit, collateralBase,
+}: {
+  healthFactor: bigint;
+  reserveDebt: bigint;
+  totalDebtBase: bigint;
+  debtPrice: bigint;
+  debtUnit: bigint;
+  collateralBase: bigint;
+}): bigint {
+  const minimumBase = 2_000n * 10n ** 8n;
+  if (healthFactor <= 95n * mantissa / 100n
+    || reserveDebt * debtPrice / debtUnit < minimumBase
+    || collateralBase < minimumBase) {
+    return reserveDebt;
+  }
+  // Aave's percentage math rounds half up in base currency.
+  const halfTotalDebtBase = (totalDebtBase + 1n) / 2n;
+  return capRepay(reserveDebt, halfTotalDebtBase * debtUnit / debtPrice);
+}
+
+export function venusSeizeForQuote(
+  seized: bigint, repayAmount: bigint, actualRepay: bigint, liquidator: Address,
+  incentive: bigint, treasuryPercent: bigint,
+): bigint {
+  if (actualRepay === 0n) return 0n;
+  if (liquidator.toLowerCase() !== zeroAddress) {
+    const bonus = seized * (incentive - mantissa) / incentive;
+    seized -= bonus * treasuryPercent / mantissa;
+  }
+  return seized * repayAmount / actualRepay;
 }
 
 export function* candidatePaths(collateral: Address, debt: Address): Generator<Hex> {
@@ -137,24 +177,18 @@ export async function buildCase(
   let repayAmount: bigint;
   let repayUsd: number;
   let eligible: boolean;
+  function shouldFilter(repayUsd: number): boolean {
+    if (!filterByUsd || !(repayUsd < 500 || repayUsd > 50_000)) return false;
+    log('filter_case', { protocol, txHash: event.txHash, repayUsd }, true);
+    return true;
+  }
+
   if (protocol === 'venus') {
     const oracle = await rpc.readContract({ ...at, address: comptroller, functionName: 'oracle' });
     const price = await rpc.readContract({ ...at, address: oracle, functionName: 'getUnderlyingPrice', args: [debtMarket] });
     // Underlying atomic units and the oracle's scaling multiply to 36 decimals.
     repayUsd = Number(formatUnits(actualRepay * price, 36));
-  } else {
-    const provider = await rpc.readContract({ ...at, address: aavePool, functionName: 'ADDRESSES_PROVIDER' });
-    const oracle = await rpc.readContract({ ...at, address: provider, functionName: 'getPriceOracle' });
-    const price = await rpc.readContract({ ...at, address: oracle, functionName: 'getAssetPrice', args: [debt] });
-    const decimals = await rpc.readContract({ ...at, address: debt, functionName: 'decimals' });
-    repayUsd = Number(formatUnits(actualRepay * price, decimals + 8));
-  }
-  if (filterByUsd && (repayUsd < 500 || repayUsd > 50_000)) {
-    log('filter_case', { protocol, txHash: event.txHash, repayUsd }, true);
-    return;
-  }
-
-  if (protocol === 'venus') {
+    if (shouldFilter(repayUsd)) return;
     const [error, , shortfall] = await rpc.readContract({ ...at, address: comptroller, functionName: 'getAccountLiquidity', args: [borrower] });
     if (error !== 0n) throw new DiscoveryError('Venus getAccountLiquidity returned a nonzero error code');
     eligible = shortfall > 0n;
@@ -165,15 +199,49 @@ export async function buildCase(
     collateral = await underlying(rpc, collateralMarket, blockNumber);
     if (debt.toLowerCase() !== collateral.toLowerCase()) {
       const exchangeRate = await rpc.readContract({ ...at, address: collateralMarket, functionName: 'exchangeRateStored' });
-      collateralAmount = collateralAmount * exchangeRate / mantissa;
+      const liquidator = await rpc.readContract({ ...at, address: comptroller, functionName: 'liquidatorContract' });
+      let incentive = mantissa;
+      let treasuryPercent = 0n;
+      if (liquidator.toLowerCase() !== zeroAddress) {
+        try {
+          incentive = await rpc.readContract({ ...at, address: comptroller, functionName: 'liquidationIncentiveMantissa' });
+        } catch (error) {
+          const reverted = error instanceof BaseError && error.walk(cause =>
+            cause instanceof ContractFunctionRevertedError || cause instanceof ContractFunctionZeroDataError);
+          if (!(reverted instanceof ContractFunctionRevertedError || reverted instanceof ContractFunctionZeroDataError)) throw error;
+          incentive = await rpc.readContract({
+            ...at, address: comptroller, functionName: 'getEffectiveLiquidationIncentive', args: [borrower, collateralMarket],
+          });
+        }
+        treasuryPercent = await rpc.readContract({ ...at, address: liquidator, functionName: 'treasuryPercentMantissa' });
+      }
+      const seizeForQuote = venusSeizeForQuote(collateralAmount, repayAmount, actualRepay, liquidator, incentive, treasuryPercent);
+      collateralAmount = seizeForQuote * exchangeRate / mantissa;
     }
   } else {
-    const account = await rpc.readContract({ ...at, address: aavePool, functionName: 'getUserAccountData', args: [borrower] });
-    eligible = account[5] < mantissa;
     const provider = await rpc.readContract({ ...at, address: aavePool, functionName: 'ADDRESSES_PROVIDER' });
+    const oracle = await rpc.readContract({ ...at, address: provider, functionName: 'getPriceOracle' });
+    const debtPrice = await rpc.readContract({ ...at, address: oracle, functionName: 'getAssetPrice', args: [debt] });
+    const debtDecimals = await rpc.readContract({ ...at, address: debt, functionName: 'decimals' });
+    repayUsd = Number(formatUnits(actualRepay * debtPrice, debtDecimals + 8));
+    if (shouldFilter(repayUsd)) return;
+
+    const [, totalDebtBase, , , , healthFactor] = await rpc.readContract({
+      ...at, address: aavePool, functionName: 'getUserAccountData', args: [borrower],
+    });
+    eligible = healthFactor < mantissa;
     const dataProvider = await rpc.readContract({ ...at, address: provider, functionName: 'getPoolDataProvider' });
     const [, stableDebt, variableDebt] = await rpc.readContract({ ...at, address: dataProvider, functionName: 'getUserReserveData', args: [debt, borrower] });
-    repayAmount = capRepay(actualRepay, stableDebt + variableDebt);
+    const [collateralBalance] = await rpc.readContract({
+      ...at, address: dataProvider, functionName: 'getUserReserveData', args: [collateral, borrower],
+    });
+    const collateralPrice = await rpc.readContract({ ...at, address: oracle, functionName: 'getAssetPrice', args: [collateral] });
+    const collateralDecimals = await rpc.readContract({ ...at, address: collateral, functionName: 'decimals' });
+    repayAmount = capRepay(actualRepay, aaveCloseFactorLimit({
+      healthFactor, reserveDebt: stableDebt + variableDebt, totalDebtBase, debtPrice,
+      debtUnit: 10n ** BigInt(debtDecimals),
+      collateralBase: collateralBalance * collateralPrice / 10n ** BigInt(collateralDecimals),
+    }));
   }
   receipt ??= await rpc.getTransactionReceipt({ hash: event.txHash });
   const path = await bestPath(rpc, collateral, debt, collateralAmount, blockNumber);
@@ -185,9 +253,29 @@ export async function buildCase(
   };
 }
 
-export async function enrich(rpc: Rpc, protocol: Protocol): Promise<void> {
+export async function enrich(rpc: Rpc, protocol: Protocol, refresh = false): Promise<void> {
   const file = caseFile(protocol);
-  const { cases } = readJson<{ cases: CaseRow[] }>(file, { cases: [] });
+  const data = readJson<{ cases: CaseRow[] }>(file, { cases: [] });
+  const { cases } = data;
+  if (refresh) {
+    for (const [index, row] of cases.entries()) {
+      if (!isCase(row)) continue;
+      const receipt = await rpc.getTransactionReceipt({ hash: row.txHash });
+      const emitters = new Set([protocol === 'aave' ? aavePool : row.debtMarket.toLowerCase()]);
+      const key = caseKey(row);
+      const matches = receipt.logs
+        .map(entry => decodeLiquidation(protocol, entry, emitters))
+        .filter((event): event is Liquidation => event !== undefined && caseKey(event) === key);
+      if (matches.length !== 1) {
+        throw new DiscoveryError(`Expected one matching liquidation in ${row.txHash}, found ${matches.length}`);
+      }
+      const refreshed = await buildCase(rpc, protocol, row.source, matches[0], receipt);
+      if (!refreshed) throw new DiscoveryError('Could not refresh liquidation case');
+      cases[index] = { ...row, ...refreshed };
+    }
+    if (cases.some(isCase)) writeJson(file, data);
+    return;
+  }
   if (cases.every(isCase)) return;
   const emitters = new Set((await marketAddresses(rpc, protocol)).map(address => address.toLowerCase()));
   for (let index = 0; index < cases.length; index++) {
