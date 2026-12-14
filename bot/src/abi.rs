@@ -12,8 +12,8 @@ pub const DUMMY_OWNER: Address = address!("0x00000000000000000000000000000000000
 pub const DUMMY_RECEIVER: Address = address!("0x000000000000000000000000000000000000bEEF");
 pub const SIM_ADDRESS: Address = address!("0x000000000000000000000000000000000000c0DE");
 
-const AAVE_POOL: Address = address!("0x6807dc923806fE8Fd134338EABCA509979a7e0cB");
-const COMPTROLLER: Address = address!("0xfD36E2c2a6789Db23113685031d7F16329158384");
+pub(crate) const AAVE_POOL: Address = address!("0x6807dc923806fE8Fd134338EABCA509979a7e0cB");
+pub(crate) const COMPTROLLER: Address = address!("0xfD36E2c2a6789Db23113685031d7F16329158384");
 const VBNB: Address = address!("0xA07c5b74C9B40447a954e1466938b865b6BBea36");
 const WBNB: Address = address!("0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c");
 const SWAP_ROUTER: Address = address!("0x1b81D678ffb9C0263b24A97847620C99d213eB14");
@@ -137,4 +137,70 @@ pub async fn runtime_code(rpc: &Rpc, artifact: &Path, ctor_args: Bytes) -> Resul
         .context("invalid runtime bytecode")?;
     ensure!(!code.is_empty(), "empty runtime bytecode");
     Ok(code)
+}
+
+sol! {
+    interface VenusComptroller {
+        function getAllMarkets() external view returns (address[]);
+        function getAssetsIn(address borrower) external view returns (address[]);
+        function oracle() external view returns (address);
+        function getAccountLiquidity(address borrower) external view returns (uint256 error, uint256 liquidity, uint256 shortfall);
+        function mintedVAIs(address borrower) external view returns (uint256);
+        function vaiController() external view returns (address);
+    }
+    interface VToken {
+        event Borrow(address borrower, uint256 borrowAmount, uint256 accountBorrows, uint256 totalBorrows);
+        function getAccountSnapshot(address borrower) external view returns (uint256 error, uint256 balance, uint256 debt, uint256 exchangeRate);
+    }
+    interface VaiController {
+        function getVAIAddress() external view returns (address);
+    }
+    interface VenusOracle {
+        function getUnderlyingPrice(address vToken) external view returns (uint256);
+    }
+    interface AavePool {
+        event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode);
+        function ADDRESSES_PROVIDER() external view returns (address);
+        function getUserConfiguration(address user) external view returns (uint256);
+        function getReservesList() external view returns (address[]);
+        function getReserveAddressById(uint16 id) external view returns (address);
+        function getUserAccountData(address user) external view returns (
+            uint256 totalCollateralBase, uint256 totalDebtBase, uint256 availableBorrowsBase,
+            uint256 currentLiquidationThreshold, uint256 ltv, uint256 healthFactor
+        );
+    }
+    interface AaveAddressesProvider {
+        function getPoolDataProvider() external view returns (address);
+        function getPriceOracle() external view returns (address);
+    }
+    interface AaveDataProvider {
+        function getUserReserveData(address asset, address user) external view returns (
+            uint256 currentATokenBalance, uint256 currentStableDebt, uint256 currentVariableDebt,
+            uint256 principalStableDebt, uint256 scaledVariableDebt, uint256 stableBorrowRate,
+            uint256 liquidityRate, uint40 stableRateLastUpdated, bool usageAsCollateralEnabled
+        );
+    }
+    interface AaveOracle {
+        function getAssetPrice(address asset) external view returns (uint256);
+    }
+    interface TokenMetadata {
+        function decimals() external view returns (uint8);
+    }
+}
+
+pub(crate) async fn read<C: SolCall>(
+    rpc: &Rpc,
+    address: Address,
+    block: u64,
+    call: C,
+) -> Result<C::Return> {
+    let reply = rpc
+        .call(
+            "eth_call",
+            json!([{"to": address, "data": Bytes::from(call.abi_encode())}, format!("{block:#x}")]),
+        )
+        .await
+        .with_context(|| C::SIGNATURE)?;
+    let bytes: Bytes = serde_json::from_value(reply).context("invalid eth_call result")?;
+    C::abi_decode_returns_validate(&bytes).with_context(|| C::SIGNATURE)
 }

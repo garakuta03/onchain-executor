@@ -15,7 +15,7 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Venus => "Venus",
             Self::Aave => "Aave",
@@ -316,6 +316,49 @@ impl Store {
         Ok(())
     }
 
+    pub fn borrowers(&self, protocol: Protocol) -> Result<Vec<Address>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT borrower FROM borrowers WHERE protocol = ?1 ORDER BY borrower")?;
+        let rows = stmt.query_map([protocol.as_str()], |row| row.get(0).map(Address::new))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn borrower_count(&self, protocol: Protocol) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM borrowers WHERE protocol = ?1",
+            [protocol.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(count.try_into()?)
+    }
+
+    pub(crate) fn save_borrowers(
+        &self,
+        protocol: Protocol,
+        borrowers: &[Address],
+        cursor: &str,
+        through: u64,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO borrowers (protocol, borrower) VALUES (?1, ?2)
+                 ON CONFLICT (protocol, borrower) DO NOTHING",
+            )?;
+            for borrower in borrowers {
+                insert.execute(params![protocol.as_str(), borrower.as_slice()])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO cursors (name, block) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET block = MAX(block, excluded.block)",
+            params![cursor, i64::try_from(through)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_cursor(&self, name: &str, block: u64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO cursors (name, block) VALUES (?1, ?2)
@@ -401,6 +444,9 @@ CREATE TABLE IF NOT EXISTS rtt (
 CREATE TABLE IF NOT EXISTS block_timings (
     block INTEGER NOT NULL, recv_delay_ms INTEGER NOT NULL, judge_ms INTEGER NOT NULL,
     trial_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS borrowers (
+    protocol TEXT NOT NULL, borrower BLOB NOT NULL, PRIMARY KEY (protocol, borrower)
 );
 CREATE TABLE IF NOT EXISTS cursors (name TEXT PRIMARY KEY NOT NULL, block INTEGER NOT NULL);
 COMMIT;

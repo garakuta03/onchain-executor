@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use bot::{
     abi::Contracts,
+    borrowers,
     config::{Config, PUBLIC_RPC_NAMES, PUBLIC_RPC_URLS, WS_URL},
     log::Logger,
     rpc::{Head, Rpc, subscribe},
+    store::{Protocol, Store},
 };
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
@@ -23,6 +25,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Build or resume the Venus and Aave borrower lists.
+    Backfill,
     /// Check the environment for BSC dry-run monitoring.
     Doctor {
         /// Monitor block subscriptions and log queries continuously.
@@ -33,14 +37,16 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let Cli {
-        command: Command::Doctor { soak: run_soak },
-    } = Cli::parse();
+    let Cli { command } = Cli::parse();
     let config = Config::load()?;
     let logger = Logger::new(
         &config.log_dir,
         config.archive_rpc_url.iter().cloned().collect(),
     );
+    let run_soak = match command {
+        Command::Backfill => return backfill(&config, &logger).await,
+        Command::Doctor { soak } => soak,
+    };
     let public = PUBLIC_RPC_NAMES
         .into_iter()
         .zip(PUBLIC_RPC_URLS.map(|url| Rpc::public(vec![url.to_owned()], logger.clone())))
@@ -50,6 +56,47 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     doctor(&config, &logger, &public).await
+}
+
+async fn backfill(config: &Config, logger: &Logger) -> Result<()> {
+    let url = config
+        .archive_rpc_url
+        .clone()
+        .context("BSC_ARCHIVE_RPC_URL is missing")?;
+    let rpc = Rpc::archive(url, logger.clone());
+    let result = async {
+        std::fs::create_dir_all(&config.state_dir)?;
+        let store = Store::open(config.state_dir.join("bot.sqlite"))?;
+        for (name, protocol) in [("Venus", Protocol::Venus), ("Aave", Protocol::Aave)] {
+            println!("Backfilling {name} borrowers");
+            let count = borrowers::backfill(&rpc, &store, protocol).await?;
+            println!("{name} unique borrowers {count}");
+            logger.log(
+                "backfill",
+                "protocol_complete",
+                json!({"protocol": name, "borrowers": count}),
+                None,
+            );
+        }
+        Ok(())
+    }
+    .await;
+    let usage = rpc.usage();
+    println!("Archive RPC calls by method");
+    for (method, count) in &usage {
+        println!("{method} {count}");
+    }
+    let error = result
+        .as_ref()
+        .err()
+        .map(|error: &anyhow::Error| format!("{error:#}"));
+    logger.log(
+        "backfill",
+        "complete",
+        json!({"rpc_calls": usage}),
+        error.as_deref(),
+    );
+    result
 }
 
 async fn doctor(config: &Config, logger: &Logger, public: &[(&str, Rpc)]) -> Result<()> {
