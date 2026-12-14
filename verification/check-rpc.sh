@@ -13,11 +13,12 @@ CHUNK="${CHUNK:-100}"
 mkdir -p verification/logs
 failed=0
 
-report() { # action ok(true|false) error
-  local err="${3//$BSC_ARCHIVE_RPC_URL/<rpc>}"
-  err=$(printf '%s' "$err" | sed -E 's#(https?|wss?)://[^ "\)]+#<url>#g' | tr -d '\\"' | tr '\n\t' '  ' | cut -c1-200)
-  printf '{"ts":"%s","actor":"check-rpc","action":"%s","input":{},"ok":%s,"error":"%s"}\n' \
-    "$(date -u +%FT%TZ)" "$1" "$2" "$err" >> verification/logs/check-rpc.jsonl
+report() { # action ok(true|false) error input(JSON。URL は含めない)
+  local err="${3//"$BSC_ARCHIVE_RPC_URL"/<rpc>}"
+  local input="${4:-{\}}"
+  err=$(printf '%s' "$err" | sed -E 's#(https?|wss?)://[^ "\)]+#<url>#g' | tr -d '\\"' | tr '\n\t\r' '   ' | tr -d '\000-\037' | cut -c1-200)
+  printf '{"ts":"%s","actor":"check-rpc","action":"%s","input":%s,"ok":%s,"error":"%s"}\n' \
+    "$(date -u +%FT%TZ)" "$1" "$input" "$2" "$err" >> verification/logs/check-rpc.jsonl
   if [ "$2" = true ]; then echo "OK: $1"; else echo "NG: $1 $err"; failed=1; fi
 }
 
@@ -27,16 +28,19 @@ if head=$(cast block-number 2>&1) && [[ "$head" =~ ^[0-9]+$ ]]; then
   report block-number true ""
   old=$((head - 2000000))
   if out=$(cast call "$COMPTROLLER" "getAllMarkets()(address[])" --block "$old" 2>&1); then
-    report archive-eth-call true ""; else report archive-eth-call false "$out"; fi
+    ok=true; err=""; else ok=false; err="$out"; fi
+  report archive-eth-call "$ok" "$err" "{\"to\":\"$COMPTROLLER\",\"method\":\"getAllMarkets\",\"block\":$old}"
   if out=$(cast logs --address "$AAVE_POOL" --from-block "$old" --to-block "$((old + CHUNK - 1))" --json 2>&1) \
      && [[ "$out" == *blockNumber* ]]; then
-    report old-logs true ""; else report old-logs false "空または失敗: $out"; fi
+    ok=true; err=""; else ok=false; err="空または失敗: $out"; fi
+  report old-logs "$ok" "$err" "{\"address\":\"$AAVE_POOL\",\"fromBlock\":$old,\"toBlock\":$((old + CHUNK - 1))}"
 else
   report block-number false "$head"
 fi
 
 while read -r name addr; do
-  if out=$(cast code "$addr" 2>&1) && [[ "$out" == 0x?* ]]; then report "code-$name" true ""; else report "code-$name" false "$out"; fi
+  if out=$(cast code "$addr" 2>&1) && [[ "$out" == 0x?* ]]; then ok=true; err=""; else ok=false; err="$out"; fi
+  report "code-$name" "$ok" "$err" "{\"address\":\"$addr\"}"
 done <<LIST
 AaveV3Pool $AAVE_POOL
 VenusComptroller $COMPTROLLER
