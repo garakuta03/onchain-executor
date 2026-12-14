@@ -82,6 +82,8 @@ async fn backfill(config: &Config, logger: &Logger) -> Result<()> {
     }
     .await;
     let usage = rpc.usage();
+    let empty_chunks = rpc.empty_log_chunks();
+    println!("Zero-event chunks {empty_chunks}");
     println!("Archive RPC calls by method");
     for (method, count) in &usage {
         println!("{method} {count}");
@@ -93,7 +95,7 @@ async fn backfill(config: &Config, logger: &Logger) -> Result<()> {
     logger.log(
         "backfill",
         "complete",
-        json!({"rpc_calls": usage}),
+        json!({"rpc_calls": usage, "zero_event_chunks": empty_chunks}),
         error.as_deref(),
     );
     result

@@ -110,15 +110,10 @@ async fn backfill_resumes_after_interruption() {
     let store = Store::open(&path).unwrap();
     assert_eq!(backfill(&rpc, &store, Protocol::Aave).await.unwrap(), 1);
     assert_eq!(store.borrowers(Protocol::Aave).unwrap(), [ON_BEHALF]);
-    assert_eq!(store.cursor("borrowers:aave").unwrap(), Some(100_001));
+    assert_eq!(store.cursor("borrowers:aave").unwrap(), Some(99_981));
     assert_eq!(
         *calls.lock().unwrap(),
-        [
-            (1, 50_000),
-            (50_001, 100_000),
-            (50_001, 100_000),
-            (100_001, 100_001)
-        ]
+        [(1, 50_000), (50_001, 99_981), (50_001, 99_981)]
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
@@ -161,4 +156,119 @@ fn stale_checkpoint_keeps_cursor_and_deduplicates_by_protocol() {
     assert_eq!(store.borrowers(Protocol::Aave).unwrap(), [ON_BEHALF, USER]);
     assert_eq!(store.borrower_count(Protocol::Aave).unwrap(), 2);
     assert_eq!(store.borrowers(Protocol::Venus).unwrap(), [ON_BEHALF]);
+}
+
+#[tokio::test]
+async fn splits_result_caps_and_repeated_transport_but_stops_on_rate() {
+    let dir = std::env::temp_dir().join(format!("bot-split-{}", std::process::id()));
+    let rpc = Rpc::public(vec![], crate::log::Logger::new(&dir, vec![]));
+    let scan = Scan::new(&rpc, Protocol::Aave, 20).await.unwrap();
+    for (kind, attempt_count) in [
+        (RpcError::Range, 1),
+        (RpcError::Transport, 4),
+        (RpcError::Rate, 4),
+    ] {
+        let mut calls = Vec::new();
+        let result = scan
+            .borrow_logs_with(1, 20, async |from, to| {
+                calls.push((from, to));
+                if (from, to) == (1, 20) {
+                    return Err(match kind {
+                        RpcError::Range => RpcError::Range,
+                        RpcError::Transport => RpcError::Transport,
+                        _ => RpcError::Rate,
+                    });
+                }
+                let mut log = borrow_log();
+                log.block_number = Some(from);
+                Ok(json!([log]))
+            })
+            .await;
+        let mut expected = vec![(1, 20); attempt_count];
+        if kind == RpcError::Rate {
+            assert_eq!(
+                result.unwrap_err().downcast::<RpcError>().unwrap(),
+                RpcError::Rate
+            );
+        } else {
+            expected.extend([(1, 10), (11, 20)]);
+            assert_eq!(result.unwrap(), [ON_BEHALF, ON_BEHALF]);
+        }
+        assert_eq!(calls, expected);
+    }
+}
+
+#[tokio::test]
+async fn empty_split_chunks_are_counted_and_logged() {
+    let dir = std::env::temp_dir().join(format!("bot-empty-split-{}", std::process::id()));
+    let rpc = Rpc::public(vec![], crate::log::Logger::new(&dir, vec![]));
+    let scan = Scan::new(&rpc, Protocol::Aave, 20).await.unwrap();
+    let result = scan
+        .borrow_logs_with(1, 20, async |from, to| {
+            if (from, to) == (1, 20) {
+                return Err(RpcError::Range);
+            }
+            if from == 1 {
+                return Ok(json!([]));
+            }
+            let mut log = borrow_log();
+            log.block_number = Some(from);
+            Ok(json!([log]))
+        })
+        .await
+        .unwrap();
+    assert_eq!(result, [ON_BEHALF]);
+    assert_eq!(rpc.empty_log_chunks(), 1);
+    let file = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .unwrap();
+    let entry: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(entry["action"], "zero_event_chunk");
+    assert_eq!(
+        entry["input"],
+        json!({"protocol":"Aave", "from_block":1, "to_block":10})
+    );
+    assert_eq!(entry["ok"], true);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backfill_target_leaves_twenty_blocks_and_accepts_stale_heads() {
+    assert_eq!(backfill_target(120, None), Some(100));
+    assert_eq!(backfill_target(120, Some(99)), Some(100));
+    assert_eq!(backfill_target(120, Some(100)), None);
+    assert_eq!(backfill_target(119, Some(121)), None);
+    assert_eq!(backfill_target(19, None), None);
+}
+
+#[tokio::test]
+async fn catch_up_replays_fifty_blocks_and_deduplicates() {
+    let (rpc, server) = fake_rpc("overlap", |request| {
+        logs_request(&request, |from, to| {
+            assert_eq!((from, to), (51, 110));
+            let mut duplicate = borrow_log();
+            duplicate.block_number = Some(51);
+            let mut late = borrow_log();
+            let mut event = AavePool::Borrow::decode_log_validate(&late.inner)
+                .unwrap()
+                .data;
+            event.onBehalfOf = USER;
+            late.inner.data = event.encode_log_data();
+            late.block_number = Some(99);
+            json!({"result":[duplicate, late]})
+        })
+    })
+    .await;
+    let store = Store::open(":memory:").unwrap();
+    let cursor = cursor_name(Protocol::Aave);
+    store
+        .save_borrowers(Protocol::Aave, &[ON_BEHALF], cursor, 100)
+        .unwrap();
+    catch_up(&rpc, &store, Protocol::Aave, 110).await.unwrap();
+    assert_eq!(store.borrowers(Protocol::Aave).unwrap(), [ON_BEHALF, USER]);
+    assert_eq!(store.cursor(cursor).unwrap(), Some(110));
+    server.abort();
 }

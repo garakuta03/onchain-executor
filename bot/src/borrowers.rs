@@ -10,6 +10,7 @@ use alloy::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 mod accounts;
 pub use accounts::{Account, Position, load_accounts};
@@ -19,6 +20,9 @@ mod tests;
 
 const CHUNK: u64 = 50_000;
 const CANARY_BLOCKS: u64 = 1_000_000;
+const BACKFILL_HEAD_DELAY: u64 = 20;
+const CATCH_UP_OVERLAP: u64 = 50;
+const RETRY_DELAYS_MS: [u64; 3] = [200, 400, 800];
 
 pub fn ranges(from: u64, to: u64, chunk: u64) -> Vec<(u64, u64)> {
     assert!(chunk > 0, "chunk must be positive");
@@ -124,11 +128,8 @@ impl<'a> Scan<'a> {
     }
 
     async fn borrow_logs(&self, from: u64, to: u64) -> Result<Vec<Address>> {
-        let mut pending = vec![(from, to)];
-        let mut borrowers = Vec::new();
-        while let Some((from, to)) = pending.pop() {
-            let result = self
-                .rpc
+        self.borrow_logs_with(from, to, async |from, to| {
+            self.rpc
                 .call(
                     "eth_getLogs",
                     json!([{
@@ -136,9 +137,39 @@ impl<'a> Scan<'a> {
                         "fromBlock": format!("{from:#x}"), "toBlock": format!("{to:#x}"),
                     }]),
                 )
-                .await;
+                .await
+        })
+        .await
+    }
+
+    async fn borrow_logs_with(
+        &self,
+        from: u64,
+        to: u64,
+        mut fetch: impl AsyncFnMut(u64, u64) -> Result<Value, RpcError>,
+    ) -> Result<Vec<Address>> {
+        let mut pending = vec![(from, to)];
+        let mut borrowers = Vec::new();
+        while let Some((from, to)) = pending.pop() {
+            let mut retry_delays = RETRY_DELAYS_MS.into_iter();
+            let mut transport_failures = 0;
+            let result = loop {
+                let result = fetch(from, to).await;
+                transport_failures += usize::from(matches!(result, Err(RpcError::Transport)));
+                if matches!(result, Err(RpcError::Rate | RpcError::Transport))
+                    && let Some(ms) = retry_delays.next()
+                {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                } else {
+                    break result;
+                }
+            };
             let value = match result {
-                Err(RpcError::Range) if from < to => {
+                Err(error)
+                    if from < to
+                        && (error == RpcError::Range
+                            || (error == RpcError::Transport && transport_failures > 1)) =>
+                {
                     let mid = from + (to - from) / 2;
                     pending.extend([(mid + 1, to), (from, mid)]);
                     continue;
@@ -146,6 +177,10 @@ impl<'a> Scan<'a> {
                 result => result.with_context(|| format!("Borrow logs for blocks {from}–{to}"))?,
             };
             let logs: Vec<Log> = serde_json::from_value(value).context("invalid Borrow logs")?;
+            if logs.is_empty() {
+                self.rpc
+                    .record_empty_log_chunk(self.protocol.as_str(), from, to);
+            }
             for log in logs {
                 ensure!(
                     self.addresses.contains(&log.address())
@@ -203,17 +238,18 @@ impl<'a> Scan<'a> {
     }
 }
 
+fn backfill_target(head: u64, cursor: Option<u64>) -> Option<u64> {
+    head.checked_sub(BACKFILL_HEAD_DELAY)
+        .filter(|target| cursor.is_none_or(|cursor| cursor < *target))
+}
+
 /// Return the total number of unique borrowers stored for this protocol.
 pub async fn backfill(archive: &Rpc, store: &Store, protocol: Protocol) -> Result<usize> {
     let head = quantity(&archive.call("eth_blockNumber", json!([])).await?)?;
     let cursor = store.cursor(cursor_name(protocol))?;
-    if cursor.is_some_and(|cursor| cursor >= head) {
-        ensure!(
-            cursor == Some(head),
-            "archive head is behind the borrower cursor"
-        );
+    let Some(head) = backfill_target(head, cursor) else {
         return store.borrower_count(protocol);
-    }
+    };
     let scan = Scan::new(archive, protocol, head).await?;
     let through = match cursor {
         Some(cursor) => cursor,
@@ -244,10 +280,11 @@ pub async fn catch_up(rpc: &Rpc, store: &Store, protocol: Protocol, head: u64) -
     let through = store
         .cursor(cursor_name(protocol))?
         .context("borrowers need an archive backfill first")?;
-    if through < head {
+    if through <= head {
+        let from = through.saturating_sub(CATCH_UP_OVERLAP - 1);
         Scan::new(rpc, protocol, head)
             .await?
-            .scan(store, through + 1, head, false)
+            .scan(store, from, head, false)
             .await?;
     }
     Ok(())

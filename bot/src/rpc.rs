@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
@@ -60,6 +63,8 @@ pub struct Rpc {
     client: reqwest::Client,
     logger: Logger,
     usage: Mutex<BTreeMap<String, u64>>,
+    archive: bool,
+    empty_log_chunks: AtomicU64,
 }
 
 impl Rpc {
@@ -67,17 +72,43 @@ impl Rpc {
         Self {
             urls,
             client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("failed to initialize RPC HTTP client"),
             logger,
             usage: Mutex::new(BTreeMap::new()),
+            archive: false,
+            empty_log_chunks: AtomicU64::new(0),
         }
     }
 
     pub fn archive(url: String, logger: Logger) -> Self {
-        Self::public(vec![url], logger)
+        Self {
+            archive: true,
+            ..Self::public(vec![url], logger)
+        }
+    }
+
+    fn request_timeout(&self, method: &str) -> Duration {
+        Duration::from_secs(if self.archive && method == "eth_getLogs" {
+            30
+        } else {
+            10
+        })
+    }
+
+    pub(crate) fn record_empty_log_chunk(&self, protocol: &str, from: u64, to: u64) {
+        self.empty_log_chunks.fetch_add(1, Ordering::Relaxed);
+        self.logger.log(
+            "borrowers",
+            "zero_event_chunk",
+            json!({"protocol": protocol, "from_block": from, "to_block": to}),
+            None,
+        );
+    }
+
+    pub fn empty_log_chunks(&self) -> u64 {
+        self.empty_log_chunks.load(Ordering::Relaxed)
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -132,7 +163,7 @@ impl Rpc {
             .entry(method.to_owned())
             .or_default() += 1;
         let start = Instant::now();
-        let result = self.attempt(url, &request).await;
+        let result = self.attempt(url, method, &request).await;
         let elapsed = start.elapsed();
         if let Err(failure) = &result {
             input["http_status"] = json!(failure.http_status);
@@ -160,20 +191,29 @@ impl Rpc {
             .collect()
     }
 
-    async fn attempt(&self, url: &str, request: &Value) -> Result<Value, HttpFailure> {
+    async fn attempt(
+        &self,
+        url: &str,
+        method: &str,
+        request: &Value,
+    ) -> Result<Value, HttpFailure> {
         let response = self
             .client
             .post(url)
+            .timeout(self.request_timeout(method))
             .json(request)
             .send()
             .await
             .map_err(|error| HttpFailure::transport(None, error, &self.urls))?;
         let status = response.status().as_u16();
+        if status == 413 && method == "eth_getLogs" {
+            return decode_response(status, Value::Null, &self.urls, method);
+        }
         let body = response
             .json::<Value>()
             .await
             .map_err(|error| HttpFailure::transport(Some(status), error, &self.urls))?;
-        decode_response(status, body, &self.urls)
+        decode_response(status, body, &self.urls, method)
     }
 }
 
@@ -224,10 +264,23 @@ impl HttpFailure {
     }
 }
 
-fn decode_response(status: u16, mut body: Value, urls: &[String]) -> Result<Value, HttpFailure> {
+fn decode_response(
+    status: u16,
+    mut body: Value,
+    urls: &[String],
+    method: &str,
+) -> Result<Value, HttpFailure> {
+    if status == 413 && method == "eth_getLogs" {
+        return Err(HttpFailure {
+            error: RpcError::Range,
+            http_status: Some(status),
+            rpc_code: None,
+            message: "HTTP response size limit (413)".into(),
+        });
+    }
     let success = (200..300).contains(&status);
     if let Some(error) = body.get("error").filter(|error| error.is_object()) {
-        let category = match classify(error, urls) {
+        let category = match classify(error, urls, method) {
             _ if status == 429 => RpcError::Rate,
             RpcError::Other(_) if !success => RpcError::Transport,
             classified => classified,
@@ -263,7 +316,7 @@ fn decode_response(status: u16, mut body: Value, urls: &[String]) -> Result<Valu
     })
 }
 
-fn classify(error: &Value, urls: &[String]) -> RpcError {
+fn classify(error: &Value, urls: &[String], method: &str) -> RpcError {
     let code = error["code"].as_i64();
     let message = error["message"]
         .as_str()
@@ -289,13 +342,25 @@ fn classify(error: &Value, urls: &[String]) -> RpcError {
         RpcError::Rate
     } else if [
         "block range",
+        "blocks range",
         "query range",
+        "query returned more than",
+        "too many logs",
         "too many results",
         "response size",
+        "response limit",
+        "response too large",
+        "result size",
         "result limit",
+        "result too large",
+        "payload size",
+        "payload limit",
+        "payload too large",
     ]
     .iter()
     .any(|text| lower.contains(text))
+        || (lower.contains("limit exceeded")
+            && (method == "eth_getLogs" || lower.contains("logs") || lower.contains("blocks")))
     {
         RpcError::Range
     } else if code == Some(-32005) {
@@ -421,9 +486,9 @@ async fn ws_json(ws: &mut Socket, url: &str) -> Result<Value> {
                         &secrets,
                     );
                     return Err(
-                        anyhow::Error::new(classify(error, &secrets)).context(format!(
-                            "WebSocket JSON-RPC error (code {code:?}) {message}"
-                        )),
+                        anyhow::Error::new(classify(error, &secrets, "eth_subscribe")).context(
+                            format!("WebSocket JSON-RPC error (code {code:?}) {message}"),
+                        ),
                     );
                 }
                 return Ok(reply);
@@ -731,7 +796,7 @@ mod review_tests {
             (200, -32602, "block range extends beyond current head block"),
         ] {
             let body = json!({"error": {"code": code, "message": message}});
-            let failure = decode_response(status, body, &[url.into()]).unwrap_err();
+            let failure = decode_response(status, body, &[url.into()], "eth_getLogs").unwrap_err();
             assert_eq!(failure.error, RpcError::Lagging);
             assert_eq!(failure.http_status, Some(status));
             assert_eq!(failure.rpc_code, Some(code));
@@ -739,7 +804,9 @@ mod review_tests {
         }
         let body = json!({"error": {"code": -32602, "message": "block range too large"}});
         assert_eq!(
-            decode_response(200, body, &[]).unwrap_err().error,
+            decode_response(200, body, &[], "eth_getLogs")
+                .unwrap_err()
+                .error,
             RpcError::Range
         );
     }
@@ -815,5 +882,66 @@ mod review_tests {
             url,
         );
         assert!(error.to_string().contains("connection reset [redacted]"));
+    }
+}
+
+#[cfg(test)]
+mod get_logs_tests {
+    use super::*;
+
+    #[test]
+    fn result_caps_split_logs_and_rate_limits_take_priority() {
+        for message in [
+            "query returned more than 10000 results",
+            "Too many logs",
+            "limit exceeded",
+            "getLogs limit exceeded",
+            "response size exceeded",
+            "payload too large",
+        ] {
+            let body = json!({"error":{"code":-32005,"message":message}});
+            assert_eq!(
+                decode_response(200, body, &[], "eth_getLogs")
+                    .unwrap_err()
+                    .error,
+                RpcError::Range
+            );
+        }
+        let body = json!({"error":{"code":-32005,"message":"getLogs rate limit exceeded"}});
+        assert_eq!(
+            decode_response(200, body, &[], "eth_getLogs")
+                .unwrap_err()
+                .error,
+            RpcError::Rate
+        );
+        assert_eq!(
+            decode_response(413, Value::Null, &[], "eth_getLogs")
+                .unwrap_err()
+                .error,
+            RpcError::Range
+        );
+        let body = json!({"error":{"code":-32005,"message":"limit exceeded"}});
+        assert_eq!(
+            decode_response(200, body, &[], "eth_call")
+                .unwrap_err()
+                .error,
+            RpcError::Rate
+        );
+    }
+
+    #[test]
+    fn archive_get_logs_uses_a_thirty_second_timeout() {
+        let logger = Logger::new(std::path::Path::new("/tmp"), vec![]);
+        let archive = Rpc::archive("https://example.invalid".into(), logger.clone());
+        let public = Rpc::public(vec!["https://example.invalid".into()], logger);
+        assert_eq!(
+            archive.request_timeout("eth_getLogs"),
+            Duration::from_secs(30)
+        );
+        assert_eq!(archive.request_timeout("eth_call"), Duration::from_secs(10));
+        assert_eq!(
+            public.request_timeout("eth_getLogs"),
+            Duration::from_secs(10)
+        );
     }
 }
