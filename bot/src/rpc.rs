@@ -59,10 +59,13 @@ impl RpcError {
 impl std::error::Error for RpcError {}
 
 #[cfg(test)]
-type TestResponse = Box<dyn Fn(&Value) -> Value + Send + Sync>;
+type TestResponse =
+    Box<dyn Fn(Value) -> futures_util::future::BoxFuture<'static, Value> + Send + Sync>;
 
 pub struct Rpc {
     urls: Vec<String>,
+    pub(crate) multicall_metadata: crate::borrowers::multicall::MetadataCache,
+    pub(crate) multicall_slots: tokio::sync::Semaphore,
     #[cfg(test)]
     test_response: Option<TestResponse>,
     client: reqwest::Client,
@@ -76,6 +79,10 @@ impl Rpc {
     pub fn public(urls: Vec<String>, logger: Logger) -> Self {
         Self {
             urls,
+            multicall_metadata: Default::default(),
+            multicall_slots: tokio::sync::Semaphore::new(
+                crate::borrowers::multicall::MAX_CONCURRENT,
+            ),
             #[cfg(test)]
             test_response: None,
             client: reqwest::Client::builder()
@@ -94,8 +101,21 @@ impl Rpc {
         logger: Logger,
         response: impl Fn(&Value) -> Value + Send + Sync + 'static,
     ) -> Self {
+        Self::fake_async(logger, move |request| {
+            std::future::ready(response(&request))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake_async<F>(
+        logger: Logger,
+        response: impl Fn(Value) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Value> + Send + 'static,
+    {
         Self {
-            test_response: Some(Box::new(response)),
+            test_response: Some(Box::new(move |request| Box::pin(response(request)))),
             ..Self::public(vec!["fake".into()], logger)
         }
     }
@@ -117,6 +137,15 @@ impl Rpc {
 
     fn request_timeout(&self, method: &str) -> Duration {
         Duration::from_secs(if self.archive_heavy(method) { 60 } else { 10 })
+    }
+
+    pub(crate) fn record_multicall_timeout(&self, block: u64, count: usize) {
+        self.logger.log(
+            "borrowers",
+            "multicall_timeout",
+            json!({"block": block, "calls": count}),
+            Some("multicall deadline elapsed"),
+        );
     }
 
     pub(crate) fn record_empty_log_chunk(&self, protocol: &str, from: u64, to: u64) {
@@ -237,7 +266,7 @@ impl Rpc {
     ) -> Result<Value, HttpFailure> {
         #[cfg(test)]
         if let Some(response) = &self.test_response {
-            return decode_response(200, response(request), &self.urls, method);
+            return decode_response(200, response(request.clone()).await, &self.urls, method);
         }
         let response = self
             .client

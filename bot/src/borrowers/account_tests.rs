@@ -108,14 +108,34 @@ fn reply(call: TestCall) -> TestResult {
     }
 }
 
+fn failed() -> TestResult {
+    TestResult {
+        success: false,
+        returnData: Bytes::new(),
+    }
+}
+
+fn response(request: &Value, responses: Vec<TestResult>) -> Value {
+    json!({"jsonrpc": "2.0", "id": request["id"], "result": Bytes::from(responses.abi_encode())})
+}
+
 fn fake_rpc(test: &str) -> Rpc {
+    fake_with(test, |request, calls| async move {
+        assert_eq!(request["params"][1], "0x2a");
+        response(&request, calls.into_iter().map(reply).collect())
+    })
+}
+
+fn fake_with<F: std::future::Future<Output = Value> + Send + 'static>(
+    test: &str,
+    respond: impl Fn(Value, Vec<TestCall>) -> F + Send + Sync + 'static,
+) -> Rpc {
     let logger = Logger::new(
         &std::env::temp_dir().join(format!("bot-accounts-{}-{test}", std::process::id())),
         vec![],
     );
-    Rpc::fake(logger, |request: &Value| {
+    Rpc::fake_async(logger, move |request| {
         assert_eq!(request["method"], "eth_call");
-        assert_eq!(request["params"][1], "0x2a");
         assert_eq!(
             request["params"][0]["to"]
                 .as_str()
@@ -129,8 +149,7 @@ fn fake_rpc(test: &str) -> Rpc {
         let data: Bytes = serde_json::from_value(request["params"][0]["data"].clone()).unwrap();
         assert!(data.len() <= 256 * 1024);
         let calls = aggregate3Call::abi_decode(&data).unwrap().calls;
-        let responses: Vec<_> = calls.into_iter().map(reply).collect();
-        json!({"jsonrpc": "2.0", "id": request["id"], "result": Bytes::from(responses.abi_encode())})
+        respond(request, calls)
     })
 }
 
@@ -194,7 +213,10 @@ async fn many_accounts_use_a_handful_of_requests() {
             assert_eq!(account.as_ref().unwrap().borrower, *borrower);
         }
         let used = requests(&rpc) - before;
-        assert!((1..=6).contains(&used), "{protocol:?} used {used} requests");
+        assert!(
+            (1..=10).contains(&used),
+            "{protocol:?} used {used} requests"
+        );
         eprintln!(
             "{protocol:?}: {used} requests for {} accounts",
             borrowers.len()
@@ -213,7 +235,7 @@ async fn many_accounts_use_a_handful_of_requests() {
             (protocol, borrower)
         })
         .collect();
-    let results = load_health(&rpc, &keys, 42).await;
+    let results = load_health(&rpc, &keys, 42, deadline()).await;
     assert_eq!(results.len(), keys.len());
     assert!(results.iter().all(Result::is_ok));
     assert!(matches!(results[0], Ok(Health::Venus { shortfall, .. }) if !shortfall.is_zero()));
@@ -224,5 +246,175 @@ async fn many_accounts_use_a_handful_of_requests() {
             debt_usd: 500.0
         })
     ));
+    assert_eq!(requests(&rpc) - before, 4);
+}
+
+fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(2)
+}
+
+#[tokio::test]
+async fn gas_failure_and_failed_subcalls_are_retried_to_singletons() {
+    let rpc = fake_with("gas", |request, calls| async move {
+        assert!(calls.len() <= 150);
+        if calls.len() > 37 {
+            return json!({"jsonrpc":"2.0", "id":request["id"], "error":{"code":-32000,"message":"out of gas"}});
+        }
+        let single = calls.len() == 1;
+        response(
+            &request,
+            calls
+                .into_iter()
+                .map(|call| {
+                    let borrower = Venus::getAccountLiquidityCall::abi_decode(&call.callData)
+                        .unwrap()
+                        .borrower;
+                    if borrower == Address::with_last_byte(20) && !single {
+                        return failed();
+                    }
+                    reply(call)
+                })
+                .collect(),
+        )
+    });
+    let keys: Vec<_> = (10..=160)
+        .map(|id| (Protocol::Venus, Address::with_last_byte(id)))
+        .chain([(Protocol::Venus, BROKEN)])
+        .collect();
+    let readings = load_health(&rpc, &keys, 42, deadline()).await;
+    assert!(readings[..keys.len() - 1].iter().all(Result::is_ok));
+    assert_eq!(readings.last().unwrap().as_ref().unwrap_err().0, BROKEN);
+    assert!(requests(&rpc) > 2);
+}
+
+#[tokio::test]
+async fn late_health_batches_leave_early_batches_usable_and_concurrency_is_bounded() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let observed_peak = peak.clone();
+    let rpc = fake_with("deadline", move |request, calls| {
+        let (active, peak) = (active.clone(), peak.clone());
+        async move {
+            peak.fetch_max(active.fetch_add(1, SeqCst) + 1, SeqCst);
+            let slow = Venus::getAccountLiquidityCall::abi_decode(&calls[0].callData)
+                .unwrap()
+                .borrower
+                == Address::with_last_byte(1);
+            tokio::time::sleep(std::time::Duration::from_millis(if slow {
+                1000
+            } else {
+                5
+            }))
+            .await;
+            active.fetch_sub(1, SeqCst);
+            response(&request, calls.into_iter().map(reply).collect())
+        }
+    });
+    let keys: Vec<_> = (1..=751u16)
+        .map(|id| {
+            let mut bytes = [0; 20];
+            bytes[18..].copy_from_slice(&id.to_be_bytes());
+            (Protocol::Venus, Address::from(bytes))
+        })
+        .collect();
+    let results = load_health(
+        &rpc,
+        &keys,
+        42,
+        tokio::time::Instant::now() + std::time::Duration::from_millis(500),
+    )
+    .await;
+    assert!(results[..150].iter().all(Result::is_err));
+    assert!(results[150..].iter().all(Result::is_ok));
+    assert_eq!(observed_peak.load(SeqCst), 4);
+}
+
+#[tokio::test]
+async fn prices_use_one_warm_oracle_batch_and_metadata_is_cached() {
+    let rpc = fake_with("cache", |request, calls| async move {
+        if request["params"][1] == "0x2b" {
+            for call in &calls {
+                let selector: [u8; 4] = call.callData[..4].try_into().unwrap();
+                assert!(!matches!(
+                    selector,
+                    Venus::oracleCall::SELECTOR
+                        | Venus::vaiControllerCall::SELECTOR
+                        | VaiController::getVAIAddressCall::SELECTOR
+                        | Pool::ADDRESSES_PROVIDERCall::SELECTOR
+                        | Pool::getReservesListCall::SELECTOR
+                        | Provider::getPriceOracleCall::SELECTOR
+                        | Provider::getPoolDataProviderCall::SELECTOR
+                        | Pool::getReserveAddressByIdCall::SELECTOR
+                        | TokenMetadata::decimalsCall::SELECTOR
+                ));
+            }
+        }
+        response(&request, calls.into_iter().map(reply).collect())
+    });
+    let assets = [(Protocol::Venus, ASSET), (Protocol::Aave, ASSET)];
+    for block in [42, 43] {
+        for protocol in [Protocol::Venus, Protocol::Aave] {
+            assert!(
+                load_accounts(&rpc, protocol, &[Address::repeat_byte(10)], block).await[0].is_ok()
+            );
+        }
+    }
+    let before = requests(&rpc);
+    let prices = super::super::load_prices(&rpc, &assets, 43).await;
+    assert_eq!(prices[0].as_ref().unwrap(), &U256::from(2 * 10u128.pow(30)));
+    assert_eq!(prices[1].as_ref().unwrap(), &U256::from(200_000_000));
     assert_eq!(requests(&rpc) - before, 1);
+}
+
+#[tokio::test]
+async fn initial_account_chunks_finish_in_order_and_light_batches_stop_at_500() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    let positions = Arc::new(AtomicUsize::new(0));
+    let observed = positions.clone();
+    let rpc = fake_with("chunks", move |request, calls| {
+        let positions = positions.clone();
+        async move {
+            assert!(calls.len() <= 500);
+            for call in &calls {
+                if call
+                    .callData
+                    .starts_with(&Pool::getUserConfigurationCall::SELECTOR)
+                {
+                    let config =
+                        Pool::getUserConfigurationCall::abi_decode(&call.callData).unwrap();
+                    if config.user == Address::with_last_byte(1) {
+                        assert_eq!(positions.load(SeqCst), 500);
+                    }
+                }
+                if call
+                    .callData
+                    .starts_with(&AaveDataProvider::getUserReserveDataCall::SELECTOR)
+                {
+                    positions.fetch_add(1, SeqCst);
+                }
+            }
+            response(&request, calls.into_iter().map(reply).collect())
+        }
+    });
+    let mut borrowers: Vec<_> = (1000..1500u32)
+        .map(|id| {
+            let mut bytes = [0; 20];
+            bytes[16..].copy_from_slice(&id.to_be_bytes());
+            Address::from(bytes)
+        })
+        .collect();
+    borrowers.push(Address::with_last_byte(1));
+    let accounts = load_accounts(&rpc, Protocol::Aave, &borrowers, 42).await;
+    assert_eq!(accounts.len(), borrowers.len());
+    for (account, borrower) in accounts.iter().zip(borrowers) {
+        assert_eq!(account.as_ref().unwrap().borrower, borrower);
+    }
+    assert_eq!(observed.load(SeqCst), 501);
 }

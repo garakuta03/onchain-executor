@@ -15,7 +15,7 @@ use std::{future::Future, time::Duration};
 
 mod accounts;
 pub(crate) mod multicall;
-pub use accounts::{Account, Health, Position, load_accounts, load_health};
+pub use accounts::{Account, Health, Position, load_accounts, load_health, load_prices};
 
 #[cfg(test)]
 mod tests;

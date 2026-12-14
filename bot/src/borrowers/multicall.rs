@@ -1,22 +1,34 @@
-use crate::{abi::read_raw, rpc::Rpc};
+use crate::{
+    abi::{AavePool, VenusComptroller, read_raw},
+    rpc::Rpc,
+};
 use alloy::{
     primitives::{Address, Bytes, address},
     sol,
     sol_types::SolCall,
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use futures_util::future::{join_all, maybe_done};
+use futures_util::{StreamExt, future::maybe_done, stream};
 use std::{
     collections::HashMap,
     future::{Future, poll_fn},
+    sync::Mutex,
     task::Poll,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant, timeout_at},
+};
 
 pub(crate) const MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
 const MAX_CALLDATA: usize = 256 * 1024;
 const HEADER_BYTES: usize = 68;
 const ENTRY_BYTES: usize = 160;
+pub(crate) const MAX_CONCURRENT: usize = 4;
+const HEAVY_LIMIT: usize = 150;
+const LIGHT_LIMIT: usize = 500;
+const METADATA_BLOCKS: u64 = 256;
+const DEADLINE: &str = "multicall deadline elapsed";
 
 sol! {
     struct Call3 { address target; bool allowFailure; bytes callData; }
@@ -25,20 +37,71 @@ sol! {
 }
 
 type Reply = oneshot::Sender<Result<Bytes, String>>;
-type Request = (Address, Bytes, Reply);
-pub(super) type Calls = mpsc::UnboundedSender<Request>;
+type Key = (Address, Bytes);
+type Request = (Key, Reply);
+type Batch = Vec<(Call3, Vec<Reply>)>;
 
-pub(super) async fn read<C: SolCall>(calls: &Calls, target: Address, call: C) -> Result<C::Return> {
+#[derive(Default)]
+pub(crate) struct MetadataCache(Mutex<HashMap<Key, (u64, Bytes)>>);
+
+pub(super) struct Calls<'a> {
+    pending: mpsc::UnboundedSender<Request>,
+    metadata: &'a MetadataCache,
+    block: u64,
+}
+
+pub(super) async fn read<C: SolCall>(
+    calls: &Calls<'_>,
+    target: Address,
+    call: C,
+) -> Result<C::Return> {
+    let data = request(calls, (target, call.abi_encode().into()))
+        .await
+        .with_context(|| C::SIGNATURE)?;
+    C::abi_decode_returns_validate(&data).with_context(|| C::SIGNATURE)
+}
+
+pub(super) async fn metadata<C: SolCall>(
+    calls: &Calls<'_>,
+    target: Address,
+    call: C,
+) -> Result<C::Return> {
+    let key = (target, Bytes::from(call.abi_encode()));
+    let cached = calls
+        .metadata
+        .0
+        .lock()
+        .unwrap()
+        .get(&key)
+        .filter(|(block, _)| calls.block >= *block && calls.block - *block < METADATA_BLOCKS)
+        .map(|(_, data)| data.clone());
+    if let Some(data) = cached {
+        return C::abi_decode_returns_validate(&data).with_context(|| C::SIGNATURE);
+    }
+    let data = request(calls, key.clone())
+        .await
+        .with_context(|| C::SIGNATURE)?;
+    let value = C::abi_decode_returns_validate(&data).with_context(|| C::SIGNATURE)?;
+    let mut cache = calls.metadata.0.lock().unwrap();
+    let entry = cache
+        .entry(key)
+        .or_insert_with(|| (calls.block, data.clone()));
+    if entry.0 <= calls.block {
+        *entry = (calls.block, data);
+    }
+    Ok(value)
+}
+
+async fn request(calls: &Calls<'_>, key: Key) -> Result<Bytes> {
     let (send, receive) = oneshot::channel();
     calls
-        .send((target, call.abi_encode().into(), send))
+        .pending
+        .send((key, send))
         .map_err(|_| anyhow!("multicall stopped"))?;
-    let data = receive
+    receive
         .await
         .context("multicall stopped")?
         .map_err(|error| anyhow!("{error}"))
-        .with_context(|| C::SIGNATURE)?;
-    C::abi_decode_returns_validate(&data).with_context(|| C::SIGNATURE)
 }
 
 // Visit every future in each round, including when their next read depends
@@ -68,14 +131,22 @@ pub(super) async fn gather<F: Future>(work: impl IntoIterator<Item = F>) -> Vec<
 
 // Poll all account futures before dispatching the reads they currently need.
 // The next round starts when their replies unlock further reads.
-pub(super) async fn run<T, F>(rpc: &Rpc, block: u64, work: impl FnOnce(Calls) -> F) -> T
+pub(super) async fn run<'a, T, F>(
+    rpc: &'a Rpc,
+    block: u64,
+    deadline: Option<Instant>,
+    work: impl FnOnce(Calls<'a>) -> F,
+) -> T
 where
     F: Future<Output = T>,
 {
     let (calls, mut pending) = mpsc::unbounded_channel();
-    // Queue a complete round even when many ready replies would exhaust Tokio's
-    // cooperative budget. The RPC round itself still yields normally.
-    let work = tokio::task::unconstrained(work(calls.clone()));
+    // Poll every borrower before sending the next round.
+    let work = tokio::task::unconstrained(work(Calls {
+        pending: calls.clone(),
+        metadata: &rpc.multicall_metadata,
+        block,
+    }));
     tokio::pin!(work);
     loop {
         let first = tokio::select! {
@@ -83,66 +154,134 @@ where
             result = &mut work => return result,
             request = pending.recv() => request.expect("sender is held open"),
         };
-        let mut unique = HashMap::<_, Vec<_>>::new();
-        let (target, data, reply) = first;
-        unique.entry((target, data)).or_default().push(reply);
-        while let Ok((target, data, reply)) = pending.try_recv() {
-            unique.entry((target, data)).or_default().push(reply);
+        let mut entries = Vec::<(Key, Vec<Reply>)>::new();
+        let mut indexes = HashMap::<Key, usize>::new();
+        for (key, reply) in
+            std::iter::once(first).chain(std::iter::from_fn(|| pending.try_recv().ok()))
+        {
+            let index = *indexes.entry(key.clone()).or_insert_with(|| {
+                entries.push((key, Vec::new()));
+                entries.len() - 1
+            });
+            entries[index].1.push(reply);
         }
-
-        let mut batches = Vec::new();
-        let mut batch = Vec::new();
-        let mut size = HEADER_BYTES;
-        for ((target, data), replies) in unique {
-            let entry_size = ENTRY_BYTES + data.len().next_multiple_of(32);
-            if entry_size + HEADER_BYTES > MAX_CALLDATA {
-                for reply in replies {
-                    let _ = reply.send(Err("multicall entry exceeds calldata limit".into()));
-                }
-                continue;
-            }
-            if size + entry_size > MAX_CALLDATA {
-                batches.push(std::mem::take(&mut batch));
-                size = HEADER_BYTES;
-            }
-            size += entry_size;
-            batch.push((
-                Call3 {
-                    target,
-                    allowFailure: true,
-                    callData: data,
-                },
-                replies,
-            ));
-        }
-        if !batch.is_empty() {
-            batches.push(batch);
-        }
-        join_all(batches.into_iter().map(|batch| dispatch(rpc, block, batch))).await;
+        let (heavy, light): (Vec<_>, Vec<_>) = entries.into_iter().partition(|((_, data), _)| {
+            matches!(data.get(..4), Some(selector) if selector == VenusComptroller::getAccountLiquidityCall::SELECTOR
+                || selector == AavePool::getUserAccountDataCall::SELECTOR)
+        });
+        let batches = batches(heavy, HEAVY_LIMIT)
+            .into_iter()
+            .chain(batches(light, LIGHT_LIMIT));
+        stream::iter(batches)
+            .for_each_concurrent(MAX_CONCURRENT, |batch| async move {
+                dispatch(rpc, block, deadline, batch, true).await;
+            })
+            .await;
     }
 }
 
-async fn dispatch(rpc: &Rpc, block: u64, batch: Vec<(Call3, Vec<Reply>)>) {
-    let (calls, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-    let result = aggregate(rpc, block, calls).await;
-    match result {
-        Ok(results) => {
-            for (result, replies) in results.into_iter().zip(replies) {
-                let result = if result.success {
-                    Ok(result.returnData)
-                } else {
-                    Err("multicall subcall failed".into())
-                };
-                for reply in replies {
-                    let _ = reply.send(result.clone());
+fn batches(entries: Vec<(Key, Vec<Reply>)>, limit: usize) -> Vec<Batch> {
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut size = HEADER_BYTES;
+    for ((target, data), replies) in entries {
+        let entry_size = ENTRY_BYTES + data.len().next_multiple_of(32);
+        if entry_size + HEADER_BYTES > MAX_CALLDATA {
+            answer(
+                replies,
+                Err("multicall entry exceeds calldata limit".into()),
+            );
+            continue;
+        }
+        if batch.len() == limit || size + entry_size > MAX_CALLDATA {
+            batches.push(std::mem::take(&mut batch));
+            size = HEADER_BYTES;
+        }
+        size += entry_size;
+        batch.push((
+            Call3 {
+                target,
+                allowFailure: true,
+                callData: data,
+            },
+            replies,
+        ));
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+fn answer(replies: Vec<Reply>, result: Result<Bytes, String>) {
+    for reply in replies {
+        let _ = reply.send(result.clone());
+    }
+}
+
+async fn dispatch(
+    rpc: &Rpc,
+    block: u64,
+    deadline: Option<Instant>,
+    batch: Batch,
+    retry_single: bool,
+) {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        for (_, replies) in batch {
+            answer(replies, Err(DEADLINE.into()));
+        }
+        return;
+    }
+    let call = async {
+        let _slot = rpc
+            .multicall_slots
+            .acquire()
+            .await
+            .expect("multicall semaphore is open");
+        aggregate(
+            rpc,
+            block,
+            batch.iter().map(|(call, _)| call.clone()).collect(),
+        )
+        .await
+    };
+    let result = if let Some(deadline) = deadline {
+        match timeout_at(deadline, call).await {
+            Ok(result) if Instant::now() < deadline => result,
+            _ => {
+                rpc.record_multicall_timeout(block, batch.len());
+                for (_, replies) in batch {
+                    answer(replies, Err(DEADLINE.into()));
                 }
+                return;
             }
         }
-        Err(error) => {
-            let message = format!("{error:#}");
-            for reply in replies.into_iter().flatten() {
-                let _ = reply.send(Err(message.clone()));
+    } else {
+        call.await
+    };
+    let count = batch.len();
+    let (mut failed, error) = match result {
+        Ok(results) => {
+            let mut failed = Vec::new();
+            for ((call, replies), result) in batch.into_iter().zip(results) {
+                if result.success {
+                    answer(replies, Ok(result.returnData));
+                } else {
+                    failed.push((call, replies));
+                }
             }
+            (failed, "multicall subcall failed".to_owned())
+        }
+        Err(error) => (batch, format!("{error:#}")),
+    };
+    match failed.len() {
+        0 => {}
+        1 if count == 1 && !retry_single => answer(failed.pop().unwrap().1, Err(error)),
+        1 => Box::pin(dispatch(rpc, block, deadline, failed, false)).await,
+        _ => {
+            let right = failed.split_off(failed.len() / 2);
+            Box::pin(dispatch(rpc, block, deadline, failed, false)).await;
+            Box::pin(dispatch(rpc, block, deadline, right, false)).await;
         }
     }
 }

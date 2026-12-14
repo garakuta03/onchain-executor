@@ -51,10 +51,11 @@ fn far_accounts_are_due_after_five_minutes_or_on_price_move() {
         },
     )]);
     assert!(due(300_999, &watch, &[]).is_empty());
-    assert_eq!(due(301_000, &watch, &[]), vec![key]);
+    assert_eq!(due(331_000, &watch, &[]), vec![key]);
     assert_eq!(due(1001, &watch, &[asset]), vec![key]);
     watch.get_mut(&key).unwrap().tier = Tier::Ignored;
-    assert!(due(301_000, &watch, &[asset]).is_empty());
+    assert!(due(331_000, &watch, &[]).is_empty());
+    assert_eq!(due(1001, &watch, &[asset]), vec![key]);
     watch.get_mut(&key).unwrap().tier = Tier::Near;
     assert_eq!(due(1001, &watch, &[]), vec![key]);
 }
@@ -68,9 +69,59 @@ fn unknown_account_keeps_previous_tier_and_stays_due() {
         assets: vec![],
         unknown: false,
     };
-    entry.record_health(None);
+    entry.record_health(1001, None);
+    assert_eq!(entry.last_checked_ms, 1001);
     assert_eq!(entry.tier, Tier::Far);
-    let watch = WatchList::from([(key, entry)]);
+    let mut watch = WatchList::from([(key, entry)]);
     assert_eq!(due(1001, &watch, &[]), vec![key]);
     assert_eq!(due(1002, &watch, &[]), vec![key]);
+    let entry = watch.get_mut(&key).unwrap();
+    entry.record_health(1002, Some((1.2, 600.0)));
+    assert_eq!(entry.last_checked_ms, 1002);
+    assert!(!entry.unknown);
+    assert!(due(1003, &watch, &[]).is_empty());
+}
+
+#[test]
+fn periodic_far_checks_are_staggered_and_urgent_checks_come_first() {
+    let entry = |tier, unknown| WatchEntry {
+        tier,
+        last_checked_ms: 1000,
+        assets: vec![],
+        unknown,
+    };
+    let near = (Protocol::Venus, Address::repeat_byte(1));
+    let unknown = (Protocol::Venus, Address::repeat_byte(2));
+    let far_a = (Protocol::Venus, Address::with_last_byte(3));
+    let far_b = (Protocol::Venus, Address::with_last_byte(4));
+    let watch = WatchList::from([
+        (near, entry(Tier::Near, false)),
+        (unknown, entry(Tier::Far, true)),
+        (far_a, entry(Tier::Far, false)),
+        (far_b, entry(Tier::Far, false)),
+    ]);
+    let early = far_jitter(far_a.1).min(far_jitter(far_b.1));
+    assert_ne!(far_jitter(far_a.1), far_jitter(far_b.1));
+    assert_eq!(due(301_000 + early, &watch, &[]).len(), 3);
+    let checks = due(331_000, &watch, &[]);
+    assert!(checks[..2].contains(&near) && checks[..2].contains(&unknown));
+    assert!(checks[2..].contains(&far_a) && checks[2..].contains(&far_b));
+}
+
+#[test]
+fn price_baseline_accumulates_small_moves_and_keeps_missing_prices() {
+    let asset = Address::repeat_byte(9);
+    let missing = Address::repeat_byte(8);
+    let mut baseline = HashMap::from([(asset, U256::from(10000)), (missing, U256::from(20))]);
+    assert!(
+        update_price_baseline(&mut baseline, &HashMap::from([(asset, U256::from(10006))]))
+            .is_empty()
+    );
+    assert_eq!(baseline[&asset], U256::from(10000));
+    assert_eq!(
+        update_price_baseline(&mut baseline, &HashMap::from([(asset, U256::from(10011))])),
+        vec![asset]
+    );
+    assert_eq!(baseline[&asset], U256::from(10011));
+    assert_eq!(baseline[&missing], U256::from(20));
 }

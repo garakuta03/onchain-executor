@@ -1,6 +1,9 @@
 use crate::store::Protocol;
 use alloy::primitives::{Address, U256};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hasher},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
@@ -20,7 +23,8 @@ pub struct WatchEntry {
 pub type WatchList = HashMap<(Protocol, Address), WatchEntry>;
 
 impl WatchEntry {
-    pub fn record_health(&mut self, reading: Option<(f64, f64)>) {
+    pub fn record_health(&mut self, now_ms: u64, reading: Option<(f64, f64)>) {
+        self.last_checked_ms = now_ms;
         self.unknown = reading.is_none();
         if let Some((health, debt_usd)) = reading {
             self.tier = tier(health, debt_usd);
@@ -72,23 +76,46 @@ pub fn moved_assets(prev: &HashMap<Address, U256>, now: &HashMap<Address, U256>)
         .collect()
 }
 
+/// Seeds new assets and retains each established baseline until a price
+/// crosses the move threshold. Omit unsuccessful reads from `now`.
+pub fn update_price_baseline(
+    baseline: &mut HashMap<Address, U256>,
+    now: &HashMap<Address, U256>,
+) -> Vec<Address> {
+    let moved = moved_assets(baseline, now);
+    for &asset in &moved {
+        baseline.insert(asset, now[&asset]);
+    }
+    for (&asset, &price) in now {
+        baseline.entry(asset).or_insert(price);
+    }
+    moved
+}
+
+fn far_jitter(address: Address) -> u64 {
+    let mut hash = DefaultHasher::new();
+    hash.write(address.as_slice());
+    hash.finish() % 30_000
+}
+
+/// Retain Ignored entries and their assets so price moves can re-evaluate
+/// them. A new Borrow event should mark its borrower unknown for a refresh.
 pub fn due(now_ms: u64, watch: &WatchList, moved: &[Address]) -> Vec<(Protocol, Address)> {
     let moved: HashSet<_> = moved.iter().copied().collect();
-    watch
-        .iter()
-        .filter_map(|(&key, entry)| {
-            let due = entry.unknown
-                || match entry.tier {
-                    Tier::Near => true,
-                    Tier::Far => {
-                        now_ms.saturating_sub(entry.last_checked_ms) >= 300_000
-                            || entry.assets.iter().any(|asset| moved.contains(asset))
-                    }
-                    Tier::Ignored => false,
-                };
-            due.then_some(key)
-        })
-        .collect()
+    let mut urgent = Vec::new();
+    let mut other = Vec::new();
+    for (&key, entry) in watch {
+        if entry.unknown || entry.tier == Tier::Near {
+            urgent.push(key);
+        } else if entry.assets.iter().any(|asset| moved.contains(asset))
+            || (entry.tier == Tier::Far
+                && now_ms.saturating_sub(entry.last_checked_ms) >= 300_000 + far_jitter(key.1))
+        {
+            other.push(key);
+        }
+    }
+    urgent.extend(other);
+    urgent
 }
 
 #[cfg(test)]
