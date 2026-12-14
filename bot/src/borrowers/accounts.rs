@@ -1,11 +1,13 @@
-use super::{Address, Protocol, Rpc, U256};
+use super::{
+    Address, Protocol, Rpc, U256,
+    multicall::{Calls, gather, read, run},
+};
 use crate::abi::{
     AAVE_POOL, AaveAddressesProvider as Provider, AaveDataProvider, AaveOracle, AavePool as Pool,
     COMPTROLLER, TokenMetadata, VToken, VaiController, VenusComptroller as Venus, VenusOracle,
-    read,
 };
+use crate::judge::{aave_health, venus_health_with_debt};
 use anyhow::{Context, Result, ensure};
-use futures_util::{StreamExt, stream};
 
 #[derive(Debug, Default)]
 pub struct Position {
@@ -32,34 +34,96 @@ pub async fn load_accounts(
     if borrowers.is_empty() {
         return Vec::new();
     }
-    let market = match Market::load(rpc, protocol, block).await {
-        Ok(market) => market,
-        Err(error) => {
-            let message = format!("{error:#}");
-            return borrowers
-                .iter()
-                .map(|&address| Err((address, message.clone())))
-                .collect();
-        }
-    };
-    let market = &market;
-    stream::iter(borrowers.iter().copied())
-        .map(|borrower| async move {
-            let (health, debt_usd, position) = market
-                .account(rpc, borrower, block)
-                .await
-                .map_err(|error| (borrower, format!("{error:#}")))?;
-            Ok(Account {
-                protocol,
-                borrower,
-                health,
-                debt_usd,
-                position,
-            })
-        })
-        .buffered(8)
-        .collect()
+    run(rpc, block, |calls| async move {
+        let market = match Market::load(&calls, protocol).await {
+            Ok(market) => market,
+            Err(error) => {
+                let message = format!("{error:#}");
+                return borrowers
+                    .iter()
+                    .map(|&address| Err((address, message.clone())))
+                    .collect();
+            }
+        };
+        gather(borrowers.iter().map(|&borrower| {
+            let market = &market;
+            let calls = &calls;
+            async move {
+                let (health, debt_usd, position) = market
+                    .account(calls, borrower)
+                    .await
+                    .map_err(|error| (borrower, format!("{error:#}")))?;
+                Ok(Account {
+                    protocol,
+                    borrower,
+                    health,
+                    debt_usd,
+                    position,
+                })
+            }
+        }))
         .await
+    })
+    .await
+}
+
+#[derive(Debug)]
+pub enum Health {
+    Venus { liquidity: U256, shortfall: U256 },
+    Aave { health: f64, debt_usd: f64 },
+}
+
+/// Returns one reading per input in order. Venus readings use the caller's
+/// cached debt to compute health between position refreshes.
+pub async fn load_health(
+    rpc: &Rpc,
+    borrowers: &[(Protocol, Address)],
+    block: u64,
+) -> Vec<Result<Health, (Address, String)>> {
+    run(rpc, block, |calls| async move {
+        gather(borrowers.iter().map(|&(protocol, borrower)| {
+            let calls = &calls;
+            async move {
+                let result = match protocol {
+                    Protocol::Venus => {
+                        venus_liquidity(calls, borrower)
+                            .await
+                            .map(|data| Health::Venus {
+                                liquidity: data.liquidity,
+                                shortfall: data.shortfall,
+                            })
+                    }
+                    Protocol::Aave => read(
+                        calls,
+                        AAVE_POOL,
+                        Pool::getUserAccountDataCall { user: borrower },
+                    )
+                    .await
+                    .map(|data| Health::Aave {
+                        health: aave_health(data.healthFactor),
+                        debt_usd: f64::from(data.totalDebtBase) / 1e8,
+                    }),
+                };
+                result.map_err(|error| (borrower, format!("{error:#}")))
+            }
+        }))
+        .await
+    })
+    .await
+}
+
+async fn venus_liquidity(
+    calls: &Calls,
+    borrower: Address,
+) -> Result<Venus::getAccountLiquidityReturn> {
+    let data = read(
+        calls,
+        COMPTROLLER,
+        Venus::getAccountLiquidityCall { borrower },
+    )
+    .await?;
+    ensure!(data.error.is_zero(), "Venus liquidity error {}", data.error);
+    Ok(data)
 }
 
 enum Market {
@@ -74,17 +138,19 @@ enum Market {
 }
 
 impl Market {
-    async fn load(rpc: &Rpc, protocol: Protocol, block: u64) -> Result<Self> {
+    async fn load(calls: &Calls, protocol: Protocol) -> Result<Self> {
         match protocol {
             Protocol::Venus => Ok(Self::Venus {
-                oracle: read(rpc, COMPTROLLER, block, Venus::oracleCall {}).await?,
+                oracle: read(calls, COMPTROLLER, Venus::oracleCall {}).await?,
             }),
             Protocol::Aave => {
-                let provider = read(rpc, AAVE_POOL, block, Pool::ADDRESSES_PROVIDERCall {}).await?;
-                let (oracle, provider, reserves) = tokio::try_join!(
-                    read(rpc, provider, block, Provider::getPriceOracleCall {}),
-                    read(rpc, provider, block, Provider::getPoolDataProviderCall {}),
-                    read(rpc, AAVE_POOL, block, Pool::getReservesListCall {}),
+                let (provider, reserves) = tokio::try_join!(
+                    read(calls, AAVE_POOL, Pool::ADDRESSES_PROVIDERCall {}),
+                    read(calls, AAVE_POOL, Pool::getReservesListCall {}),
+                )?;
+                let (oracle, provider) = tokio::try_join!(
+                    read(calls, provider, Provider::getPriceOracleCall {}),
+                    read(calls, provider, Provider::getPoolDataProviderCall {}),
                 )?;
                 Ok(Self::Aave {
                     oracle,
@@ -95,75 +161,72 @@ impl Market {
         }
     }
 
-    async fn account(
-        &self,
-        rpc: &Rpc,
-        borrower: Address,
-        block: u64,
-    ) -> Result<(f64, f64, Position)> {
+    async fn account(&self, calls: &Calls, borrower: Address) -> Result<(f64, f64, Position)> {
         match self {
-            Self::Venus { oracle } => venus_account(rpc, *oracle, borrower, block).await,
+            Self::Venus { oracle } => venus_account(calls, *oracle, borrower).await,
             Self::Aave {
                 oracle,
                 provider,
                 reserves,
-            } => aave_account(rpc, *oracle, *provider, reserves, borrower, block).await,
+            } => aave_account(calls, *oracle, *provider, reserves, borrower).await,
         }
     }
 }
 
 async fn venus_account(
-    rpc: &Rpc,
+    calls: &Calls,
     oracle: Address,
     borrower: Address,
-    block: u64,
 ) -> Result<(f64, f64, Position)> {
     let (assets, liquidity, vai) = tokio::try_join!(
-        read(rpc, COMPTROLLER, block, Venus::getAssetsInCall { borrower }),
-        read(
-            rpc,
-            COMPTROLLER,
-            block,
-            Venus::getAccountLiquidityCall { borrower }
-        ),
-        read(rpc, COMPTROLLER, block, Venus::mintedVAIsCall { borrower }),
+        read(calls, COMPTROLLER, Venus::getAssetsInCall { borrower }),
+        venus_liquidity(calls, borrower),
+        read(calls, COMPTROLLER, Venus::mintedVAIsCall { borrower }),
     )?;
-    ensure!(
-        liquidity.error.is_zero(),
-        "Venus liquidity error {}",
-        liquidity.error
+    let (holdings, vai_token) = tokio::join!(
+        gather(assets.into_iter().map(|token| async move {
+            let (snapshot, price) = tokio::join!(
+                read(calls, token, VToken::getAccountSnapshotCall { borrower }),
+                read(
+                    calls,
+                    oracle,
+                    VenusOracle::getUnderlyingPriceCall { vToken: token }
+                ),
+            );
+            let snapshot = snapshot?;
+            ensure!(
+                snapshot.error.is_zero(),
+                "Venus snapshot error {} for {token}",
+                snapshot.error
+            );
+            if snapshot.debt.is_zero() && snapshot.balance.is_zero() {
+                return Ok(None);
+            }
+            let price = price?;
+            ensure!(!price.is_zero(), "missing Venus price for {token}");
+            Ok(Some((token, snapshot, price)))
+        })),
+        async {
+            if vai.is_zero() {
+                return Ok(None);
+            }
+            let controller = read(calls, COMPTROLLER, Venus::vaiControllerCall {}).await?;
+            read(calls, controller, VaiController::getVAIAddressCall {})
+                .await
+                .map(Some)
+        }
     );
     let mut position = Position::default();
-    for v_token in assets {
-        let snapshot = read(
-            rpc,
-            v_token,
-            block,
-            VToken::getAccountSnapshotCall { borrower },
-        )
-        .await?;
-        ensure!(
-            snapshot.error.is_zero(),
-            "Venus snapshot error {} for {v_token}",
-            snapshot.error
-        );
-        if snapshot.debt.is_zero() && snapshot.balance.is_zero() {
+    for holding in holdings {
+        let Some((token, snapshot, price)) = holding? else {
             continue;
-        }
-        let price = read(
-            rpc,
-            oracle,
-            block,
-            VenusOracle::getUnderlyingPriceCall { vToken: v_token },
-        )
-        .await?;
-        ensure!(!price.is_zero(), "missing Venus price for {v_token}");
-        // Both amounts are in raw underlying units after applying the exchange rate.
+        };
+        // Venus oracle prices incorporate underlying decimals.
         let usd = |amount: U256| f64::from(amount) * f64::from(price) / 1e36;
         if !snapshot.debt.is_zero() {
             position
                 .debts
-                .push((v_token, snapshot.debt, usd(snapshot.debt)));
+                .push((token, snapshot.debt, usd(snapshot.debt)));
         }
         if !snapshot.balance.is_zero() {
             let amount = snapshot
@@ -171,78 +234,70 @@ async fn venus_account(
                 .checked_mul(snapshot.exchangeRate)
                 .context("Venus collateral amount overflow")?
                 / U256::from(10u64.pow(18));
-            position.collaterals.push((v_token, amount, usd(amount)));
+            position.collaterals.push((token, amount, usd(amount)));
         }
     }
-    if !vai.is_zero() {
-        let controller = read(rpc, COMPTROLLER, block, Venus::vaiControllerCall {}).await?;
-        let token = read(rpc, controller, block, VaiController::getVAIAddressCall {}).await?;
+    if let Some(token) = vai_token? {
         position.debts.push((token, vai, f64::from(vai) / 1e18));
     }
     let debt_usd: f64 = position.debts.iter().map(|&(_, _, usd)| usd).sum();
     let health = if debt_usd == 0.0 {
         f64::INFINITY
     } else {
-        1.0 + (f64::from(liquidity.liquidity) - f64::from(liquidity.shortfall)) / 1e18 / debt_usd
+        venus_health_with_debt(liquidity.liquidity, liquidity.shortfall, debt_usd * 1e18)
     };
     Ok((health, debt_usd, position))
 }
 
 async fn aave_account(
-    rpc: &Rpc,
+    calls: &Calls,
     oracle: Address,
     provider: Address,
     reserves: &[Address],
     borrower: Address,
-    block: u64,
 ) -> Result<(f64, f64, Position)> {
     let (configuration, account) = tokio::try_join!(
         read(
-            rpc,
+            calls,
             AAVE_POOL,
-            block,
             Pool::getUserConfigurationCall { user: borrower }
         ),
         read(
-            rpc,
+            calls,
             AAVE_POOL,
-            block,
             Pool::getUserAccountDataCall { user: borrower }
         ),
     )?;
-    let mut position = Position::default();
-    for id in 0..128u16 {
+    let holdings = gather((0..128u16).filter_map(|id| {
         let borrowing = configuration.bit(usize::from(id) * 2);
         let collateral = configuration.bit(usize::from(id) * 2 + 1);
-        if !borrowing && !collateral {
-            continue;
-        }
-        // Dropped reserves leave gaps in the IDs, while getReservesList compacts them.
-        let asset = read(
-            rpc,
-            AAVE_POOL,
-            block,
-            Pool::getReserveAddressByIdCall { id },
-        )
-        .await?;
-        ensure!(
-            reserves.contains(&asset),
-            "missing Aave reserve for ID {id}"
-        );
-        let (data, price, decimals) = tokio::try_join!(
-            read(
-                rpc,
-                provider,
-                block,
-                AaveDataProvider::getUserReserveDataCall {
-                    asset,
-                    user: borrower
-                }
-            ),
-            read(rpc, oracle, block, AaveOracle::getAssetPriceCall { asset }),
-            read(rpc, asset, block, TokenMetadata::decimalsCall {}),
-        )?;
-        ensure!(!price.is_zero(), "missing Aave price for {asset}");
+        (borrowing || collateral).then_some(async move {
+            // Dropped reserves leave gaps in the IDs, while getReservesList compacts them.
+            let asset = read(calls, AAVE_POOL, Pool::getReserveAddressByIdCall { id }).await?;
+            ensure!(
+                reserves.contains(&asset),
+                "missing Aave reserve for ID {id}"
+            );
+            let (data, price, decimals) = tokio::try_join!(
+                read(
+                    calls,
+                    provider,
+                    AaveDataProvider::getUserReserveDataCall {
+                        asset,
+                        user: borrower
+                    }
+                ),
+                read(calls, oracle, AaveOracle::getAssetPriceCall { asset }),
+                read(calls, asset, TokenMetadata::decimalsCall {}),
+            )?;
+            ensure!(!price.is_zero(), "missing Aave price for {asset}");
+            Ok((asset, borrowing, collateral, data, price, decimals))
+        })
+    }))
+    .await;
+    let mut position = Position::default();
+    for holding in holdings {
+        let (asset, borrowing, collateral, data, price, decimals) = holding?;
         let usd = |amount: U256| {
             f64::from(amount) / 10f64.powi(i32::from(decimals)) * f64::from(price) / 1e8
         };
@@ -260,10 +315,13 @@ async fn aave_account(
             position.collaterals.push((asset, amount, usd(amount)));
         }
     }
-    let health = if account.healthFactor == U256::MAX {
-        f64::INFINITY
-    } else {
-        f64::from(account.healthFactor) / 1e18
-    };
-    Ok((health, f64::from(account.totalDebtBase) / 1e8, position))
+    Ok((
+        aave_health(account.healthFactor),
+        f64::from(account.totalDebtBase) / 1e8,
+        position,
+    ))
 }
+
+#[cfg(test)]
+#[path = "account_tests.rs"]
+mod tests;

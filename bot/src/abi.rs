@@ -194,13 +194,23 @@ pub(crate) async fn read<C: SolCall>(
     block: u64,
     call: C,
 ) -> Result<C::Return> {
+    let bytes = read_raw(rpc, address, block, call.abi_encode())
+        .await
+        .with_context(|| C::SIGNATURE)?;
+    C::abi_decode_returns_validate(&bytes).with_context(|| C::SIGNATURE)
+}
+
+pub(crate) async fn read_raw(
+    rpc: &Rpc,
+    address: Address,
+    block: u64,
+    data: Vec<u8>,
+) -> Result<Bytes> {
     let reply = rpc
         .call(
             "eth_call",
-            json!([{"to": address, "data": Bytes::from(call.abi_encode())}, format!("{block:#x}")]),
+            json!([{"to": address, "data": Bytes::from(data)}, format!("{block:#x}")]),
         )
-        .await
-        .with_context(|| C::SIGNATURE)?;
-    let bytes: Bytes = serde_json::from_value(reply).context("invalid eth_call result")?;
-    C::abi_decode_returns_validate(&bytes).with_context(|| C::SIGNATURE)
+        .await?;
+    serde_json::from_value(reply).context("invalid eth_call result")
 }

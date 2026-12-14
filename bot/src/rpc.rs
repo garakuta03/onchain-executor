@@ -58,8 +58,13 @@ impl RpcError {
 
 impl std::error::Error for RpcError {}
 
+#[cfg(test)]
+type TestResponse = Box<dyn Fn(&Value) -> Value + Send + Sync>;
+
 pub struct Rpc {
     urls: Vec<String>,
+    #[cfg(test)]
+    test_response: Option<TestResponse>,
     client: reqwest::Client,
     logger: Logger,
     usage: Mutex<BTreeMap<String, u64>>,
@@ -71,6 +76,8 @@ impl Rpc {
     pub fn public(urls: Vec<String>, logger: Logger) -> Self {
         Self {
             urls,
+            #[cfg(test)]
+            test_response: None,
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -79,6 +86,17 @@ impl Rpc {
             usage: Mutex::new(BTreeMap::new()),
             archive: false,
             empty_log_chunks: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake(
+        logger: Logger,
+        response: impl Fn(&Value) -> Value + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            test_response: Some(Box::new(response)),
+            ..Self::public(vec!["fake".into()], logger)
         }
     }
 
@@ -197,6 +215,10 @@ impl Rpc {
         method: &str,
         request: &Value,
     ) -> Result<Value, HttpFailure> {
+        #[cfg(test)]
+        if let Some(response) = &self.test_response {
+            return decode_response(200, response(request), &self.urls, method);
+        }
         let response = self
             .client
             .post(url)

@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod accounts;
-pub use accounts::{Account, Position, load_accounts};
+mod multicall;
+pub use accounts::{Account, Health, Position, load_accounts, load_health};
 
 #[cfg(test)]
 mod tests;
