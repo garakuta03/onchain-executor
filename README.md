@@ -76,6 +76,7 @@ npm run discover -- enrich --protocol venus --refresh  # 既存の行を再計�
 
 - 実行できるのは所有者だけです。利益が `minProfit` に届かなければ全体が revert します。
 - `minProfit` は返済資産の単位で、ガス代の上乗せは呼び出し側が行います。`minProfit` が唯一のスリッページ保護なので、実運用で 0 を渡さないでください。
+- `rescue` の BNB 回収は、回収先が BNB を受け取れないと失敗します。
 - 担保と返済資産が同じ場合、`LiquidationExecuted` の `collateralReceived` は返済分を差し引いた値になります。
 
 ## ルール
