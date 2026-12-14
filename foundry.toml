@@ -5,7 +5,7 @@ out = "out"
 cache_path = "cache"
 libs = ["dependencies"]
 solc = "0.8.28"
-evm_version = "cancun"
+evm_version = "prague"
 optimizer = true
 fs_permissions = [
     { access = "read", path = "verification/cases" },
