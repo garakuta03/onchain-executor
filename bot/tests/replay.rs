@@ -6,7 +6,7 @@ use bot::{
     log::Logger,
     rpc::Rpc,
     store::Protocol,
-    trial::{At, FixedInputs, best, trial},
+    trial::{At, FixedInputs, TrialCache, best, trial},
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -56,6 +56,7 @@ fn matching_fixture(row: &Value, report: &Value) {
 #[ignore = "requires NodeReal archive and Foundry artifacts"]
 async fn previous_block() {
     let (rpc, contracts) = setup().await;
+    let mut cache = TrialCache::default();
     let mut failures = Vec::new();
     println!(
         "protocol | case | fixed net USD | automatic net USD | automatic debt | automatic collateral | automatic repay"
@@ -102,6 +103,7 @@ async fn previous_block() {
                 At::Block(block),
                 Some(fixed(row)),
                 0,
+                &mut cache,
             )
             .await;
             assert_eq!(records.len(), 1);
@@ -117,7 +119,16 @@ async fn previous_block() {
                 ));
             }
 
-            let automatic = trial(&rpc, &contracts, &account, At::Block(block), None, 0).await;
+            let automatic = trial(
+                &rpc,
+                &contracts,
+                &account,
+                At::Block(block),
+                None,
+                0,
+                &mut cache,
+            )
+            .await;
             if let Some(record) = best(&automatic) {
                 println!(
                     "{protocol:?} | {index} | {net:?} | {:?} | {} | {} | {}",
@@ -145,6 +156,7 @@ async fn previous_block() {
 #[ignore = "requires NodeReal archive and Foundry artifacts"]
 async fn before_winner_transaction() {
     let (rpc, contracts) = setup().await;
+    let mut cache = TrialCache::default();
     let mut failures = Vec::new();
     // Two report-positive cases per protocol that were ineligible at B−1.
     for (protocol, indices) in [(Protocol::Venus, [15, 22]), (Protocol::Aave, [0, 3])] {
@@ -185,6 +197,7 @@ async fn before_winner_transaction() {
                 At::MidBlock { block, tx_index },
                 Some(fixed(row)),
                 0,
+                &mut cache,
             )
             .await;
             assert_eq!(records.len(), 1);

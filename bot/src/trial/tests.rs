@@ -131,6 +131,9 @@ async fn fixed_trial(supported: bool, at: At, protocol: Protocol) -> (Vec<TrialR
                 assert_eq!(params[2][SIM_ADDRESS.to_string()]["code"], "0x");
                 return json!({"result":[[{"error":{"data":revert_data}}]]});
             }
+            if method == "eth_estimateGas" {
+                return json!({"result":"0xf4240"});
+            }
             assert_eq!(method, "eth_call");
             let tx = &params[0];
             let data: Bytes = serde_json::from_value(tx["data"].clone()).unwrap();
@@ -170,7 +173,16 @@ async fn fixed_trial(supported: bool, at: At, protocol: Protocol) -> (Vec<TrialR
         aave_code: Bytes::new(),
     };
     (
-        trial(&rpc, &contracts, &account, at, Some(fixed), 42).await,
+        trial(
+            &rpc,
+            &contracts,
+            &account,
+            at,
+            Some(fixed),
+            42,
+            &mut TrialCache::default(),
+        )
+        .await,
         rpc,
     )
 }
@@ -226,7 +238,7 @@ async fn lagging_public_block_uses_one_resolved_latest_block() {
                     json!({"number":"0x65"})
                 }
                 "eth_estimateGas" => {
-                    assert_eq!(params[1], "0x65");
+                    assert!(params[1] == "0x64" || params[1] == "0x65");
                     assert_eq!(params[2][SIM_ADDRESS.to_string()]["code"], "0x");
                     json!("0xf4240")
                 }
@@ -243,10 +255,20 @@ async fn lagging_public_block_uses_one_resolved_latest_block() {
                         | AaveAddressesProvider::getPriceOracleCall::SELECTOR => {
                             Address::with_last_byte(4).abi_encode()
                         }
-                        AaveOracle::getAssetPriceCall::SELECTOR => {
-                            U256::from(AAVE_USD).abi_encode()
-                        }
-                        TokenMetadata::decimalsCall::SELECTOR => U256::from(18).abi_encode(),
+                        aggregate3Call::SELECTOR => aggregate_reply(&data, |call| {
+                            if call
+                                .callData
+                                .starts_with(&TokenMetadata::decimalsCall::SELECTOR)
+                            {
+                                U256::from(18).abi_encode()
+                            } else {
+                                assert!(
+                                    call.callData
+                                        .starts_with(&AaveOracle::getAssetPriceCall::SELECTOR)
+                                );
+                                U256::from(AAVE_USD).abi_encode()
+                            }
+                        }),
                         _ => panic!("unexpected selector {selector:?}"),
                     };
                     json!(Bytes::from(bytes))
@@ -275,7 +297,16 @@ async fn lagging_public_block_uses_one_resolved_latest_block() {
         venus_code: Bytes::new(),
         aave_code: Bytes::new(),
     };
-    let records = trial(&rpc, &contracts, &account, At::Block(100), Some(fixed), 42).await;
+    let records = trial(
+        &rpc,
+        &contracts,
+        &account,
+        At::Block(100),
+        Some(fixed),
+        42,
+        &mut TrialCache::default(),
+    )
+    .await;
     let record = best(&records).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(record.state_block, 101);
@@ -287,4 +318,408 @@ async fn lagging_public_block_uses_one_resolved_latest_block() {
         rpc.usage()
             .contains(&("eth_getBlockByNumber".to_owned(), 1))
     );
+}
+
+fn aggregate_reply(data: &[u8], reply: impl Fn(Call3) -> Vec<u8>) -> Vec<u8> {
+    let request = aggregate3Call::abi_decode(data).unwrap();
+    let values = request
+        .calls
+        .into_iter()
+        .map(|call| crate::borrowers::multicall::CallResult {
+            success: true,
+            returnData: reply(call).into(),
+        })
+        .collect();
+    aggregate3Call::abi_encode_returns(&values)
+}
+
+#[test]
+fn vai_does_not_take_a_debt_slot() {
+    let debt = Address::with_last_byte(1);
+    let other = Address::with_last_byte(2);
+    let collateral = Address::with_last_byte(3);
+    let position = Position {
+        debts: vec![
+            (VAI, U256::ONE, 9999.0),
+            (debt, U256::ONE, 10.0),
+            (other, U256::ONE, 5.0),
+        ],
+        collaterals: vec![(collateral, U256::ONE, 10.0)],
+    };
+    assert_eq!(
+        pairs(&position),
+        vec![(debt, collateral), (other, collateral)]
+    );
+}
+
+#[derive(Default)]
+struct Trace {
+    quotes: Vec<(usize, U256)>,
+    pricing_batches: usize,
+    simulations: Vec<(U256, Bytes)>,
+    mid_balance_reads: usize,
+}
+
+fn fixture_address(n: u8) -> Address {
+    Address::repeat_byte(n)
+}
+
+fn quote_reply(call: Call3) -> Vec<u8> {
+    let input = quoteExactInputCall::abi_decode(&call.callData).unwrap();
+    let selected = candidate_paths(
+        Address::from_slice(&input.path[..20]),
+        Address::from_slice(&input.path[input.path.len() - 20..]),
+    );
+    quoteExactInputCall::abi_encode_returns(&quoteExactInputReturn {
+        amountOut: U256::from(if input.path == selected[2] { 100 } else { 1 }),
+        sqrtPriceX96AfterList: vec![],
+        initializedTicksCrossedList: vec![],
+        gasEstimate: U256::ZERO,
+    })
+}
+
+fn automatic_rpc(trace: std::sync::Arc<std::sync::Mutex<Trace>>, late_lag: bool) -> Rpc {
+    let debt = fixture_address(11);
+    Rpc::fake(
+        Logger::new(
+            &std::env::temp_dir().join(format!("bot-trial-{}", std::process::id())),
+            vec![],
+        ),
+        move |request| {
+            let method = request["method"].as_str().unwrap();
+            let params = &request["params"];
+            if method == "eth_gasPrice" {
+                return json!({"result":"0x1"});
+            }
+            if method == "eth_getBlockByNumber" {
+                assert!(late_lag);
+                // Preserve the completed block even when the latest retry cannot resolve a head.
+                return json!({"error":{"code":-32000,"message":"latest unavailable"}});
+            }
+            let mid = method == "eth_callMany";
+            let tx = if mid {
+                assert_eq!(
+                    params[1],
+                    json!({"blockNumber":"0x64","transactionIndex":14})
+                );
+                &params[0][0]["transactions"][0]
+            } else {
+                &params[0]
+            };
+            let to: Address = serde_json::from_value(tx["to"].clone()).unwrap();
+            let data: Bytes = serde_json::from_value(tx["data"].clone()).unwrap();
+            if method == "eth_estimateGas" {
+                return json!({"result":"0xf4240"});
+            }
+            let selector: [u8; 4] = data[..4].try_into().unwrap();
+            let bytes = match selector {
+                AavePool::ADDRESSES_PROVIDERCall::SELECTOR
+                | AaveAddressesProvider::getPriceOracleCall::SELECTOR
+                | AaveAddressesProvider::getPoolDataProviderCall::SELECTOR => {
+                    fixture_address(22).abi_encode()
+                }
+                MarketToken::underlyingCall::SELECTOR => to.abi_encode(),
+                AavePool::getReservesListCall::SELECTOR => vec![debt].abi_encode(),
+                aggregate3Call::SELECTOR => {
+                    let calls = aggregate3Call::abi_decode(&data).unwrap().calls;
+                    if calls[0].target == QUOTER {
+                        let input = quoteExactInputCall::abi_decode(&calls[0].callData).unwrap();
+                        trace
+                            .lock()
+                            .unwrap()
+                            .quotes
+                            .push((calls.len(), input.amountIn));
+                        aggregate_reply(&data, quote_reply)
+                    } else {
+                        trace.lock().unwrap().pricing_batches += 1;
+                        aggregate_reply(&data, |call| {
+                            match call.callData[..4].try_into().unwrap() {
+                                AaveOracle::getAssetPriceCall::SELECTOR => {
+                                    U256::from(AAVE_USD).abi_encode()
+                                }
+                                TokenMetadata::decimalsCall::SELECTOR => U256::ZERO.abi_encode(),
+                                closeFactorMantissaCall::SELECTOR => {
+                                    (WAD / U256::from(2)).abi_encode()
+                                }
+                                MarketToken::borrowBalanceStoredCall::SELECTOR => {
+                                    U256::from(4000).abi_encode()
+                                }
+                                AavePool::getUserAccountDataCall::SELECTOR => (
+                                    U256::from(8000 * AAVE_USD),
+                                    U256::from(4000 * AAVE_USD),
+                                    U256::ZERO,
+                                    U256::ZERO,
+                                    U256::ZERO,
+                                    WAD * U256::from(9) / U256::from(10),
+                                )
+                                    .abi_encode(),
+                                AaveDataProvider::getUserReserveDataCall::SELECTOR => {
+                                    assert!(mid);
+                                    trace.lock().unwrap().mid_balance_reads += 1;
+                                    (
+                                        U256::ZERO,
+                                        U256::from(1000),
+                                        U256::from(2000),
+                                        U256::ZERO,
+                                        U256::ZERO,
+                                        U256::ZERO,
+                                        U256::ZERO,
+                                        U256::ZERO,
+                                        true,
+                                    )
+                                        .abi_encode()
+                                }
+                                selector => panic!("unexpected subcall {selector:?}"),
+                            }
+                        })
+                    }
+                }
+                AaveV3Liquidator::liquidateCall::SELECTOR => {
+                    let call = AaveV3Liquidator::liquidateCall::abi_decode(&data).unwrap();
+                    if late_lag && call.collateralAsset == fixture_address(13) {
+                        return json!({"error":{"code":-32000,"message":"header not found"}});
+                    }
+                    trace
+                        .lock()
+                        .unwrap()
+                        .simulations
+                        .push((call.repayAmount, call.path));
+                    U256::from(10).abi_encode()
+                }
+                VenusLiquidator::liquidateCall::SELECTOR => {
+                    let call = VenusLiquidator::liquidateCall::abi_decode(&data).unwrap();
+                    trace
+                        .lock()
+                        .unwrap()
+                        .simulations
+                        .push((call.repayAmount, call.path));
+                    U256::from(10).abi_encode()
+                }
+                _ => panic!("unexpected selector {selector:?}"),
+            };
+            let value = Bytes::from(bytes);
+            if mid {
+                json!({"result":[[{"value":value.to_string().trim_start_matches("0x")}]]})
+            } else {
+                json!({"result":value})
+            }
+        },
+    )
+}
+
+fn automatic_account(protocol: Protocol) -> Account {
+    Account {
+        protocol,
+        borrower: fixture_address(9),
+        health: 0.9,
+        debt_usd: 4000.0,
+        position: Position {
+            debts: vec![(fixture_address(11), U256::from(4000), 4000.0)],
+            collaterals: vec![(fixture_address(12), U256::from(8000), 8000.0)],
+        },
+    }
+}
+
+async fn automatic(protocol: Protocol, expected: [u64; 3], quote_amounts: &[u64]) {
+    let trace = std::sync::Arc::new(std::sync::Mutex::new(Trace::default()));
+    let rpc = automatic_rpc(trace.clone(), false);
+    let contracts = Contracts {
+        venus_code: Bytes::new(),
+        aave_code: Bytes::new(),
+    };
+    let account = automatic_account(protocol);
+    let mut cache = TrialCache::default();
+    let selected = candidate_paths(fixture_address(12), fixture_address(11))[2].clone();
+    for block in [100, 101] {
+        let before: u64 = rpc.usage().iter().map(|(_, count)| count).sum();
+        let records = trial(
+            &rpc,
+            &contracts,
+            &account,
+            At::Block(block),
+            None,
+            0,
+            &mut cache,
+        )
+        .await;
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.repay)
+                .collect::<Vec<_>>(),
+            expected.map(U256::from)
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.error.is_none() && record.gas_estimated)
+        );
+        let trace = trace.lock().unwrap();
+        let mut unique = trace
+            .quotes
+            .iter()
+            .map(|&(_, amount)| amount)
+            .collect::<Vec<_>>();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique,
+            quote_amounts
+                .iter()
+                .copied()
+                .map(U256::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(trace.quotes.len(), 4 * quote_amounts.len());
+        assert!(trace.quotes.iter().all(|&(chunk, _)| chunk <= 10));
+        assert!(trace.simulations.iter().all(|(_, path)| path == &selected));
+        assert_eq!(trace.simulations.len(), (block as usize - 99) * 3);
+        assert_eq!(trace.pricing_batches, block as usize - 99);
+        if block == 101 {
+            let after: u64 = rpc.usage().iter().map(|(_, count)| count).sum();
+            // One pricing multicall, one gas price, three simulations, three estimates.
+            assert_eq!(after - before, 8);
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_venus_sizes_paths_and_warm_requests() {
+    automatic(Protocol::Venus, [2000, 1000, 500], &[525, 2100]).await;
+}
+
+#[tokio::test]
+async fn automatic_aave_sizes_paths_and_warm_requests() {
+    automatic(Protocol::Aave, [4000, 2000, 1000], &[4200]).await;
+}
+
+#[tokio::test]
+async fn automatic_midblock_reads_current_reserve_debt() {
+    let trace = std::sync::Arc::new(std::sync::Mutex::new(Trace::default()));
+    let rpc = automatic_rpc(trace.clone(), false);
+    let contracts = Contracts {
+        venus_code: Bytes::new(),
+        aave_code: Bytes::new(),
+    };
+    let account = automatic_account(Protocol::Aave);
+    let records = trial(
+        &rpc,
+        &contracts,
+        &account,
+        At::MidBlock {
+            block: 100,
+            tx_index: 14,
+        },
+        None,
+        0,
+        &mut TrialCache::default(),
+    )
+    .await;
+    assert_eq!(
+        records.iter().map(|r| r.repay).collect::<Vec<_>>(),
+        [3000, 1500, 750].map(U256::from)
+    );
+    assert!(
+        records
+            .iter()
+            .all(|r| r.error.is_none() && !r.gas_estimated)
+    );
+    assert_eq!(trace.lock().unwrap().mid_balance_reads, 1);
+}
+
+#[tokio::test]
+async fn late_lag_keeps_successes_from_the_first_pair() {
+    let rpc = automatic_rpc(Default::default(), true);
+    let contracts = Contracts {
+        venus_code: Bytes::new(),
+        aave_code: Bytes::new(),
+    };
+    let mut account = automatic_account(Protocol::Aave);
+    account
+        .position
+        .collaterals
+        .push((fixture_address(13), U256::from(7000), 7000.0));
+    let records = trial(
+        &rpc,
+        &contracts,
+        &account,
+        At::Block(100),
+        None,
+        0,
+        &mut TrialCache::default(),
+    )
+    .await;
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.error.is_none()
+                && r.state_block == 100
+                && r.collateral == fixture_address(12))
+            .count(),
+        3
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.collateral == fixture_address(13)
+                && r.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("lagging")))
+            .count(),
+        3
+    );
+    assert!(rpc.usage().contains(&("eth_getBlockByNumber".into(), 1)));
+}
+
+#[tokio::test]
+async fn quote_split_keeps_other_chunks_and_propagates_lag() {
+    for lag in [false, true] {
+        let collateral = fixture_address(12);
+        let debt = fixture_address(11);
+        let paths = candidate_paths(collateral, debt);
+        let failed_path = paths[10].clone();
+        let split_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let split = split_requests.clone();
+        let rpc = Rpc::fake(
+            Logger::new(
+                &std::env::temp_dir().join(format!("bot-trial-{}", std::process::id())),
+                vec![],
+            ),
+            move |request| {
+                let data: Bytes =
+                    serde_json::from_value(request["params"][0]["data"].clone()).unwrap();
+                let calls = aggregate3Call::abi_decode(&data).unwrap().calls;
+                if calls.len() == 5 {
+                    split.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if calls.len() == 10
+                    && quoteExactInputCall::abi_decode(&calls[0].callData)
+                        .unwrap()
+                        .path
+                        == failed_path
+                {
+                    let message = if lag {
+                        "header not found"
+                    } else {
+                        "quote chunk failed"
+                    };
+                    return json!({"error":{"code":-32000,"message":message}});
+                }
+                json!({"result":Bytes::from(aggregate_reply(&data, quote_reply))})
+            },
+        );
+        let result = State {
+            rpc: &rpc,
+            at: At::Block(100),
+        }
+        .quote(collateral, debt, U256::from(100))
+        .await;
+        if lag {
+            assert!(lagging(&result.unwrap_err()));
+            assert_eq!(split_requests.load(std::sync::atomic::Ordering::Relaxed), 0);
+        } else {
+            assert_eq!(result.unwrap(), paths[2]);
+            assert_eq!(split_requests.load(std::sync::atomic::Ordering::Relaxed), 2);
+        }
+    }
 }

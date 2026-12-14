@@ -1,7 +1,8 @@
 use crate::{
     abi::{
-        AAVE_POOL, AaveAddressesProvider, AaveOracle, AavePool, AaveV3Liquidator, COMPTROLLER,
-        Contracts, DUMMY_OWNER, SIM_ADDRESS, TokenMetadata, VBNB, VenusLiquidator, WBNB,
+        AAVE_POOL, AaveAddressesProvider, AaveDataProvider, AaveOracle, AavePool, AaveV3Liquidator,
+        COMPTROLLER, Contracts, DUMMY_OWNER, SIM_ADDRESS, TokenMetadata, VBNB, VenusLiquidator,
+        WBNB,
     },
     borrowers::{
         Account, Position, load_accounts,
@@ -16,7 +17,7 @@ use alloy::{
     sol_types::{Revert, SolCall, SolError},
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::future::join_all;
+use futures_util::{StreamExt, future::join_all, stream};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -25,6 +26,7 @@ use std::{
 
 const QUOTER: Address = address!("0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997");
 const USDT: Address = address!("0x55d398326f99059ff775485246999027b3197955");
+const VAI: Address = address!("0x4BD17003473389A42DAF6a0a729f6Fdb328BbBd7");
 const FEES: [u32; 4] = [100, 500, 2500, 10000];
 const WAD: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
 const AAVE_USD: u64 = 100_000_000;
@@ -93,8 +95,9 @@ pub fn repay_sizes(limit: U256) -> [U256; 3] {
 }
 
 pub fn pairs(position: &Position) -> Vec<(Address, Address)> {
-    let top_two = |assets: &[(Address, U256, f64)]| {
+    let top_two = |assets: &[(Address, U256, f64)], exclude_vai: bool| {
         let mut assets = assets.to_vec();
+        assets.retain(|asset| !exclude_vai || asset.0 != VAI);
         assets.sort_by(|a, b| b.2.total_cmp(&a.2));
         assets
             .into_iter()
@@ -102,8 +105,8 @@ pub fn pairs(position: &Position) -> Vec<(Address, Address)> {
             .map(|asset| asset.0)
             .collect::<Vec<_>>()
     };
-    let collateral = top_two(&position.collaterals);
-    top_two(&position.debts)
+    let collateral = top_two(&position.collaterals, false);
+    top_two(&position.debts, true)
         .into_iter()
         .flat_map(|debt| collateral.iter().map(move |&asset| (debt, asset)))
         .collect()
@@ -166,6 +169,16 @@ impl At {
             Self::Block(block) | Self::MidBlock { block, .. } => block,
         }
     }
+}
+
+/// Reuse across trials on the same network. Prices and balances are read per trial.
+#[derive(Default)]
+pub struct TrialCache {
+    oracle: Option<Address>,
+    reserves: Option<Vec<Address>>,
+    underlying: HashMap<Address, Address>,
+    decimals: HashMap<Address, u8>,
+    paths: HashMap<(Address, Address, usize), Bytes>,
 }
 
 pub struct FixedInputs {
@@ -280,56 +293,110 @@ impl State<'_> {
             .await
     }
 
-    async fn price(&self, oracle: Address, asset: Address) -> Result<U256> {
-        let price = self
-            .read(oracle, AaveOracle::getAssetPriceCall { asset })
-            .await?;
-        ensure!(!price.is_zero(), "missing price for {asset}");
-        Ok(price)
+    async fn aggregate(
+        &self,
+        calls: Vec<Call3>,
+    ) -> Result<Vec<crate::borrowers::multicall::CallResult>> {
+        let count = calls.len();
+        let results = self.read(MULTICALL3, aggregate3Call { calls }).await?;
+        ensure!(results.len() == count, "multicall result count mismatch");
+        Ok(results)
     }
 
     async fn quote(&self, collateral: Address, debt: Address, amount_in: U256) -> Result<Bytes> {
         let paths = candidate_paths(collateral, debt);
-        let groups = join_all(paths.chunks(10).map(|paths| async move {
-            let calls = paths
-                .iter()
-                .map(|path| Call3 {
-                    target: QUOTER,
-                    allowFailure: true,
-                    callData: quoteExactInputCall {
-                        path: path.clone(),
-                        amountIn: amount_in,
-                    }
-                    .abi_encode()
-                    .into(),
-                })
-                .collect();
-            let results = self.read(MULTICALL3, aggregate3Call { calls }).await?;
-            ensure!(
-                results.len() == paths.len(),
-                "quote multicall result count mismatch"
-            );
-            Ok::<_, anyhow::Error>(
-                results
-                    .into_iter()
-                    .zip(paths)
-                    .filter(|(result, _)| result.success),
-            )
-        }))
-        .await;
+        let mut groups = paths.chunks(10).collect::<Vec<_>>();
         let mut best = None;
-        for group in groups {
-            for (result, path) in group? {
-                let amount =
-                    quoteExactInputCall::abi_decode_returns_validate(&result.returnData)?.amountOut;
-                if best.as_ref().is_none_or(|&(out, _)| amount > out) {
-                    best = Some((amount, path));
+        while !groups.is_empty() {
+            let replies = join_all(groups.iter().map(|paths| {
+                self.aggregate(
+                    paths
+                        .iter()
+                        .map(|path| {
+                            subcall(
+                                QUOTER,
+                                quoteExactInputCall {
+                                    path: path.clone(),
+                                    amountIn: amount_in,
+                                },
+                            )
+                        })
+                        .collect(),
+                )
+            }))
+            .await;
+            let mut retry = Vec::new();
+            for (paths, reply) in groups.into_iter().zip(replies) {
+                match reply {
+                    Ok(results) => {
+                        for (path, result) in paths.iter().zip(results) {
+                            if let Ok(out) = decode_subcall::<quoteExactInputCall>(&result)
+                                && best
+                                    .as_ref()
+                                    .is_none_or(|&(amount, _)| out.amountOut > amount)
+                            {
+                                best = Some((out.amountOut, path));
+                            }
+                        }
+                    }
+                    Err(err) if lagging(&err) => return Err(err),
+                    Err(_) if paths.len() > 1 => {
+                        let (first, second) = paths.split_at(paths.len() / 2);
+                        retry.extend([first, second]);
+                    }
+                    Err(_) => {}
                 }
             }
+            groups = retry;
         }
         best.map(|(_, path)| path.clone())
             .context("no candidate swap path quoted")
     }
+}
+
+fn subcall(target: Address, call: impl SolCall) -> Call3 {
+    Call3 {
+        target,
+        allowFailure: true,
+        callData: call.abi_encode().into(),
+    }
+}
+
+fn decode_subcall<C: SolCall>(
+    result: &crate::borrowers::multicall::CallResult,
+) -> Result<C::Return> {
+    ensure!(result.success, "{} multicall subcall failed", C::SIGNATURE);
+    Ok(C::abi_decode_returns_validate(&result.returnData)?)
+}
+
+fn lagging(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<RpcError>() == Some(&RpcError::Lagging)
+}
+
+type AccountData = <AavePool::getUserAccountDataCall as SolCall>::Return;
+
+struct Snapshot {
+    prices: HashMap<Address, U256>,
+    balances: HashMap<Address, U256>,
+    aave: Option<AccountData>,
+    venus_factor: U256,
+}
+
+impl Snapshot {
+    fn price(&self, asset: Address) -> Result<U256> {
+        self.prices
+            .get(&asset)
+            .copied()
+            .filter(|price| !price.is_zero())
+            .with_context(|| format!("missing price for {asset}"))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pricing {
+    debt: f64,
+    bnb: f64,
+    decimals: u8,
 }
 
 fn parse_bytes(text: &str) -> Result<Bytes> {
@@ -409,28 +476,29 @@ impl Attempt<'_> {
         }
     }
 
-    fn finish(&self, mut rec: TrialRecord, result: Result<()>) -> Result<TrialRecord> {
+    fn finish(&self, mut rec: TrialRecord, result: Result<()>) -> TrialRecord {
         if let Err(err) = result {
             rec.error = Some(match err.downcast_ref::<RpcError>() {
-                Some(RpcError::Lagging) => return Err(err),
                 Some(RpcError::Revert(data)) => self.state.rpc.redact_error(&revert_reason(data)),
                 _ => self.state.rpc.redact_error(&format!("{err:#}")),
             });
         }
-        rec.finished_ms = now_ms();
+        if rec.finished_ms == 0 {
+            rec.finished_ms = now_ms();
+        }
         self.state.rpc.log_trial(json!({
             "protocol":rec.protocol.as_str(),"borrower":rec.borrower,"state_block":rec.state_block,
             "debt":rec.debt,"collateral":rec.collateral,"repay":rec.repay,
             "net_usd":rec.net_usd,"gas_estimated":rec.gas_estimated
         }), rec.error.as_deref());
-        Ok(rec)
+        rec
     }
 
     async fn simulate(
         &self,
         rec: &mut TrialRecord,
-        debt_asset: Address,
         path: Bytes,
+        pricing: Option<Pricing>,
     ) -> Result<()> {
         let (data, code) = match rec.protocol {
             Protocol::Venus => (
@@ -460,152 +528,360 @@ impl Attempt<'_> {
         };
         let tx = json!({"from":DUMMY_OWNER,"to":SIM_ADDRESS,"data":Bytes::from(data)});
         let overrides = json!({(SIM_ADDRESS.to_string()):{"code":code}});
-        let bytes = self.state.call(tx.clone(), &overrides).await?;
-        let profit = AaveV3Liquidator::liquidateCall::abi_decode_returns_validate(&bytes)?;
+        let estimate = async {
+            if matches!(self.state.at, At::Block(_)) {
+                let value = self
+                    .state
+                    .rpc
+                    .call("eth_estimateGas", self.state.block_params(&tx, &overrides))
+                    .await
+                    .ok()?;
+                return u64::try_from(quantity(value).ok()?)
+                    .ok()
+                    .filter(|&gas| gas != 0);
+            }
+            None
+        };
+        let (bytes, gas) = tokio::join!(self.state.call(tx.clone(), &overrides), estimate);
+        let profit = AaveV3Liquidator::liquidateCall::abi_decode_returns_validate(&bytes?)?;
         rec.profit = Some(profit);
-        if let At::Block(_) = self.state.at
-            && let Ok(value) = self
-                .state
-                .rpc
-                .call("eth_estimateGas", self.state.block_params(&tx, &overrides))
-                .await
-            && let Ok(gas) = quantity(value).and_then(|gas| Ok(u64::try_from(gas)?))
-            && gas != 0
-        {
+        if let Some(gas) = gas {
             rec.gas_used = gas;
             rec.gas_estimated = true;
         }
+        if let Some(pricing) = pricing {
+            Self::apply_pricing(rec, pricing);
+        }
+        Ok(())
+    }
 
-        let oracle = self.state.oracle().await?;
-        let (price, bnb, decimals) = tokio::try_join!(
-            self.state.price(oracle, debt_asset),
-            self.state.price(oracle, WBNB),
-            self.state.read(debt_asset, TokenMetadata::decimalsCall {}),
-        )?;
-        let price = f64::from(price) / AAVE_USD as f64;
-        let bnb = f64::from(bnb) / AAVE_USD as f64;
-        rec.profit_usd = Some(profit_usd(profit, price, decimals));
+    fn apply_pricing(rec: &mut TrialRecord, pricing: Pricing) {
+        let profit = rec.profit.expect("simulation succeeded");
+        rec.profit_usd = Some(profit_usd(profit, pricing.debt, pricing.decimals));
         rec.net_usd = Some(net_usd(
             profit,
-            price,
-            decimals,
+            pricing.debt,
+            pricing.decimals,
             rec.gas_used,
             rec.gas_price,
-            bnb,
+            pricing.bnb,
         ));
-        Ok(())
     }
 
-    async fn require_flash_reserve(&self, debt: Address) -> Result<()> {
-        let reserves = self
-            .state
-            .read(AAVE_POOL, AavePool::getReservesListCall {})
-            .await?;
-        ensure!(reserves.contains(&debt), "DebtNotOnAave ({debt})");
-        Ok(())
-    }
-
-    async fn fixed(&self, input: &FixedInputs) -> Result<Vec<TrialRecord>> {
+    async fn fixed(&self, input: &FixedInputs, cache: &mut TrialCache) -> Result<Vec<TrialRecord>> {
         let mut rec = self.record(input.debt, input.collateral, input.repay, input.gas_price);
         let result = async {
             ensure!(!input.repay.is_zero(), "zero repay amount");
-            let debt = self.state.underlying(rec.protocol, rec.debt).await?;
+            let debt = if rec.protocol == Protocol::Aave {
+                rec.debt
+            } else if let Some(&asset) = cache.underlying.get(&rec.debt) {
+                asset
+            } else {
+                let asset = self.state.underlying(rec.protocol, rec.debt).await?;
+                cache.underlying.insert(rec.debt, asset);
+                asset
+            };
             if rec.protocol == Protocol::Venus {
-                self.require_flash_reserve(debt).await?;
+                self.reserves(cache).await?;
+                ensure!(
+                    cache
+                        .reserves
+                        .as_ref()
+                        .is_some_and(|list| list.contains(&debt)),
+                    "DebtNotOnAave ({debt})"
+                );
             }
-            self.simulate(&mut rec, debt, input.path.clone()).await
+            self.simulate(&mut rec, input.path.clone(), None).await?;
+            self.snapshot(cache, &[debt], &[], false)
+                .await?
+                .pricing(cache, debt)
+                .map(|pricing| Self::apply_pricing(&mut rec, pricing))
         }
         .await;
-        Ok(vec![self.finish(rec, result)?])
+        if result.as_ref().is_err_and(lagging) {
+            return Err(result.unwrap_err());
+        }
+        Ok(vec![self.finish(rec, result)])
     }
 
-    async fn sizes(&self, debt: Address, collateral: Address) -> Result<[U256; 3]> {
+    async fn reserves(&self, cache: &mut TrialCache) -> Result<()> {
+        if cache.reserves.is_none() {
+            cache.reserves = Some(
+                self.state
+                    .read(AAVE_POOL, AavePool::getReservesListCall {})
+                    .await?,
+            );
+        }
+        Ok(())
+    }
+
+    async fn snapshot(
+        &self,
+        cache: &mut TrialCache,
+        assets: &[Address],
+        markets: &[Address],
+        automatic: bool,
+    ) -> Result<Snapshot> {
         let state = &self.state;
-        match self.account.protocol {
-            Protocol::Venus => {
-                let (balance, factor) = tokio::try_join!(
-                    state.read(
-                        debt,
-                        MarketToken::borrowBalanceStoredCall {
-                            borrower: self.account.borrower
-                        }
-                    ),
-                    state.read(COMPTROLLER, closeFactorMantissaCall {}),
-                )?;
-                Ok(repay_sizes(balance * factor / WAD))
-            }
-            Protocol::Aave => {
+        let protocol = self.account.protocol;
+        let borrower = self.account.borrower;
+        let oracle = match cache.oracle {
+            Some(oracle) => oracle,
+            None => {
                 let oracle = state.oracle().await?;
-                let (data, price, collateral_price, decimals, collateral_decimals) = tokio::try_join!(
-                    state.read(
-                        AAVE_POOL,
-                        AavePool::getUserAccountDataCall {
-                            user: self.account.borrower
-                        }
-                    ),
-                    state.price(oracle, debt),
-                    state.price(oracle, collateral),
-                    state.read(debt, TokenMetadata::decimalsCall {}),
-                    state.read(collateral, TokenMetadata::decimalsCall {}),
-                )?;
-                let unit = U256::from(10)
-                    .checked_pow(U256::from(decimals))
-                    .context("invalid debt decimals")?;
-                let collateral_unit = U256::from(10)
-                    .checked_pow(U256::from(collateral_decimals))
-                    .context("invalid collateral decimals")?;
-                let balance = holding(&self.account.position.debts, debt)?.1;
-                let collateral_base = holding(&self.account.position.collaterals, collateral)?.1
-                    * collateral_price
-                    / collateral_unit;
-                let limit = aave_close_limit(
-                    data.healthFactor,
-                    balance,
-                    data.totalDebtBase,
-                    price,
-                    unit,
-                    collateral_base,
-                );
-                Ok(repay_sizes(limit).map(|repay| {
-                    if repay.is_zero() {
-                        repay
-                    } else {
-                        aave_avoid_dust(repay, balance, limit, price, unit)
-                    }
-                }))
+                cache.oracle = Some(oracle);
+                oracle
+            }
+        };
+        let mut calls = Vec::new();
+        let mut price_assets = vec![WBNB];
+        for &asset in assets {
+            if !price_assets.contains(&asset) {
+                price_assets.push(asset);
             }
         }
+        calls.extend(
+            price_assets
+                .iter()
+                .map(|&asset| subcall(oracle, AaveOracle::getAssetPriceCall { asset })),
+        );
+        let missing = assets
+            .iter()
+            .copied()
+            .filter(|asset| !cache.decimals.contains_key(asset))
+            .collect::<Vec<_>>();
+        calls.extend(
+            missing
+                .iter()
+                .map(|&asset| subcall(asset, TokenMetadata::decimalsCall {})),
+        );
+        let mid_aave =
+            automatic && protocol == Protocol::Aave && matches!(state.at, At::MidBlock { .. });
+        if automatic {
+            match protocol {
+                Protocol::Venus => {
+                    calls.push(subcall(COMPTROLLER, closeFactorMantissaCall {}));
+                    calls.extend(markets.iter().map(|&debt| {
+                        subcall(debt, MarketToken::borrowBalanceStoredCall { borrower })
+                    }));
+                }
+                Protocol::Aave => {
+                    calls.push(subcall(
+                        AAVE_POOL,
+                        AavePool::getUserAccountDataCall { user: borrower },
+                    ));
+                    if mid_aave {
+                        let provider = state
+                            .read(AAVE_POOL, AavePool::ADDRESSES_PROVIDERCall {})
+                            .await?;
+                        let data = state
+                            .read(provider, AaveAddressesProvider::getPoolDataProviderCall {})
+                            .await?;
+                        calls.extend(markets.iter().map(|&asset| {
+                            subcall(
+                                data,
+                                AaveDataProvider::getUserReserveDataCall {
+                                    asset,
+                                    user: borrower,
+                                },
+                            )
+                        }));
+                    }
+                }
+            }
+        }
+        let replies = state.aggregate(calls).await?;
+        let mut replies = replies.iter();
+        let mut snapshot = Snapshot {
+            prices: HashMap::new(),
+            balances: HashMap::new(),
+            aave: None,
+            venus_factor: U256::ZERO,
+        };
+        for asset in price_assets {
+            if let Ok(price) =
+                decode_subcall::<AaveOracle::getAssetPriceCall>(replies.next().unwrap())
+            {
+                snapshot.prices.insert(asset, price);
+            }
+        }
+        for asset in missing {
+            if let Ok(decimals) =
+                decode_subcall::<TokenMetadata::decimalsCall>(replies.next().unwrap())
+            {
+                cache.decimals.insert(asset, decimals);
+            }
+        }
+        if automatic {
+            match protocol {
+                Protocol::Venus => {
+                    snapshot.venus_factor =
+                        decode_subcall::<closeFactorMantissaCall>(replies.next().unwrap())?;
+                    for &market in markets {
+                        if let Ok(balance) = decode_subcall::<MarketToken::borrowBalanceStoredCall>(
+                            replies.next().unwrap(),
+                        ) {
+                            snapshot.balances.insert(market, balance);
+                        }
+                    }
+                }
+                Protocol::Aave => {
+                    snapshot.aave = Some(decode_subcall::<AavePool::getUserAccountDataCall>(
+                        replies.next().unwrap(),
+                    )?);
+                    for &market in markets {
+                        let balance = if mid_aave {
+                            decode_subcall::<AaveDataProvider::getUserReserveDataCall>(
+                                replies.next().unwrap(),
+                            )
+                            .map(|data| data.currentStableDebt + data.currentVariableDebt)
+                            .ok()
+                        } else {
+                            Some(holding(&self.account.position.debts, market)?.1)
+                        };
+                        if let Some(balance) = balance {
+                            snapshot.balances.insert(market, balance);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
-    async fn auto(&self) -> Result<Vec<TrialRecord>> {
+    fn sizes(
+        &self,
+        snapshot: &Snapshot,
+        cache: &TrialCache,
+        debt: Address,
+        collateral: Address,
+    ) -> Result<[U256; 3]> {
+        let balance = *snapshot
+            .balances
+            .get(&debt)
+            .context("missing debt balance")?;
+        let Some(data) = &snapshot.aave else {
+            return Ok(repay_sizes(balance * snapshot.venus_factor / WAD));
+        };
+        let unit = cache.unit(debt)?;
+        let price = snapshot.price(debt)?;
+        let collateral_base = holding(&self.account.position.collaterals, collateral)?.1
+            * snapshot.price(collateral)?
+            / cache.unit(collateral)?;
+        let limit = aave_close_limit(
+            data.healthFactor,
+            balance,
+            data.totalDebtBase,
+            price,
+            unit,
+            collateral_base,
+        );
+        Ok(repay_sizes(limit).map(|repay| {
+            if repay.is_zero() {
+                repay
+            } else {
+                aave_avoid_dust(repay, balance, limit, price, unit)
+            }
+        }))
+    }
+
+    async fn auto(&self, cache: &mut TrialCache) -> Result<Vec<(TrialRecord, Result<()>)>> {
         let pairs = pairs(&self.account.position);
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
-        let gas_price = quantity(self.state.rpc.call("eth_gasPrice", json!([])).await?)?;
-        let mut paths = HashMap::new();
-        let mut records = Vec::new();
-        for (debt, collateral) in pairs {
-            let setup = async {
-                let debt_asset = self.state.underlying(self.account.protocol, debt).await?;
-                if self.account.protocol == Protocol::Venus {
-                    self.require_flash_reserve(debt_asset).await?;
+        let protocol = self.account.protocol;
+        let state = &self.state;
+        let mut markets = Vec::new();
+        for &(debt, collateral) in &pairs {
+            for market in [debt, collateral] {
+                if !markets.contains(&market) {
+                    markets.push(market);
                 }
-                let collateral_asset = self
-                    .state
-                    .underlying(self.account.protocol, collateral)
-                    .await?;
-                let sizes = self.sizes(debt, collateral).await?;
-                Ok::<_, anyhow::Error>((debt_asset, collateral_asset, sizes))
             }
-            .await;
-            let (debt_asset, collateral_asset, sizes) = match setup {
+        }
+        let mut underlying_errors = HashMap::new();
+        if protocol == Protocol::Venus {
+            let missing = markets
+                .iter()
+                .copied()
+                .filter(|market| !cache.underlying.contains_key(market));
+            for (market, result) in
+                join_all(missing.map(|market| async move {
+                    (market, state.underlying(protocol, market).await)
+                }))
+                .await
+            {
+                match result {
+                    Ok(asset) => {
+                        cache.underlying.insert(market, asset);
+                    }
+                    Err(error) => {
+                        underlying_errors.insert(market, error);
+                    }
+                }
+            }
+            self.reserves(cache).await?;
+        }
+        let underlying = markets
+            .iter()
+            .filter_map(|market| cache.underlying.get(market).map(|asset| (*market, *asset)))
+            .collect::<HashMap<_, _>>();
+        let asset = |market| match protocol {
+            Protocol::Aave => Some(market),
+            Protocol::Venus => underlying.get(&market).copied(),
+        };
+        let mut assets = markets
+            .iter()
+            .filter_map(|&market| asset(market))
+            .collect::<Vec<_>>();
+        assets.sort_unstable();
+        assets.dedup();
+        let mut debts = pairs.iter().map(|pair| pair.0).collect::<Vec<_>>();
+        debts.dedup();
+        let (gas, snapshot) = tokio::join!(
+            state.rpc.call("eth_gasPrice", json!([])),
+            self.snapshot(cache, &assets, &debts, true),
+        );
+        let gas_price = quantity(gas?)?;
+        let snapshot = snapshot?;
+        let mut records = Vec::new();
+        let mut work = Vec::new();
+        let mut missing_paths = HashMap::new();
+        for (debt, collateral) in pairs {
+            let setup = (|| {
+                let debt_asset = asset(debt).context("missing debt underlying")?;
+                if protocol == Protocol::Venus {
+                    ensure!(
+                        cache
+                            .reserves
+                            .as_ref()
+                            .is_some_and(|list| list.contains(&debt_asset)),
+                        "DebtNotOnAave ({debt_asset})"
+                    );
+                }
+                let collateral_asset =
+                    asset(collateral).context("missing collateral underlying")?;
+                let pricing = snapshot.pricing(cache, debt_asset)?;
+                let sizes = self.sizes(&snapshot, cache, debt, collateral)?;
+                ensure!(!sizes[0].is_zero(), "zero repay limit");
+                Ok::<_, anyhow::Error>((debt_asset, collateral_asset, pricing, sizes))
+            })();
+            let (debt_asset, collateral_asset, pricing, sizes) = match setup {
                 Ok(setup) => setup,
-                Err(err) => {
-                    records.push(self.finish(
+                Err(error) => {
+                    let error = if [debt, collateral]
+                        .iter()
+                        .any(|market| underlying_errors.get(market).is_some_and(lagging))
+                    {
+                        RpcError::Lagging.into()
+                    } else {
+                        error
+                    };
+                    records.push((
                         self.record(debt, collateral, U256::ZERO, gas_price),
-                        Err(err),
-                    )?);
+                        Err(error),
+                    ));
                     continue;
                 }
             };
@@ -615,49 +891,126 @@ impl Attempt<'_> {
                     continue;
                 }
                 tried.push(repay);
-                let mut rec = self.record(debt, collateral, repay, gas_price);
-                let result = async {
-                    let path = if collateral_asset == debt_asset {
-                        Bytes::new()
-                    } else {
-                        let (_, debt_amount, debt_usd) =
-                            holding(&self.account.position.debts, debt)?;
-                        let (_, collateral_amount, collateral_usd) =
-                            holding(&self.account.position.collaterals, collateral)?;
-                        let amount_in = f64::from(repay) / f64::from(debt_amount) * debt_usd * 1.05
-                            / collateral_usd
-                            * f64::from(collateral_amount);
-                        ensure!(
-                            amount_in.is_finite() && amount_in >= 1.0,
-                            "invalid quote amount"
-                        );
-                        let amount_in = U256::from(amount_in);
-                        let key = (collateral_asset, debt_asset, amount_in.to_string().len());
-                        if let Some(path) = paths.get(&key) {
-                            Bytes::clone(path)
-                        } else {
-                            let path = self
-                                .state
-                                .quote(collateral_asset, debt_asset, amount_in)
-                                .await?;
-                            paths.insert(key, path.clone());
-                            path
+                let rec = self.record(debt, collateral, repay, gas_price);
+                let key = if collateral_asset == debt_asset {
+                    None
+                } else {
+                    match self.quote_amount(debt, collateral, repay) {
+                        Ok(amount) => {
+                            let key = (collateral_asset, debt_asset, amount.to_string().len());
+                            if !cache.paths.contains_key(&key) {
+                                missing_paths.entry(key).or_insert(amount);
+                            }
+                            Some(key)
                         }
-                    };
-                    self.simulate(&mut rec, debt_asset, path).await
-                }
-                .await;
-                records.push(self.finish(rec, result)?);
-            }
-            if tried.is_empty() {
-                records.push(self.finish(
-                    self.record(debt, collateral, U256::ZERO, gas_price),
-                    Err(anyhow::anyhow!("zero repay limit")),
-                )?);
+                        Err(error) => {
+                            records.push((rec, Err(error)));
+                            continue;
+                        }
+                    }
+                };
+                work.push((rec, pricing, key));
             }
         }
+        let mut quote_errors = HashMap::new();
+        let quotes = stream::iter(missing_paths)
+            .map(|(key @ (collateral, debt, _), amount)| async move {
+                (key, state.quote(collateral, debt, amount).await)
+            })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+        for (key, result) in quotes {
+            match result {
+                Ok(path) => {
+                    cache.paths.insert(key, path);
+                }
+                Err(error) => {
+                    quote_errors.insert(key, error);
+                }
+            }
+        }
+        let paths = &cache.paths;
+        let errors = &quote_errors;
+        let mut computed = stream::iter(work.into_iter().enumerate())
+            .map(|(index, (mut rec, pricing, key))| async move {
+                let result = match key {
+                    None => self.simulate(&mut rec, Bytes::new(), Some(pricing)).await,
+                    Some(key) => match paths.get(&key) {
+                        Some(path) => self.simulate(&mut rec, path.clone(), Some(pricing)).await,
+                        None if errors.get(&key).is_some_and(lagging) => {
+                            Err(RpcError::Lagging.into())
+                        }
+                        None => Err(anyhow::anyhow!("{:#}", errors[&key])),
+                    },
+                };
+                rec.finished_ms = now_ms();
+                (index, (rec, result))
+            })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+        computed.sort_unstable_by_key(|(index, _)| *index);
+        records.extend(computed.into_iter().map(|(_, record)| record));
         Ok(records)
     }
+
+    fn quote_amount(&self, debt: Address, collateral: Address, repay: U256) -> Result<U256> {
+        let (_, debt_amount, debt_usd) = holding(&self.account.position.debts, debt)?;
+        let (_, collateral_amount, collateral_usd) =
+            holding(&self.account.position.collaterals, collateral)?;
+        let amount = f64::from(repay)
+            * (debt_usd / f64::from(debt_amount))
+            * (f64::from(collateral_amount) / collateral_usd)
+            * 1.05;
+        ensure!(amount.is_finite() && amount >= 1.0, "invalid quote amount");
+        Ok(U256::from(amount))
+    }
+}
+
+impl TrialCache {
+    fn unit(&self, asset: Address) -> Result<U256> {
+        let decimals = *self
+            .decimals
+            .get(&asset)
+            .context("missing token decimals")?;
+        U256::from(10)
+            .checked_pow(U256::from(decimals))
+            .context("invalid token decimals")
+    }
+}
+
+impl Snapshot {
+    fn pricing(&self, cache: &TrialCache, asset: Address) -> Result<Pricing> {
+        Ok(Pricing {
+            debt: f64::from(self.price(asset)?) / AAVE_USD as f64,
+            bnb: f64::from(self.price(WBNB)?) / AAVE_USD as f64,
+            decimals: *cache
+                .decimals
+                .get(&asset)
+                .context("missing token decimals")?,
+        })
+    }
+}
+
+async fn run(
+    attempt: &Attempt<'_>,
+    fixed: Option<&FixedInputs>,
+    cache: &mut TrialCache,
+) -> Result<(Vec<TrialRecord>, bool)> {
+    if let Some(input) = fixed {
+        return attempt
+            .fixed(input, cache)
+            .await
+            .map(|records| (records, false));
+    }
+    let mut lag = false;
+    let mut records = Vec::new();
+    for (record, result) in attempt.auto(cache).await? {
+        lag |= result.as_ref().is_err_and(lagging);
+        records.push(attempt.finish(record, result));
+    }
+    Ok((records, lag))
 }
 
 fn holding(assets: &[(Address, U256, f64)], asset: Address) -> Result<(Address, U256, f64)> {
@@ -675,6 +1028,7 @@ pub async fn trial(
     at: At,
     fixed: Option<FixedInputs>,
     head_received_ms: u64,
+    cache: &mut TrialCache,
 ) -> Vec<TrialRecord> {
     let mut attempt = Attempt {
         state: State { rpc, at },
@@ -682,10 +1036,6 @@ pub async fn trial(
         contracts,
         head_received_ms,
         started_ms: now_ms(),
-    };
-    let run = async |attempt: &Attempt<'_>| match &fixed {
-        Some(input) => attempt.fixed(input).await,
-        None => attempt.auto().await,
     };
     let retry = async |attempt: &mut Attempt<'_>| {
         // Resolve latest once and pin all reads and simulations to that block.
@@ -696,37 +1046,46 @@ pub async fn trial(
         attempt.state.at = At::Block(block);
         Ok::<_, anyhow::Error>(block)
     };
-    let result = run(&attempt).await;
-    let result = match result {
-        Err(err)
-            if err.downcast_ref::<RpcError>() == Some(&RpcError::Lagging)
-                && matches!(at, At::Block(_))
-                && !rpc.is_archive() =>
-        {
-            match retry(&mut attempt).await {
-                Ok(block) if fixed.is_none() => {
-                    match load_accounts(rpc, account.protocol, &[account.borrower], block)
-                        .await
-                        .pop()
-                    {
-                        Some(Ok(account)) => {
-                            run(&Attempt {
+    let result = run(&attempt, fixed.as_ref(), cache).await;
+    let should_retry = matches!(at, At::Block(_))
+        && !rpc.is_archive()
+        && match &result {
+            Ok((_, lag)) => *lag,
+            Err(error) => lagging(error),
+        };
+    let mut completed = Vec::new();
+    let result = if should_retry {
+        if let Ok((records, _)) = result {
+            completed = records;
+        }
+        match retry(&mut attempt).await {
+            Ok(block) if fixed.is_none() => {
+                match load_accounts(rpc, account.protocol, &[account.borrower], block)
+                    .await
+                    .pop()
+                {
+                    Some(Ok(account)) => {
+                        run(
+                            &Attempt {
                                 account: &account,
                                 ..attempt
-                            })
-                            .await
-                        }
-                        Some(Err((_, error))) => Err(anyhow::anyhow!(error)),
-                        None => Err(anyhow::anyhow!("missing latest account")),
+                            },
+                            fixed.as_ref(),
+                            cache,
+                        )
+                        .await
                     }
+                    Some(Err((_, error))) => Err(anyhow::anyhow!(error)),
+                    None => Err(anyhow::anyhow!("missing latest account")),
                 }
-                Ok(_) => run(&attempt).await,
-                Err(err) => Err(err),
             }
+            Ok(_) => run(&attempt, fixed.as_ref(), cache).await,
+            Err(err) => Err(err),
         }
-        result => result,
+    } else {
+        result
     };
-    result.unwrap_or_else(|err| {
+    completed.extend(result.map(|(records, _)| records).unwrap_or_else(|err| {
         let mut rec = match fixed {
             Some(input) => {
                 attempt.record(input.debt, input.collateral, input.repay, input.gas_price)
@@ -735,8 +1094,9 @@ pub async fn trial(
         };
         // A second lag failure is a trial error, just like other RPC failures.
         rec.error = Some(rpc.redact_error(&format!("{err:#}")));
-        attempt.finish(rec, Ok(())).into_iter().collect()
-    })
+        vec![attempt.finish(rec, Ok(()))]
+    }));
+    completed
 }
 
 #[cfg(test)]
