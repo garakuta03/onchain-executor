@@ -61,6 +61,28 @@ contract LiquidatorBaseTest is Test {
         liquidator.run(job);
     }
 
+    function test_revertsWhenBelowMinProfitDespiteDonation() public {
+        debt.mint(address(liquidator), 50);
+        job.minProfit = PROFIT + 1;
+        vm.expectRevert(abi.encodeWithSelector(LiquidatorBase.ProfitTooLow.selector, PROFIT, PROFIT + 1));
+        liquidator.run(job);
+    }
+
+    function test_constructorRejectsZeroAddresses() public {
+        vm.prank(address(0));
+        vm.expectRevert(LiquidatorBase.ZeroAddress.selector);
+        new Harness(RECEIVER, address(pool), address(router));
+
+        vm.expectRevert(LiquidatorBase.ZeroAddress.selector);
+        new Harness(address(0), address(pool), address(router));
+
+        vm.expectRevert(LiquidatorBase.ZeroAddress.selector);
+        new Harness(RECEIVER, address(0), address(router));
+
+        vm.expectRevert(LiquidatorBase.ZeroAddress.selector);
+        new Harness(RECEIVER, address(pool), address(0));
+    }
+
     function test_revertsWhenRepaymentIsShortDespiteDonation() public {
         router.setAmountOut(PRINCIPAL);
         debt.mint(address(liquidator), 50);
@@ -98,6 +120,8 @@ contract LiquidatorBaseTest is Test {
         (bool success,) = address(liquidator).call{value: 1 ether}("");
         assertTrue(success);
 
+        vm.expectEmit(true, true, true, true, address(liquidator));
+        emit LiquidationExecuted(BORROWER, address(debt), address(collateral), PRINCIPAL, 110, 2, PROFIT);
         assertEq(liquidator.run(job), baselineProfit);
         assertEq(debt.balanceOf(RECEIVER), 2 * baselineProfit);
         assertEq(debt.balanceOf(address(liquidator)), 50);

@@ -31,6 +31,7 @@ abstract contract LiquidatorBase {
     );
     event Rescued(address indexed token, uint256 amount);
 
+    error ZeroAddress();
     error NotOwner();
     error NotFlashPool();
     error BadInitiator();
@@ -42,6 +43,12 @@ abstract contract LiquidatorBase {
     address public immutable swapRouter;
 
     constructor(address owner_, address profitReceiver_, address flashPool_, address swapRouter_) {
+        if (
+            owner_ == address(0) || profitReceiver_ == address(0) || flashPool_ == address(0)
+                || swapRouter_ == address(0)
+        ) {
+            revert ZeroAddress();
+        }
         owner = owner_;
         profitReceiver = profitReceiver_;
         flashPool = flashPool_;
