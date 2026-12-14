@@ -1,0 +1,9 @@
+.env
+lib/
+dependencies/
+out/
+cache/
+node_modules/
+verification/logs/
+verification/discovery/state/
+.superpowers/
