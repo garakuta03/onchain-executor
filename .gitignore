@@ -7,3 +7,5 @@ node_modules/
 verification/logs/
 verification/discovery/state/
 .superpowers/
+state/
+bot/target/
