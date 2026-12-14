@@ -128,7 +128,7 @@ fn credential<'a>(text: &'a str, lower: &str) -> Option<(&'a str, usize)> {
     (len > 0).then_some((&text[..name.len()], text.len() - value.len() + len))
 }
 
-fn sanitize(value: Value, secrets: &[String]) -> Value {
+pub(crate) fn sanitize(value: Value, secrets: &[String]) -> Value {
     match value {
         Value::String(s) => Value::String(scrub(&s, secrets)),
         Value::Array(items) => {

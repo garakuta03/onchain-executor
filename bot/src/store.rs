@@ -1,0 +1,407 @@
+#[cfg(test)]
+mod tests;
+
+use crate::log::{redact, sanitize};
+use alloy::primitives::{Address, B256, U256};
+use anyhow::Result;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use serde_json::Value;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Venus,
+    Aave,
+}
+
+impl Protocol {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Venus => "Venus",
+            Self::Aave => "Aave",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    OutOfScope,
+    MidBlock,
+    Missed,
+    Late,
+    Unprofitable,
+    InTime,
+    Pending,
+}
+
+impl Class {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OutOfScope => "OutOfScope",
+            Self::MidBlock => "MidBlock",
+            Self::Missed => "Missed",
+            Self::Late => "Late",
+            Self::Unprofitable => "Unprofitable",
+            Self::InTime => "InTime",
+            Self::Pending => "Pending",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrialRecord {
+    pub protocol: Protocol,
+    pub borrower: Address,
+    pub state_block: u64,
+    pub head_received_ms: u64,
+    pub started_ms: u64,
+    pub finished_ms: u64,
+    pub debt: Address,
+    pub collateral: Address,
+    pub repay: U256,
+    pub profit: Option<U256>,
+    pub profit_usd: Option<f64>,
+    pub gas_used: u64,
+    pub gas_estimated: bool,
+    pub gas_price: u128,
+    pub net_usd: Option<f64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActualLiquidation {
+    pub protocol: Protocol,
+    pub tx_hash: B256,
+    pub log_index: u64,
+    pub block: u64,
+    pub tx_index: u64,
+    pub block_time_ms: u64,
+    pub received_ms: u64,
+    pub borrower: Address,
+    pub liquidator: Address,
+    pub debt: Address,
+    pub collateral: Address,
+    pub repay: U256,
+    pub gas_price: u128,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self { conn })
+    }
+
+    pub fn insert_trial(&self, trial: &TrialRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO trials (
+                protocol, borrower, state_block, head_received_ms, started_ms, finished_ms,
+                debt, collateral, repay, profit, profit_usd, gas_used, gas_estimated,
+                gas_price, net_usd, error
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                trial.protocol.as_str(),
+                trial.borrower.as_slice(),
+                i64::try_from(trial.state_block)?,
+                i64::try_from(trial.head_received_ms)?,
+                i64::try_from(trial.started_ms)?,
+                i64::try_from(trial.finished_ms)?,
+                trial.debt.as_slice(),
+                trial.collateral.as_slice(),
+                trial.repay.to_string(),
+                trial.profit.map(|profit| profit.to_string()),
+                trial.profit_usd,
+                i64::try_from(trial.gas_used)?,
+                trial.gas_estimated,
+                trial.gas_price.to_string(),
+                trial.net_usd,
+                trial.error.as_deref().map(|error| redact(error, &[])),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn open_or_extend_opportunity(&self, trial: &TrialRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO opportunities (protocol, borrower, first_block, last_block, opened_ms)
+             VALUES (?1, ?2, ?3, ?3, ?4)
+             ON CONFLICT (protocol, borrower) WHERE closed_block IS NULL
+             DO UPDATE SET last_block = max(last_block, excluded.last_block)",
+            params![
+                trial.protocol.as_str(),
+                trial.borrower.as_slice(),
+                i64::try_from(trial.state_block)?,
+                i64::try_from(trial.head_received_ms)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn close_opportunity(
+        &self,
+        protocol: Protocol,
+        borrower: Address,
+        block: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE opportunities SET closed_block = ?3
+             WHERE protocol = ?1 AND borrower = ?2 AND closed_block IS NULL AND last_block <= ?3",
+            params![
+                protocol.as_str(),
+                borrower.as_slice(),
+                i64::try_from(block)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn opportunity_count(&self) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row("SELECT count(*) FROM opportunities", [], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .try_into()?)
+    }
+
+    pub fn insert_actual(&self, actual: &ActualLiquidation) -> Result<bool> {
+        let inserted = self.conn.execute(
+            "INSERT INTO actual_liquidations (
+                protocol, tx_hash, log_index, block, tx_index, block_time_ms, received_ms,
+                borrower, liquidator, debt, collateral, repay, gas_price
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT (tx_hash, log_index) DO NOTHING",
+            params![
+                actual.protocol.as_str(),
+                actual.tx_hash.as_slice(),
+                i64::try_from(actual.log_index)?,
+                i64::try_from(actual.block)?,
+                i64::try_from(actual.tx_index)?,
+                i64::try_from(actual.block_time_ms)?,
+                i64::try_from(actual.received_ms)?,
+                actual.borrower.as_slice(),
+                actual.liquidator.as_slice(),
+                actual.debt.as_slice(),
+                actual.collateral.as_slice(),
+                actual.repay.to_string(),
+                actual.gas_price.to_string(),
+            ],
+        )?;
+        Ok(inserted == 1)
+    }
+
+    /// Reasons and facts supplied by callers must be free of RPC credentials.
+    pub fn set_class(
+        &self,
+        key: (B256, u64),
+        class: Class,
+        reason: &str,
+        facts: Value,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE actual_liquidations SET class = ?3, reason = ?4, facts = ?5
+             WHERE tx_hash = ?1 AND log_index = ?2",
+            params![
+                key.0.as_slice(),
+                i64::try_from(key.1)?,
+                class.as_str(),
+                redact(reason, &[]),
+                sanitize(facts, &[]).to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Replay details supplied by callers must be free of RPC credentials.
+    pub fn set_estimate(
+        &self,
+        key: (B256, u64),
+        net_usd: Option<f64>,
+        detail: Value,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE actual_liquidations SET estimate_net_usd = ?3, estimate_detail = ?4
+             WHERE tx_hash = ?1 AND log_index = ?2",
+            params![
+                key.0.as_slice(),
+                i64::try_from(key.1)?,
+                net_usd,
+                sanitize(detail, &[]).to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_actuals(&self) -> Result<Vec<ActualLiquidation>> {
+        let mut statement = self.conn.prepare(
+            "SELECT protocol, tx_hash, log_index, block, tx_index, block_time_ms, received_ms,
+                    borrower, liquidator, debt, collateral, repay, gas_price
+             FROM actual_liquidations WHERE class = ?1 ORDER BY block, tx_index, log_index",
+        )?;
+        let mut rows = statement.query([Class::Pending.as_str()])?;
+        let mut actuals = Vec::new();
+        while let Some(row) = rows.next()? {
+            actuals.push(read_actual(row)?);
+        }
+        Ok(actuals)
+    }
+
+    pub fn record_gap(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        from_block: impl Into<Option<u64>>,
+        to_block: impl Into<Option<u64>>,
+        reason: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO gaps (from_ms, to_ms, from_block, to_block, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                i64::try_from(from_ms)?,
+                i64::try_from(to_ms)?,
+                from_block.into().map(i64::try_from).transpose()?,
+                to_block.into().map(i64::try_from).transpose()?,
+                redact(reason, &[])
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_rpc_usage(&self, day: &str, method: &str, n: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO rpc_usage (day, method, count) VALUES (?1, ?2, ?3)
+             ON CONFLICT (day, method) DO UPDATE SET count = count + excluded.count",
+            params![day, method, i64::try_from(n)?],
+        )?;
+        Ok(())
+    }
+
+    /// Use an endpoint label for grouping RTT samples.
+    pub fn record_rtt(&self, endpoint: &str, ms: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO rtt (endpoint, ms) VALUES (?1, ?2)",
+            params![redact(endpoint, &[]), ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_block_timing(
+        &self,
+        block: u64,
+        recv_delay_ms: u64,
+        judge_ms: u64,
+        trial_ms: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO block_timings (block, recv_delay_ms, judge_ms, trial_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                i64::try_from(block)?,
+                i64::try_from(recv_delay_ms)?,
+                i64::try_from(judge_ms)?,
+                i64::try_from(trial_ms)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_cursor(&self, name: &str, block: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO cursors (name, block) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET block = excluded.block",
+            params![name, i64::try_from(block)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn cursor(&self, name: &str) -> Result<Option<u64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT block FROM cursors WHERE name = ?1", [name], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?
+            .map(u64::try_from)
+            .transpose()?)
+    }
+}
+
+fn read_actual(row: &Row<'_>) -> Result<ActualLiquidation> {
+    let protocol = match row.get_ref(0)?.as_str()? {
+        "Venus" => Protocol::Venus,
+        "Aave" => Protocol::Aave,
+        _ => anyhow::bail!("invalid stored protocol"),
+    };
+    let address = |i| -> Result<Address> { Ok(Address::new(row.get(i)?)) };
+    Ok(ActualLiquidation {
+        protocol,
+        tx_hash: B256::new(row.get(1)?),
+        log_index: row.get::<_, i64>(2)?.try_into()?,
+        block: row.get::<_, i64>(3)?.try_into()?,
+        tx_index: row.get::<_, i64>(4)?.try_into()?,
+        block_time_ms: row.get::<_, i64>(5)?.try_into()?,
+        received_ms: row.get::<_, i64>(6)?.try_into()?,
+        borrower: address(7)?,
+        liquidator: address(8)?,
+        debt: address(9)?,
+        collateral: address(10)?,
+        repay: row.get_ref(11)?.as_str()?.parse()?,
+        gas_price: row.get_ref(12)?.as_str()?.parse()?,
+    })
+}
+
+const SCHEMA: &str = "
+BEGIN;
+CREATE TABLE IF NOT EXISTS trials (
+    protocol TEXT NOT NULL, borrower BLOB NOT NULL, state_block INTEGER NOT NULL,
+    head_received_ms INTEGER NOT NULL, started_ms INTEGER NOT NULL, finished_ms INTEGER NOT NULL,
+    debt BLOB NOT NULL, collateral BLOB NOT NULL, repay TEXT NOT NULL, profit TEXT,
+    profit_usd REAL, gas_used INTEGER NOT NULL, gas_estimated INTEGER NOT NULL,
+    gas_price TEXT NOT NULL, net_usd REAL, error TEXT
+);
+CREATE INDEX IF NOT EXISTS trials_by_borrower ON trials (protocol, borrower, state_block);
+CREATE TABLE IF NOT EXISTS opportunities (
+    protocol TEXT NOT NULL, borrower BLOB NOT NULL, first_block INTEGER NOT NULL,
+    last_block INTEGER NOT NULL, opened_ms INTEGER NOT NULL, closed_block INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS open_opportunity
+    ON opportunities (protocol, borrower) WHERE closed_block IS NULL;
+CREATE TABLE IF NOT EXISTS actual_liquidations (
+    protocol TEXT NOT NULL, tx_hash BLOB NOT NULL, log_index INTEGER NOT NULL,
+    block INTEGER NOT NULL, tx_index INTEGER NOT NULL,
+    block_time_ms INTEGER NOT NULL, received_ms INTEGER NOT NULL,
+    borrower BLOB NOT NULL, liquidator BLOB NOT NULL, debt BLOB NOT NULL, collateral BLOB NOT NULL,
+    repay TEXT NOT NULL, gas_price TEXT NOT NULL, class TEXT NOT NULL DEFAULT 'Pending',
+    reason TEXT, facts TEXT, estimate_net_usd REAL, estimate_detail TEXT,
+    PRIMARY KEY (tx_hash, log_index)
+);
+CREATE INDEX IF NOT EXISTS actual_by_class ON actual_liquidations (class, block, tx_index, log_index);
+CREATE TABLE IF NOT EXISTS gaps (
+    from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL, from_block INTEGER, to_block INTEGER,
+    reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rpc_usage (
+    day TEXT NOT NULL, method TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, method)
+);
+CREATE TABLE IF NOT EXISTS rtt (
+    endpoint TEXT NOT NULL, ms REAL NOT NULL, recorded_ms INTEGER NOT NULL
+        DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+);
+CREATE TABLE IF NOT EXISTS block_timings (
+    block INTEGER NOT NULL, recv_delay_ms INTEGER NOT NULL, judge_ms INTEGER NOT NULL,
+    trial_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cursors (name TEXT PRIMARY KEY NOT NULL, block INTEGER NOT NULL);
+COMMIT;
+";
