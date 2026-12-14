@@ -186,11 +186,11 @@ where
                     || selector == AaveDataProvider::getUserReserveDataCall::SELECTOR)))
         });
         let batches = batches(heavy, HEAVY_LIMIT)
-            .into_iter()
-            .chain(batches(light, LIGHT_LIMIT));
+            .into_iter().map(|batch| (batch, true))
+            .chain(batches(light, LIGHT_LIMIT).into_iter().map(|batch| (batch, false)));
         stream::iter(batches)
-            .for_each_concurrent(MAX_CONCURRENT, |batch| async move {
-                dispatch(rpc, at, deadline, batch, true).await;
+            .for_each_concurrent(MAX_CONCURRENT, |(batch, heavy)| async move {
+                dispatch(rpc, at, deadline, batch, true, heavy).await;
             })
             .await;
     }
@@ -241,6 +241,7 @@ async fn dispatch(
     deadline: Option<Instant>,
     batch: Batch,
     retry_single: bool,
+    heavy: bool,
 ) {
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         for (_, replies) in batch {
@@ -254,8 +255,13 @@ async fn dispatch(
             .acquire()
             .await
             .expect("multicall semaphore is open");
-        State { rpc, at }.aggregate(batch.iter().map(|(call, _)| call.clone()).collect())
-        .await
+        let state = State { rpc, at };
+        let calls = batch.iter().map(|(call, _)| call.clone()).collect();
+        if heavy {
+            state.aggregate_heavy(calls).await
+        } else {
+            state.aggregate(calls).await
+        }
     };
     let result = if let Some(deadline) = deadline {
         match timeout_at(deadline, call).await {
@@ -296,11 +302,11 @@ async fn dispatch(
     match failed.len() {
         0 => {}
         1 if count == 1 && !retry_single => answer(failed.pop().unwrap().1, Err(error)),
-        1 => Box::pin(dispatch(rpc, at, deadline, failed, false)).await,
+        1 => Box::pin(dispatch(rpc, at, deadline, failed, false, heavy)).await,
         _ => {
             let right = failed.split_off(failed.len() / 2);
-            Box::pin(dispatch(rpc, at, deadline, failed, false)).await;
-            Box::pin(dispatch(rpc, at, deadline, right, false)).await;
+            Box::pin(dispatch(rpc, at, deadline, failed, false, heavy)).await;
+            Box::pin(dispatch(rpc, at, deadline, right, false, heavy)).await;
         }
     }
 }

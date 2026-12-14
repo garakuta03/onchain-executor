@@ -75,6 +75,7 @@ pub struct Rpc {
     matcher_budget: Option<Mutex<crate::store::Store>>,
     matcher_budget_denials: AtomicU64,
     empty_log_chunks: AtomicU64,
+    next_batch_endpoint: AtomicU64,
 }
 
 impl Rpc {
@@ -97,6 +98,7 @@ impl Rpc {
             matcher_budget: None,
             matcher_budget_denials: AtomicU64::new(0),
             empty_log_chunks: AtomicU64::new(0),
+            next_batch_endpoint: AtomicU64::new(0),
         }
     }
 
@@ -204,11 +206,27 @@ impl Rpc {
         method: &str,
         params: Value,
     ) -> Result<(Value, Duration), RpcError> {
+        self.call_timed_from(method, params, 0).await
+    }
+
+    fn batch_start(&self) -> usize {
+        if self.archive || self.urls.is_empty() {
+            return 0;
+        }
+        (self.next_batch_endpoint.fetch_add(1, Ordering::Relaxed) % self.urls.len() as u64) as usize
+    }
+
+    pub(crate) async fn call_heavy_batch(&self, params: Value) -> Result<Value, RpcError> {
+        self.call_timed_from("eth_call", params, self.batch_start()).await.map(|(value, _)| value)
+    }
+
+    async fn call_timed_from(&self, method: &str, params: Value, start: usize) -> Result<(Value, Duration), RpcError> {
         let mut elapsed = Duration::ZERO;
         let value = call_with_failover(
             self.urls.len(),
             self.archive_heavy(method),
-            async |endpoint| {
+            async |offset| {
+                let endpoint = (start + offset) % self.urls.len();
                 let (result, duration) = self
                     .logged_attempt(endpoint, method, &params, json!({"endpoint": endpoint}))
                     .await;
@@ -722,6 +740,32 @@ mod tests {
             &std::env::temp_dir().join(format!("bot-rpc-{}-{test}", std::process::id())),
             vec![],
         )
+    }
+
+    #[tokio::test]
+    async fn heavy_batches_rotate_endpoints_and_keep_rate_failover() {
+        let dir = std::env::temp_dir().join(format!("bot-rpc-heavy-{}", std::process::id()));
+        let attempts = AtomicU64::new(0);
+        let mut rpc = Rpc::fake(Logger::new(&dir, vec![]), move |_| {
+            if attempts.fetch_add(1, Ordering::Relaxed) == 1 {
+                json!({"error": {"code": 429, "message": "too many requests"}})
+            } else {
+                json!({"result": "0x"})
+            }
+        });
+        rpc.urls = vec!["a".into(), "b".into(), "c".into()];
+        for _ in 0..4 {
+            assert_eq!(rpc.call_heavy_batch(json!([])).await.unwrap(), "0x");
+        }
+        let path = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl")).unwrap();
+        let contents = std::fs::read_to_string(path).unwrap();
+        let endpoints: Vec<_> = contents.lines().map(|line| {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            entry["input"]["endpoint"].as_u64().unwrap()
+        }).collect();
+        assert_eq!(endpoints, [0, 1, 2, 2, 0]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

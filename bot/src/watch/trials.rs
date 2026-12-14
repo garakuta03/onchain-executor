@@ -46,9 +46,50 @@ struct Policy {
     price: u64,
     position: u64,
     static_failure: Option<Fingerprint>,
+    debt_exclusions: Option<DebtExclusions>,
+    all_debts_excluded: bool,
 }
 
 type Fingerprint = [Vec<(Address, U256)>; 2];
+
+#[derive(Clone)]
+struct DebtExclusions {
+    position: Fingerprint,
+    revision: u64,
+    debts: HashSet<Address>,
+}
+
+impl DebtExclusions {
+    fn for_position(saved: Option<Self>, position: Fingerprint, revision: u64) -> Self {
+        saved
+            .filter(|saved| saved.revision == revision && same_position(&saved.position, &position))
+            .unwrap_or(Self {
+                position,
+                revision,
+                debts: HashSet::new(),
+            })
+    }
+
+    fn learn(&mut self, records: &[TrialRecord]) {
+        self.debts.extend(
+            records
+                .iter()
+                .filter(|record| {
+                    record
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.starts_with("DebtNotOnAave"))
+                })
+                .map(|record| record.debt),
+        );
+    }
+
+    fn excludes_all(&self, position: &Position) -> bool {
+        pairs(position)
+            .into_iter()
+            .all(|(debt, _)| self.debts.contains(&debt))
+    }
+}
 
 fn fingerprint(position: &Position) -> Fingerprint {
     [&position.debts, &position.collaterals].map(|assets| {
@@ -94,7 +135,9 @@ impl Queue {
             || self.policies.get(&job.key).is_some_and(|policy| {
                 now < policy.until
                     && job.position <= policy.position
-                    && (policy.static_failure.is_some() || job.price <= policy.price)
+                    && (policy.static_failure.is_some()
+                        || policy.all_debts_excluded
+                        || job.price <= policy.price)
             })
         {
             return false;
@@ -131,7 +174,7 @@ impl Queue {
         });
     }
 
-    fn take(&mut self) -> Option<(Job, Option<Fingerprint>)> {
+    fn take(&mut self) -> Option<(Job, Option<Fingerprint>, Option<DebtExclusions>)> {
         if self.running.len() == CONCURRENCY {
             return None;
         }
@@ -142,11 +185,12 @@ impl Queue {
         }
         self.pending.remove(&job.key);
         self.running.insert(job.key, job.block);
-        let cached = self
-            .policies
-            .get(&job.key)
-            .and_then(|p| p.static_failure.clone());
-        Some((job, cached))
+        let policy = self.policies.get(&job.key);
+        let cached = policy
+            .filter(|policy| job.position <= policy.position)
+            .and_then(|policy| policy.static_failure.clone());
+        let exclusions = policy.and_then(|policy| policy.debt_exclusions.clone());
+        Some((job, cached, exclusions))
     }
 
     fn finish(&mut self, job: Job, outcome: Outcome, now: u64) {
@@ -161,6 +205,7 @@ impl Queue {
         policy.price = job.price;
         policy.position = job.position;
         policy.static_failure = None;
+        policy.all_debts_excluded = matches!(outcome, Outcome::NoSupportedDebt);
         let delay = match outcome {
             Outcome::Static(position) => {
                 policy.static_failure = Some(position);
@@ -176,6 +221,7 @@ impl Queue {
                 0
             }
             Outcome::Unavailable => 3_000,
+            Outcome::NoSupportedDebt => 10_000,
         };
         policy.until = now + delay;
     }
@@ -260,6 +306,7 @@ enum Outcome {
     Unprofitable,
     Profitable,
     Unavailable,
+    NoSupportedDebt,
 }
 
 fn failed(job: Job, started: u64, error: String) -> TrialRecord {
@@ -283,13 +330,23 @@ fn failed(job: Job, started: u64, error: String) -> TrialRecord {
     }
 }
 
+struct Completed {
+    job: Job,
+    cache: TrialCache,
+    outcome: Outcome,
+    records: Vec<TrialRecord>,
+    elapsed: u64,
+    exclusions: Option<DebtExclusions>,
+}
+
 async fn execute(
     rpc: &Rpc,
     contracts: &Contracts,
     job: Job,
     cached: Option<Fingerprint>,
+    mut exclusions: Option<DebtExclusions>,
     mut cache: TrialCache,
-) -> (Job, TrialCache, Outcome, Vec<TrialRecord>, u64) {
+) -> Completed {
     let start = Instant::now();
     let started = now_ms();
     let (outcome, records) = with_timeout(job, started, TIMEOUT, async {
@@ -316,6 +373,16 @@ async fn execute(
         if let Some(record) = no_pair(job, started, &account.position) {
             return (Outcome::Static(fingerprint), vec![record]);
         }
+        let saved = exclusions.take();
+        let exclusions = exclusions.insert(DebtExclusions::for_position(
+            saved,
+            fingerprint,
+            job.position,
+        ));
+        if exclusions.excludes_all(&account.position) {
+            return (Outcome::NoSupportedDebt, Vec::new());
+        }
+        cache.excluded_debts.clone_from(&exclusions.debts);
         let records = trial(
             rpc,
             contracts,
@@ -326,10 +393,24 @@ async fn execute(
             &mut cache,
         )
         .await;
-        (outcome(&records, fingerprint), records)
+        exclusions.learn(&records);
+        let result = if exclusions.excludes_all(&account.position) {
+            Outcome::NoSupportedDebt
+        } else {
+            outcome(&records)
+        };
+        (result, records)
     })
     .await;
-    (job, cache, outcome, records, elapsed_ms(start))
+    cache.excluded_debts.clear();
+    Completed {
+        job,
+        cache,
+        outcome,
+        records,
+        elapsed: elapsed_ms(start),
+        exclusions,
+    }
 }
 
 fn no_pair(job: Job, started: u64, position: &Position) -> Option<TrialRecord> {
@@ -352,17 +433,8 @@ async fn with_timeout(
     })
 }
 
-fn outcome(records: &[TrialRecord], fingerprint: Fingerprint) -> Outcome {
-    if !records.is_empty()
-        && records.iter().all(|record| {
-            record
-                .error
-                .as_deref()
-                .is_some_and(|error| error.starts_with("DebtNotOnAave"))
-        })
-    {
-        Outcome::Static(fingerprint)
-    } else if best(records).is_some_and(|record| record.net_usd.unwrap_or_default() > 0.0) {
+fn outcome(records: &[TrialRecord]) -> Outcome {
+    if best(records).is_some_and(|record| record.net_usd.unwrap_or_default() > 0.0) {
         Outcome::Profitable
     } else {
         Outcome::Unprofitable
@@ -386,17 +458,32 @@ pub(super) async fn run(
                 (queue.take(), std::mem::take(&mut queue.dropped))
             });
             record_drop(&store, dropped)?;
-            let Some((job, cached)) = next else { break };
-            running.push(execute(rpc, contracts, job, cached, caches.pop().unwrap()));
+            let Some((job, cached, exclusions)) = next else {
+                break;
+            };
+            running.push(execute(
+                rpc,
+                contracts,
+                job,
+                cached,
+                exclusions,
+                caches.pop().unwrap(),
+            ));
         }
         tokio::select! {
-            Some((job, cache, outcome, records, elapsed)) = running.next() => {
+            Some(Completed {job, cache, outcome, records, elapsed, exclusions}) = running.next() => {
                 if matches!(outcome, Outcome::Unavailable) && !records.is_empty() {
                     store.record_watch_reason(job.key.0, job.key.1, job.block, "rpc_error")?;
                 }
                 store.insert_trial_batch(&records)?;
                 store.add_trial_ms(job.block, elapsed)?;
-                trials.update(|queue| queue.finish(job, outcome, now_ms()));
+                trials.update(|queue| {
+                    let retired = queue.retired.contains(&job.key);
+                    queue.finish(job, outcome, now_ms());
+                    if !retired {
+                        queue.policies.entry(job.key).or_default().debt_exclusions = exclusions;
+                    }
+                });
                 caches.push(cache);
                 log(logger, "trial_job", json!({"state_block": job.block,
                     "protocol": job.key.0.as_str(), "borrower": job.key.1,
@@ -466,8 +553,7 @@ mod tests {
         let mut queue = Queue::default();
         let a = job(1, 1, 600.0);
         let position = [vec![(Address::ZERO, U256::from(1000))], vec![]];
-        let record = failed(a, 1000, "DebtNotOnAave (test)".into());
-        queue.finish(a, outcome(&[record], position.clone()), 1000);
+        queue.finish(a, Outcome::Static(position.clone()), 1000);
         assert!(!queue.offer(Job { price: 2, ..a }, 1001));
         assert!(queue.offer(a, 11_000));
         let cached = queue.take().unwrap().1.unwrap();
@@ -571,5 +657,48 @@ mod tests {
         let new = job(3, 40, 500.0);
         assert!(queue.offer(new, 4000));
         assert_eq!(queue.take().unwrap().0.key, new.key);
+    }
+
+    #[test]
+    fn learns_only_the_failed_debt_from_mixed_trials_and_invalidates_on_position_change() {
+        let a = job(1, 42, 1000.0);
+        let b = job(2, 42, 1000.0);
+        let unsupported = Address::with_last_byte(5);
+        let supported = Address::with_last_byte(6);
+        let mut position = Position {
+            debts: vec![
+                (unsupported, U256::from(1000), 1000.0),
+                (supported, U256::ONE, 900.0),
+            ],
+            collaterals: vec![(Address::with_last_byte(7), U256::ONE, 900.0)],
+        };
+        let mut excludes = DebtExclusions::for_position(None, fingerprint(&position), 0);
+        let mut error = failed(a, 1000, "DebtNotOnAave (underlying)".into());
+        error.debt = unsupported;
+        let mut success = failed(a, 1000, String::new());
+        success.debt = supported;
+        success.error = None;
+        success.net_usd = Some(1.0);
+        excludes.learn(&[error, success]);
+        assert_eq!(excludes.debts, HashSet::from([unsupported]));
+        assert!(!excludes.excludes_all(&position));
+        let mut queue = Queue::default();
+        queue.finish(a, Outcome::Profitable, 1000);
+        queue.policies.get_mut(&a.key).unwrap().debt_exclusions = Some(excludes.clone());
+        assert!(queue.offer(a, 1000));
+        assert!(queue.take().unwrap().2.is_some());
+        assert!(queue.offer(b, 1000));
+        assert!(queue.take().unwrap().2.is_none());
+        assert!(
+            DebtExclusions::for_position(Some(excludes.clone()), fingerprint(&position), 1)
+                .debts
+                .is_empty()
+        );
+        position.debts[0].1 += U256::from(100);
+        assert!(
+            DebtExclusions::for_position(Some(excludes), fingerprint(&position), 0)
+                .debts
+                .is_empty()
+        );
     }
 }

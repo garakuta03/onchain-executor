@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, future::join_all, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -181,6 +181,7 @@ pub struct TrialCache {
     underlying: HashMap<Address, Address>,
     decimals: HashMap<Address, u8>,
     paths: HashMap<(Address, Address, usize), Bytes>,
+    pub(crate) excluded_debts: HashSet<Address>,
 }
 
 pub struct FixedInputs {
@@ -311,6 +312,21 @@ impl State<'_> {
     ) -> Result<Vec<crate::borrowers::multicall::CallResult>> {
         let count = calls.len();
         let results = self.read(MULTICALL3, aggregate3Call { calls }).await?;
+        ensure!(results.len() == count, "multicall result count mismatch");
+        Ok(results)
+    }
+
+    pub(crate) async fn aggregate_heavy(&self, calls: Vec<Call3>) -> Result<Vec<crate::borrowers::multicall::CallResult>> {
+        if matches!(self.at, At::MidBlock { .. }) {
+            return self.aggregate(calls).await;
+        }
+        let count = calls.len();
+        let data = Bytes::from(aggregate3Call { calls }.abi_encode());
+        let value = self.rpc.call_heavy_batch(self.block_params(
+            &json!({"to": MULTICALL3, "data": data}), &Value::Null,
+        )).await?;
+        let bytes = parse_bytes(value.as_str().context("missing call result bytes")?)?;
+        let results = aggregate3Call::abi_decode_returns_validate(&bytes)?;
         ensure!(results.len() == count, "multicall result count mismatch");
         Ok(results)
     }
@@ -826,7 +842,8 @@ impl Attempt<'_> {
     }
 
     async fn auto(&self, cache: &mut TrialCache) -> Result<Vec<(TrialRecord, Result<()>)>> {
-        let pairs = pairs(&self.account.position);
+        let mut pairs = pairs(&self.account.position);
+        pairs.retain(|(debt, _)| !cache.excluded_debts.contains(debt));
         if pairs.is_empty() {
             return Ok(Vec::new());
         }

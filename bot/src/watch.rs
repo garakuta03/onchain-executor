@@ -106,8 +106,8 @@ fn near_limit(count: usize, remaining: Duration) -> usize {
     if remaining.is_zero() {
         return 0;
     }
-    let batches = if remaining >= Duration::from_millis(275) {
-        2
+    let batches = if remaining >= Duration::from_millis(200) {
+        4
     } else {
         1
     };
@@ -399,7 +399,11 @@ impl Schedule {
 
 fn record_watch_tier(store: &Store, key: Key, block: u64, tier: Tier) -> Result<()> {
     // Any observed departure from the far tier ends its recorded interval.
-    let reason = if tier == Tier::Far { "far_tier" } else { "near_tier" };
+    let reason = if tier == Tier::Far {
+        "far_tier"
+    } else {
+        "near_tier"
+    };
     store.record_watch_reason(key.0, key.1, block, reason)
 }
 
@@ -665,17 +669,39 @@ struct PriceWatch {
     markets: [Vec<Address>; 2],
     baselines: [HashMap<Address, U256>; 2],
     pending: HashSet<Key>,
+    unavailable: HashMap<Key, (u8, u64)>,
 }
 
 impl PriceWatch {
-    fn assets(&self) -> Vec<Key> {
+    fn assets(&self, now: u64) -> Vec<Key> {
         let mut assets: Vec<_> = PROTOCOLS
             .into_iter()
             .zip(&self.markets)
             .flat_map(|(protocol, assets)| assets.iter().map(move |&asset| (protocol, asset)))
             .collect();
+        assets.retain(|key| {
+            self.unavailable
+                .get(key)
+                .is_none_or(|&(_, retry)| now >= retry)
+        });
         assets.sort_by_key(|key| !self.pending.contains(key));
         assets
+    }
+
+    fn note_failure(&mut self, key: Key, now: u64, permanent: bool) {
+        if permanent {
+            let (attempts, retry) = self.unavailable.entry(key).or_default();
+            *attempts = attempts.saturating_add(1);
+            if *attempts >= 3 {
+                *retry = now + 300_000;
+            }
+        } else if let Some((attempts, retry)) = self.unavailable.get_mut(&key) {
+            if *attempts >= 3 {
+                *retry = now + 300_000;
+            } else {
+                *attempts = 0;
+            }
+        }
     }
 
     fn observe(&mut self, readings: impl IntoIterator<Item = (Key, Option<U256>)>) -> Vec<Key> {
@@ -683,6 +709,7 @@ impl PriceWatch {
         for (key @ (protocol, asset), price) in readings {
             if let Some(price) = price {
                 self.pending.remove(&key);
+                self.unavailable.remove(&key);
                 prices[usize::from(protocol == Protocol::Aave)].insert(asset, price);
             } else {
                 self.pending.insert(key);
@@ -917,24 +944,42 @@ impl Runtime {
                 }
             }
         }
-        let assets = prices.assets();
+        let now = now_ms();
+        let assets = prices.assets(now);
         let results = borrowers::load_prices_until(&self.rpc, &assets, block, Some(deadline)).await;
         let selected = assets.len();
-        let moved = prices.observe(assets.into_iter().zip(results).map(|(key, result)| {
-            let price = result.ok().filter(|price| !price.is_zero());
-            if price.is_none() {
-                failures += 1;
-                log(
-                    &self.logger,
-                    "price_read",
-                    json!({
-                        "block": block, "protocol": key.0.as_str(), "asset": key.1,
-                    }),
-                    Some("oracle price unavailable"),
-                );
-            }
-            (key, price)
-        }));
+        let readings: Vec<_> = assets
+            .into_iter()
+            .zip(results)
+            .map(|(key, result)| {
+                let permanent = match &result {
+                    Ok(price) => price.is_zero(),
+                    Err((_, error)) => [
+                        "multicall subcall failed",
+                        "execution reverted",
+                        "decoding",
+                        "buffer overrun",
+                    ]
+                    .iter()
+                    .any(|reason| error.contains(reason)),
+                };
+                let price = result.ok().filter(|price| !price.is_zero());
+                if price.is_none() {
+                    failures += 1;
+                    prices.note_failure(key, now, permanent);
+                    log(
+                        &self.logger,
+                        "price_read",
+                        json!({
+                            "block": block, "protocol": key.0.as_str(), "asset": key.1,
+                        }),
+                        Some("oracle price unavailable"),
+                    );
+                }
+                (key, price)
+            })
+            .collect();
+        let moved = prices.observe(readings);
         (moved, selected, failures)
     }
 
@@ -1023,7 +1068,8 @@ impl Runtime {
                 }) => venus_reading(liquidity, shortfall, debt, assets),
                 Err((_, error)) => {
                     stats.failed += 1;
-                    self.store.record_watch_reason(key.0, key.1, block, "rpc_error")?;
+                    self.store
+                        .record_watch_reason(key.0, key.1, block, "rpc_error")?;
                     self.failed_read(key, block, &error);
                     continue;
                 }
@@ -1527,7 +1573,7 @@ mod tests {
             prices.observe([(venus, Some(U256::from(1001))), (aave, None)]),
             vec![venus]
         );
-        assert_eq!(prices.assets(), vec![aave, venus]);
+        assert_eq!(prices.assets(0), vec![aave, venus]);
         assert_eq!(
             prices.observe([
                 (aave, Some(U256::from(1001))),
@@ -1612,8 +1658,8 @@ mod tests {
             deadline - Duration::from_millis(225)
         );
         assert_eq!(near_limit(17, Duration::from_millis(330)), 17);
-        assert_eq!(near_limit(500, Duration::from_millis(330)), 300);
-        assert_eq!(near_limit(500, Duration::from_millis(225)), 150);
+        assert_eq!(near_limit(900, Duration::from_millis(330)), 600);
+        assert_eq!(near_limit(354, Duration::from_millis(225)), 354);
         assert_eq!(near_limit(500, Duration::ZERO), 0);
     }
 
@@ -1758,5 +1804,29 @@ mod tests {
     fn archive_usage_has_its_own_method_key() {
         assert_eq!(usage_method(false, "eth_call"), "eth_call");
         assert_eq!(usage_method(true, "eth_call"), "archive:eth_call");
+    }
+
+    #[test]
+    fn unavailable_price_cools_down_and_recovers_without_losing_baseline() {
+        let mut prices = PriceWatch::default();
+        let bad = (Protocol::Aave, Address::with_last_byte(15));
+        let healthy = (Protocol::Aave, Address::with_last_byte(16));
+        prices.markets[1] = vec![bad.1, healthy.1];
+        prices.observe([(bad, Some(U256::from(1000)))]);
+        for now in 1..=3 {
+            assert_eq!(prices.assets(now)[0], bad);
+            prices.note_failure(bad, now, true);
+            prices.observe([(bad, None)]);
+        }
+        assert_eq!(prices.assets(300_002), vec![healthy]);
+        assert_eq!(prices.assets(300_003), vec![bad, healthy]);
+        prices.note_failure(bad, 300_003, false);
+        assert_eq!(prices.assets(300_004), vec![healthy]);
+        assert_eq!(prices.observe([(bad, Some(U256::from(1001)))]), vec![bad]);
+        assert_eq!(prices.assets(600_003), vec![bad, healthy]);
+        for now in 600_004..600_009 {
+            prices.note_failure(healthy, now, false);
+        }
+        assert!(prices.assets(600_010).contains(&healthy));
     }
 }
