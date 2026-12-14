@@ -97,7 +97,7 @@ struct Recent {
 #[tool_router]
 impl Reports {
     #[tool(
-        description = "Read watcher health, one-hour gap coverage, and recorded RPC usage.",
+        description = "Read watcher health, gap coverage, liquidation cursor lag, Pending count and oldest age, and UTC month-to-date archive calls.",
         annotations(read_only_hint = true)
     )]
     async fn get_bot_health(&self) -> Result<CallToolResult, ErrorData> {
@@ -108,7 +108,7 @@ impl Reports {
     }
 
     #[tool(
-        description = "Read daily JST liquidation and opportunity totals by protocol.",
+        description = "Read JST daily protocol totals, including unresolved liquidations and per-borrower simulated profit for liquidated and never-liquidated opportunities.",
         annotations(read_only_hint = true)
     )]
     async fn get_daily_summary(

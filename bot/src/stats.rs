@@ -10,8 +10,8 @@ use std::{
 };
 
 const DAY_MS: u64 = 86_400_000;
-const JST_MS: u64 = 9 * 3_600_000;
 const HOUR_MS: u64 = 3_600_000;
+const JST_MS: u64 = 9 * HOUR_MS;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -179,6 +179,10 @@ pub struct Health {
     pub public_rpc_calls: i64,
     pub archive_rpc_calls: i64,
     pub matcher_archive_budget_calls: i64,
+    pub liquidation_cursor_lag_blocks: Option<u64>,
+    pub pending_liquidation_events: i64,
+    pub oldest_pending_liquidation_age_ms: Option<u64>,
+    pub month_to_date_archive_calls: i64,
 }
 
 pub fn health(store: &Store, now_ms: u64) -> Result<Health> {
@@ -232,6 +236,14 @@ pub fn health(store: &Store, now_ms: u64) -> Result<Health> {
             public_rpc_calls += count;
         }
     }
+    let liquidation_cursor_lag_blocks = store.cursor(crate::matcher::OBSERVED)?
+        .zip(store.cursor(crate::matcher::CURSOR)?)
+        .map(|(head, cursor)| head.saturating_sub(cursor));
+    let (pending_liquidation_events, oldest_pending): (i64, Option<i64>) = store.connection().query_row(
+        "SELECT count(*), min(block_time_ms) FROM actual_liquidations WHERE class = 'Pending'",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let month_to_date_archive_calls = store.month_archive_calls(&rpc_usage_utc_day)?;
     Ok(Health {
         running,
         last_block: last.map(|(block, _)| block),
@@ -246,6 +258,10 @@ pub fn health(store: &Store, now_ms: u64) -> Result<Health> {
         public_rpc_calls,
         archive_rpc_calls,
         matcher_archive_budget_calls,
+        liquidation_cursor_lag_blocks,
+        pending_liquidation_events,
+        oldest_pending_liquidation_age_ms: oldest_pending.map(|time| now_ms.saturating_sub(time as u64)),
+        month_to_date_archive_calls,
     })
 }
 
@@ -274,6 +290,7 @@ fn matched_profits(
         "WITH events AS (
             SELECT *, CASE WHEN ?3 THEN date(block_time_ms / 1000.0, 'unixepoch', '+9 hours') ELSE '' END AS day
             FROM actual_liquidations WHERE block_time_ms >= ?1 AND block_time_ms < ?2
+              AND class <> 'Unresolved'
          ), best AS (
             SELECT day, protocol, max(live_net_usd) AS live, max(winner_net_usd) AS winner, 0 AS replay
             FROM events WHERE live_net_usd > 0 OR winner_net_usd > 0
@@ -300,7 +317,9 @@ pub struct DailyRow {
     pub unknown_outcome: i64,
     pub classes: BTreeMap<String, i64>,
     pub received_classes: BTreeMap<String, i64>,
-    pub expected_profit_usd: f64,
+    pub simulated_profit_on_liquidated_opportunities_usd: f64,
+    pub profitable_never_liquidated_borrowers: i64,
+    pub profitable_never_liquidated_usd: f64,
     pub live_matched_profit_usd: f64,
     pub live_winner_gas_profit_usd: f64,
     pub after_the_fact_profit_usd: f64,
@@ -331,9 +350,8 @@ pub fn daily(store: &Store, from: &str, to: &str) -> Result<Vec<DailyRow>> {
     let opportunity_sql = format!(
         "WITH episodes AS (
             SELECT date(o.opened_ms / 1000.0, 'unixepoch', '+9 hours') AS day, o.protocol, o.borrower,
-                o.closed_block IS NOT NULL AND NOT EXISTS (
-                    SELECT 1 FROM actual_liquidations a WHERE {MATCHED_ACTUAL}
-                ) AS closed_without_event,
+                o.closed_block,
+                EXISTS (SELECT 1 FROM actual_liquidations a WHERE {MATCHED_ACTUAL}) AS liquidated,
                 (EXISTS (
                     SELECT 1 FROM gaps g
                     WHERE g.to_block >= o.first_block AND g.from_block <= o.closed_block
@@ -346,12 +364,25 @@ pub fn daily(store: &Store, from: &str, to: &str) -> Result<Vec<DailyRow>> {
                 ) {restart_marker}) AS interrupted,
                 (SELECT max(t.net_usd) FROM trials t WHERE t.protocol = o.protocol
                  AND t.borrower = o.borrower AND t.state_block BETWEEN o.first_block AND o.last_block
-                 AND t.error IS NULL AND t.net_usd > 0) AS best
+                 AND t.error IS NULL AND t.net_usd > 0) AS best,
+                (SELECT max(t.net_usd) FROM trials t WHERE t.protocol = o.protocol
+                 AND t.borrower = o.borrower AND t.state_block BETWEEN o.first_block AND o.last_block
+                 AND t.error IS NULL AND t.net_usd > 0 AND t.state_block < (
+                    SELECT max(a.block) FROM actual_liquidations a
+                    WHERE {MATCHED_ACTUAL} AND a.class <> 'Unresolved'
+                 )) AS matched_best
             FROM opportunities o WHERE o.opened_ms >= ?1 AND o.opened_ms < ?2
-         ) SELECT day, protocol, count(*), count(DISTINCT borrower),
-                  sum(closed_without_event AND NOT interrupted), sum(closed_without_event AND interrupted),
-                  coalesce(sum(best), 0.0)
-           FROM episodes GROUP BY day, protocol");
+         ), borrowers AS (
+             SELECT day, protocol, borrower, count(*) AS episodes,
+                 sum(closed_block IS NOT NULL AND NOT liquidated AND NOT interrupted) AS closed,
+                 sum(closed_block IS NOT NULL AND NOT liquidated AND interrupted) AS unknown,
+                 max(liquidated) AS liquidated, max(best) AS best, max(matched_best) AS matched_best
+             FROM episodes GROUP BY day, protocol, borrower
+         ) SELECT day, protocol, sum(episodes), count(*), sum(closed), sum(unknown),
+                  coalesce(sum(matched_best), 0.0),
+                  count(best) FILTER (WHERE NOT liquidated),
+                  coalesce(sum(best) FILTER (WHERE NOT liquidated), 0.0)
+           FROM borrowers GROUP BY day, protocol");
     for row in query(store, &opportunity_sql, params![range.0, range.1], |r| {
         Ok(DailyRow {
             day: r.get(0)?,
@@ -360,7 +391,9 @@ pub fn daily(store: &Store, from: &str, to: &str) -> Result<Vec<DailyRow>> {
             opportunity_borrowers: r.get(3)?,
             closed_without_liquidation: r.get(4)?,
             unknown_outcome: r.get(5)?,
-            expected_profit_usd: r.get(6)?,
+            simulated_profit_on_liquidated_opportunities_usd: r.get(6)?,
+            profitable_never_liquidated_borrowers: r.get(7)?,
+            profitable_never_liquidated_usd: r.get(8)?,
             ..DailyRow::default()
         })
     })? {
@@ -553,7 +586,7 @@ fn misses_at(store: &Store, from: &str, to: &str, now: u64) -> Result<MissSummar
                 count(*) FILTER (WHERE {REPLAY_CLASSES} AND estimate_net_usd IS NULL AND estimate_detail IS NULL),
                 count(*) FILTER (WHERE {REPLAY_CLASSES} AND estimate_net_usd IS NULL AND estimate_detail IS NOT NULL)
          FROM actual_liquidations WHERE block_time_ms >= ?1 AND block_time_ms < ?2
-         AND class IN ('MidBlock', 'Missed', 'Late', 'Unprofitable') GROUP BY class, reason");
+         AND class IN ('MidBlock', 'Missed', 'Late', 'Unprofitable', 'Unresolved') GROUP BY class, reason");
     let buckets = query(store, &sql, params![start, end], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -660,13 +693,17 @@ mod tests {
             .connection()
             .execute_batch(
                 "INSERT INTO opportunities VALUES ('Venus', X'01', 1, 3, 54000000, 4),
-                 ('Venus', X'02', 1, 1, 54000001, 2);
+                 ('Venus', X'02', 1, 1, 54000001, 2),
+                 ('Venus', X'01', 6, 6, 54000300, 7),
+                 ('Venus', X'02', 3, 3, 54000200, 4);
              INSERT INTO trials
              (protocol, borrower, state_block, head_received_ms, started_ms, finished_ms,
               debt, collateral, repay, gas_used, gas_estimated, gas_price, net_usd)
              VALUES ('Venus', X'01', 1, 0, 0, 0, X'01', X'02', '1', 1, 1, '1', 9),
                     ('Venus', X'01', 2, 0, 0, 0, X'01', X'02', '1', 1, 1, '1', 12),
-                    ('Venus', X'02', 1, 0, 0, 0, X'01', X'02', '1', 1, 1, '1', -20);
+                    ('Venus', X'02', 1, 0, 0, 0, X'01', X'02', '1', 1, 1, '1', 20),
+                    ('Venus', X'01', 6, 0, 0, 0, X'01', X'02', '1', 1, 1, '1', 30),
+                    ('Venus', X'02', 3, 0, 0, 0, X'01', X'02', '1', 1, 1, '1', 40);
              INSERT INTO actual_liquidations
              (protocol, tx_hash, log_index, block, tx_index, block_time_ms, received_ms,
               borrower, liquidator, debt, collateral, repay, gas_price, class, reason,
@@ -683,10 +720,13 @@ mod tests {
         let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
-        assert_eq!(row.expected_profit_usd, 12.0);
+        assert_eq!((row.day.as_str(), row.simulated_profit_on_liquidated_opportunities_usd), ("1970-01-02", 12.0));
+        let data = serde_json::to_value(row).unwrap();
+        assert_eq!(data["profitable_never_liquidated_borrowers"], 1);
+        assert_eq!(data["profitable_never_liquidated_usd"], 40.0);
         assert_eq!(row.live_matched_profit_usd, 6.0);
         assert_eq!(row.after_the_fact_profit_usd, 25.0);
-        assert_eq!((row.opportunities, row.closed_without_liquidation), (2, 1));
+        assert_eq!((row.opportunities, row.closed_without_liquidation), (4, 3));
         assert_eq!((row.events, row.borrowers, row.transactions), (3, 1, 2));
         assert_eq!(row.classes["Late"], 1);
         let misses = misses(&store, "1970-01-02", "1970-01-02").unwrap();
@@ -695,12 +735,42 @@ mod tests {
         assert_eq!(misses.after_the_fact_profit_usd, 25.0);
         assert_eq!(misses.receive_delay_ms.median, Some(3.0));
         assert_eq!(misses.receive_delay_ms.p95, Some(7.0));
-        let latest = recent(&store, 2).unwrap();
-        assert_eq!(latest[0].borrower, "0x02");
+        let latest = recent(&store, 4).unwrap();
+        assert_eq!(latest[0].borrower, "0x01");
         assert_eq!(latest[0].liquidation_block, None);
-        assert_eq!(latest[1].liquidation_block, Some(4));
-        assert_eq!(latest[1].blocks_to_liquidation, Some(3));
-        assert_eq!(latest[1].trial_count, 2);
+        assert_eq!(latest[3].liquidation_block, Some(4));
+        assert_eq!(latest[3].blocks_to_liquidation, Some(3));
+        assert_eq!(latest[3].trial_count, 2);
+        store.connection().execute_batch(
+            "UPDATE trials SET net_usd = 10 WHERE borrower = X'01' AND state_block = 6;
+             UPDATE actual_liquidations SET block = 7 WHERE tx_hash = X'02';",
+        ).unwrap();
+        let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
+        assert_eq!(rows[0].simulated_profit_on_liquidated_opportunities_usd, 12.0);
+        store.connection().execute("UPDATE actual_liquidations SET class = 'Unresolved' WHERE block = 7", []).unwrap();
+        let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
+        assert_eq!(rows[0].classes["Unresolved"], 1);
+        assert_eq!(rows[0].simulated_profit_on_liquidated_opportunities_usd, 12.0);
+
+        assert_eq!(jst_day(53_999_999), "1970-01-01");
+        assert_eq!(jst_day(54_000_000), "1970-01-02");
+        assert_eq!(health(&store, 54_000_000).unwrap().rpc_usage_utc_day, "1970-01-01");
+
+        // The same borrower had a separate episode one millisecond before JST midnight.
+        store.connection().execute_batch(
+            "INSERT INTO opportunities VALUES ('Venus', X'02', 0, 0, 53999999, 1);
+             INSERT INTO trials
+             (protocol, borrower, state_block, head_received_ms, started_ms, finished_ms,
+              debt, collateral, repay, gas_used, gas_estimated, gas_price, net_usd)
+             VALUES ('Venus', X'02', 0, 53999999, 53999999, 53999999, X'01', X'02', '1', 1, 1, '1', 50);",
+        ).unwrap();
+        let rows = daily(&store, "1970-01-01", "1970-01-02").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].day, "1970-01-01");
+        assert_eq!(rows[0].profitable_never_liquidated_usd, 50.0);
+        assert_eq!(rows[1].day, "1970-01-02");
+        assert_eq!(rows[1].profitable_never_liquidated_usd, 40.0);
+
     }
 
     #[test]

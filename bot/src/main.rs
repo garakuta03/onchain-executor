@@ -103,6 +103,15 @@ fn owner_report(state: &Path, from: Option<String>, to: Option<String>) -> Resul
     let from = from.as_deref().unwrap_or(&to);
     let result = (|| {
         let store = Store::open_readonly(state.join("bot.sqlite"))?;
+        let health = stats::health(&store, stats::now_ms())?;
+        println!("Liquidation intake");
+        println!(
+            "  Cursor lag {} blocks | Pending {} | Oldest Pending age {} ms | Archive calls this UTC month {}",
+            health.liquidation_cursor_lag_blocks.map_or("unavailable".into(), |n| n.to_string()),
+            health.pending_liquidation_events,
+            health.oldest_pending_liquidation_age_ms.map_or("unavailable".into(), |n| n.to_string()),
+            health.month_to_date_archive_calls,
+        );
         let (daily, misses) = stats::report(&store, from, &to)?;
         println!("Daily summary ({from} through {to}, JST)");
         if daily.rows.is_empty() {
@@ -122,10 +131,15 @@ fn owner_report(state: &Path, from: Option<String>, to: Option<String>) -> Resul
                 row.transactions
             );
             println!(
-                "    Expected live trial profit USD {:.2} | Matched live USD {:.2} | Winner gas USD {:.2}",
-                row.expected_profit_usd,
+                "    Simulated profit on liquidated opportunities USD {:.2} | Matched live USD {:.2} | Winner gas USD {:.2}",
+                row.simulated_profit_on_liquidated_opportunities_usd,
                 row.live_matched_profit_usd,
                 row.live_winner_gas_profit_usd
+            );
+            println!(
+                "    Profitable by simulation but never liquidated {} borrowers, USD {:.2}",
+                row.profitable_never_liquidated_borrowers,
+                row.profitable_never_liquidated_usd,
             );
             print_replays("    ", row.after_the_fact_profit_usd, &row.replays);
             for (class, count) in row.classes {
@@ -197,10 +211,11 @@ async fn backfill(config: &Config, logger: &Logger) -> Result<()> {
         .archive_rpc_url
         .clone()
         .context("BSC_ARCHIVE_RPC_URL is missing")?;
-    let rpc = Rpc::archive(url, logger.clone());
+    let db = config.state_dir.join("bot.sqlite");
+    let rpc = Rpc::metered_archive(url, logger.clone(), Store::open(&db)?);
     let result = async {
         std::fs::create_dir_all(&config.state_dir)?;
-        let store = Store::open(config.state_dir.join("bot.sqlite"))?;
+        let store = Store::open(&db)?;
         for (name, protocol) in [("Venus", Protocol::Venus), ("Aave", Protocol::Aave)] {
             println!("Backfilling {name} borrowers");
             let count = borrowers::backfill(&rpc, &store, protocol).await?;
@@ -241,7 +256,10 @@ async fn doctor(config: &Config, logger: &Logger, public: &[(&str, Rpc)]) -> Res
         ok &= report(logger, "chain_id", name, chain_id(rpc).await);
     }
     let archive = match &config.archive_rpc_url {
-        Some(url) => chain_id(&Rpc::archive(url.clone(), logger.clone())).await,
+        Some(url) => match Store::open(config.state_dir.join("bot.sqlite")) {
+            Ok(store) => chain_id(&Rpc::metered_archive(url.clone(), logger.clone(), store)).await,
+            Err(error) => Err(error),
+        },
         None => Err(anyhow::anyhow!("BSC_ARCHIVE_RPC_URL is missing")),
     };
     ok &= report(logger, "chain_id", "NodeReal", archive);

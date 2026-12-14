@@ -26,6 +26,8 @@ pub enum RpcError {
     Lagging,
     Rate,
     Range,
+    ArchiveBudget,
+    HistoryUnavailable,
     Revert(Bytes),
     Other(String),
 }
@@ -37,6 +39,8 @@ impl fmt::Display for RpcError {
             Self::Lagging => "RPC endpoint is lagging",
             Self::Rate => "RPC rate limit exceeded",
             Self::Range => "RPC range limit exceeded",
+            Self::ArchiveBudget => "archive budget exhausted",
+            Self::HistoryUnavailable => "RPC history unavailable",
             Self::Revert(_) => "RPC execution reverted",
             Self::Other(message) => message,
         })
@@ -50,6 +54,8 @@ impl RpcError {
             Self::Lagging => "lagging",
             Self::Rate => "rate",
             Self::Range => "range",
+            Self::ArchiveBudget => "archive_budget",
+            Self::HistoryUnavailable => "history_unavailable",
             Self::Revert(_) => "revert",
             Self::Other(_) => "other",
         }
@@ -72,7 +78,7 @@ pub struct Rpc {
     logger: Logger,
     usage: Mutex<BTreeMap<String, u64>>,
     archive: bool,
-    matcher_budget: Option<Mutex<crate::store::Store>>,
+    archive_budget: Option<(Mutex<crate::store::Store>, bool)>,
     matcher_budget_denials: AtomicU64,
     empty_log_chunks: AtomicU64,
     next_batch_endpoint: AtomicU64,
@@ -95,7 +101,7 @@ impl Rpc {
             logger,
             usage: Mutex::new(BTreeMap::new()),
             archive: false,
-            matcher_budget: None,
+            archive_budget: None,
             matcher_budget_denials: AtomicU64::new(0),
             empty_log_chunks: AtomicU64::new(0),
             next_batch_endpoint: AtomicU64::new(0),
@@ -126,6 +132,12 @@ impl Rpc {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_matcher_budget(mut self, store: crate::store::Store) -> Self {
+        self.archive_budget = Some((Mutex::new(store), true));
+        self
+    }
+
     pub fn archive(url: String, logger: Logger) -> Self {
         Self {
             archive: true,
@@ -135,7 +147,14 @@ impl Rpc {
 
     pub(crate) fn matcher_archive(url: String, logger: Logger, store: crate::store::Store) -> Self {
         Self {
-            matcher_budget: Some(Mutex::new(store)),
+            archive_budget: Some((Mutex::new(store), true)),
+            ..Self::archive(url, logger)
+        }
+    }
+
+    pub fn metered_archive(url: String, logger: Logger, store: crate::store::Store) -> Self {
+        Self {
+            archive_budget: Some((Mutex::new(store), false)),
             ..Self::archive(url, logger)
         }
     }
@@ -259,20 +278,22 @@ impl Rpc {
         let Some(url) = self.urls.get(endpoint) else {
             return (Err(RpcError::Transport), Duration::ZERO);
         };
-        if let Some(budget) = &self.matcher_budget {
+        if let Some((budget, matcher)) = &self.archive_budget {
             let day = crate::log::utc_day(
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default().as_secs() / 86_400,
             );
-            let allowed = budget.lock().unwrap().reserve_matcher_archive_call(&day, 20_000);
-            if !matches!(allowed, Ok(true)) {
-                let error = if allowed.is_ok() {
+            let key = if *matcher { "matcher_archive".into() } else { format!("archive:{method}") };
+            match budget.lock().unwrap().reserve_archive_call(&day, &key, crate::store::ARCHIVE_DAY_LIMIT) {
+                Ok(true) => {}
+                Ok(false) => {
                     self.matcher_budget_denials.fetch_add(1, Ordering::Relaxed);
-                    "daily archive budget exhausted"
-                } else {
-                    "archive budget unavailable"
-                };
-                return (Err(RpcError::Other(error.into())), Duration::ZERO);
+                    return (Err(RpcError::ArchiveBudget), Duration::ZERO);
+                }
+                Err(_) => {
+                    self.matcher_budget_denials.fetch_add(1, Ordering::Relaxed);
+                    return (Err(RpcError::Other("archive budget unavailable".into())), Duration::ZERO);
+                }
             }
         }
         let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
@@ -355,14 +376,19 @@ async fn call_with_failover<T>(
     let mut transient_delays = [Duration::from_millis(200), Duration::from_millis(400)].into_iter();
     loop {
         let mut saw_lag = false;
+        let mut history_unavailable = 0;
         for endpoint in 0..endpoints {
             match attempt(endpoint).await {
                 Err(error @ (RpcError::Transport | RpcError::Rate | RpcError::Lagging)) => {
                     saw_lag |= error == RpcError::Lagging;
                     last_error = error;
                 }
+                Err(RpcError::HistoryUnavailable) => history_unavailable += 1,
                 result => return result,
             }
+        }
+        if endpoints > 0 && history_unavailable == endpoints {
+            return Err(RpcError::HistoryUnavailable);
         }
         let delay = if saw_lag && retry_lag {
             retry_lag = false;
@@ -466,6 +492,10 @@ fn classify(error: &Value, urls: &[String], method: &str) -> RpcError {
             .as_str()
             .or_else(|| error["data"]["data"].as_str());
         RpcError::Revert(data.and_then(|data| data.parse().ok()).unwrap_or_default())
+    } else if method == "eth_getLogs" && [
+        "archive requests require a personal token", "pruned history unavailable",
+    ].iter().any(|text| lower.contains(text)) {
+        RpcError::HistoryUnavailable
     } else if code == Some(4444)
         || [
             "archive requests require a personal token",
@@ -996,7 +1026,12 @@ mod review_tests {
         ] {
             let body = json!({"error": {"code": code, "message": message}});
             let failure = decode_response(status, body, &[url.into()], "eth_getLogs").unwrap_err();
-            assert_eq!(failure.error, RpcError::Lagging);
+            let expected = if message.contains("personal token") || message.contains("pruned") {
+                RpcError::HistoryUnavailable
+            } else {
+                RpcError::Lagging
+            };
+            assert_eq!(failure.error, expected);
             assert_eq!(failure.http_status, Some(status));
             assert_eq!(failure.rpc_code, Some(code));
             assert_eq!(failure.message, message.replace("test-token", "[redacted]"));

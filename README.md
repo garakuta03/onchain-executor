@@ -114,6 +114,10 @@ ssh -N -L 8787:127.0.0.1:8787 <host>
 claude mcp add --transport http onchain http://127.0.0.1:8787/mcp
 ```
 
+MCP の `get_daily_summary` は、JST 日・プロトコル・借り手ごとに試行利益の最大値を集計します。`simulated_profit_on_liquidated_opportunities_usd` は実際の清算イベントに結び付いた機会の試行利益です。`profitable_never_liquidated_borrowers` と `profitable_never_liquidated_usd` は、その日の機会に対応する清算が観測されなかった黒字の借り手数と試行利益です。照合または再現試行が 8 回失敗したイベントは `Unresolved` になります。
+
+`get_bot_health` と `bot report` は清算ログの観測ヘッドからの遅れ、`Pending` の件数と最古のイベントの経過時間、UTC 月初からのアーカイブ RPC 呼び出し数を表示します。アーカイブ RPC の上限は UTC 日あたり 20,000 回、UTC 月あたり 220,000 回です。
+
 ### 実際の清算イベントの分類
 
 清算が入ったブロックを N とし、締め切りは N の作成時刻から送信先への推定片道時間を引いた時刻とします。上から順に最初に合った分類を採用します。

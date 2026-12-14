@@ -339,38 +339,6 @@ fn matcher_only_uses_trials_from_the_opportunity_covering_the_previous_block() {
 }
 
 #[test]
-fn expected_profit_counts_one_positive_estimate_per_borrower_and_state_block() {
-    let store = Store::open(":memory:").unwrap();
-    let mut rec = trial();
-    for net in [2.0, 3.0, -7.0] {
-        rec.net_usd = Some(net);
-        store.insert_trial(&rec).unwrap();
-    }
-    rec.state_block += 1;
-    rec.net_usd = Some(-9.0);
-    store.insert_trial(&rec).unwrap();
-    for (index, net) in [(0, 5.0), (1, 7.0), (2, -20.0)] {
-        let mut a = actual();
-        a.protocol = rec.protocol;
-        a.log_index = index;
-        store.insert_actual(&a).unwrap();
-        store
-            .set_estimate(
-                (a.tx_hash, index),
-                Some(net),
-                serde_json::json!({"state_block": 10}),
-            )
-            .unwrap();
-    }
-    assert_eq!(
-        store
-            .expected_profit(rec.protocol, 0, i64::MAX as u64)
-            .unwrap(),
-        (3.0, 7.0)
-    );
-}
-
-#[test]
 fn watcher_miss_reasons_prefer_specific_failures_to_tier_and_gaps() {
     let store = Store::open(":memory:").unwrap();
     let a = actual();
@@ -405,7 +373,7 @@ fn fresh_match_work_precedes_retries_and_classification_survives_estimate_retry(
     store.insert_actual(&a).unwrap();
     store.insert_actual(&b).unwrap();
     let key = (a.tx_hash, a.log_index);
-    store.defer_match(key, 10).unwrap();
+    store.fail_match(key, 10, "test failure").unwrap();
     let ready = store.ready_matches(10, 0).unwrap();
     assert_eq!(
         ready
@@ -424,7 +392,7 @@ fn fresh_match_work_precedes_retries_and_classification_survives_estimate_retry(
         )
         .unwrap();
     assert_eq!(store.pending_actuals().unwrap(), [b]);
-    store.defer_match(key, 20).unwrap();
+    store.fail_match(key, 20, "test failure").unwrap();
     assert_eq!(store.ready_matches(20, 0).unwrap()[1].1, Class::MidBlock);
     store
         .set_estimate(key, Some(2.0), serde_json::json!({"state_block": a.block}))
@@ -465,4 +433,36 @@ fn matcher_migration_requeues_classification_using_a_closed_opportunity() {
         assert_eq!(pending[0].received_ms, 0);
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+
+#[test]
+fn pending_health_index_migrates_in_place_and_preserves_usage_and_events() {
+    let dir = std::env::temp_dir().join(format!("final-fix-migration-{}", std::process::id()));
+    let db = dir.join("bot.sqlite");
+    let event = ActualLiquidation { block_time_ms: 50, ..actual() };
+    {
+        let store = Store::open(&db).unwrap();
+        store.conn.execute_batch("DROP INDEX IF EXISTS pending_actual_by_time;").unwrap();
+        store.insert_actual(&event).unwrap();
+        store.add_rpc_usage("1970-01-01", "archive:eth_call", 15).unwrap();
+        store.set_cursor(crate::matcher::CURSOR, 50).unwrap();
+        store.set_cursor(crate::matcher::OBSERVED, 75).unwrap();
+        let health = crate::stats::health(&store, event.block_time_ms + 500).unwrap();
+        assert_eq!(health.pending_liquidation_events, 1);
+        assert_eq!(health.oldest_pending_liquidation_age_ms, Some(500));
+        assert_eq!(health.liquidation_cursor_lag_blocks, Some(25));
+        assert_eq!(health.month_to_date_archive_calls, 15);
+    }
+    for _ in 0..2 {
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.pending_actuals().unwrap().as_slice(), std::slice::from_ref(&event));
+        assert_eq!(store.month_archive_calls("1970-01-02").unwrap(), 15);
+        assert!(store.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_index_list('actual_liquidations')
+             WHERE name = 'pending_actual_by_time' AND partial = 1)",
+            [], |row| row.get::<_, bool>(0)
+        ).unwrap());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

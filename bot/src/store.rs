@@ -86,6 +86,13 @@ pub struct ActualLiquidation {
     pub gas_price: u128,
 }
 
+pub(crate) const ARCHIVE_DAY_LIMIT: u64 = 20_000;
+const ARCHIVE_MONTH_LIMIT: u64 = 220_000;
+const ARCHIVE_USAGE: &str = "SELECT coalesce(sum(count) FILTER (WHERE day = ?1), 0) AS today,
+    coalesce(sum(count), 0) AS month FROM rpc_usage
+    WHERE day BETWEEN date(?1, 'start of month') AND ?1
+      AND (method = 'matcher_archive' OR method GLOB 'archive:*')";
+
 pub struct Store {
     conn: Connection,
 }
@@ -386,36 +393,6 @@ impl Store {
         Ok(())
     }
 
-    /// Return live and replay totals for the half-open UTC millisecond range.
-    pub fn expected_profit(
-        &self,
-        protocol: Protocol,
-        from_ms: u64,
-        to_ms: u64,
-    ) -> Result<(f64, f64)> {
-        Ok(self.conn.query_row(
-            "SELECT
-                coalesce((SELECT sum(best) FROM (
-                    SELECT max(net_usd) AS best FROM trials
-                    WHERE protocol = ?1 AND head_received_ms >= ?2 AND head_received_ms < ?3
-                      AND net_usd > 0 AND error IS NULL GROUP BY borrower, state_block
-                )), 0.0),
-                coalesce((SELECT sum(best) FROM (
-                    SELECT max(estimate_net_usd) AS best FROM actual_liquidations
-                    WHERE protocol = ?1 AND block_time_ms >= ?2 AND block_time_ms < ?3
-                      AND estimate_net_usd > 0
-                    GROUP BY borrower, coalesce(json_extract(estimate_detail, '$.state_block'),
-                        CASE WHEN class = 'MidBlock' THEN block ELSE block - 1 END)
-                )), 0.0)",
-            params![
-                protocol.as_str(),
-                i64::try_from(from_ms)?,
-                i64::try_from(to_ms)?
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?)
-    }
-
     pub(crate) fn set_live_estimate(
         &self,
         key: (B256, u64),
@@ -439,12 +416,27 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn reserve_matcher_archive_call(&self, day: &str, limit: u64) -> Result<bool> {
+    pub(crate) fn reserve_archive_call(&self, day: &str, method: &str, limit: u64) -> Result<bool> {
         Ok(self.conn.execute(
-            "INSERT INTO rpc_usage (day, method, count) VALUES (?1, 'matcher_archive', 1)
-             ON CONFLICT (day, method) DO UPDATE SET count = count + 1 WHERE count < ?2",
-            params![day, i64::try_from(limit)?],
+            &format!("INSERT INTO rpc_usage (day, method, count)
+             SELECT ?1, ?2, 1 FROM ({ARCHIVE_USAGE}) WHERE today < ?3 AND month < {ARCHIVE_MONTH_LIMIT}
+             ON CONFLICT (day, method) DO UPDATE SET count = count + 1"),
+            params![day, method, i64::try_from(limit)?],
         )? == 1)
+    }
+
+    pub(crate) fn month_archive_calls(&self, day: &str) -> Result<i64> {
+        Ok(self.conn.query_row(ARCHIVE_USAGE, [day], |row| row.get(1))?)
+    }
+
+    pub(crate) fn archive_resume_ms(&self, day: &str) -> Result<Option<u64>> {
+        Ok(self.conn.query_row(
+            &format!("SELECT CASE
+                 WHEN month >= {ARCHIVE_MONTH_LIMIT} THEN unixepoch(?1, 'start of month', '+1 month') * 1000
+                 WHEN today >= {ARCHIVE_DAY_LIMIT} THEN unixepoch(?1, '+1 day') * 1000
+             END FROM ({ARCHIVE_USAGE})"),
+            [day], |row| row.get::<_, Option<i64>>(0),
+        )?.map(|ms| ms as u64))
     }
 
     pub fn open_or_extend_opportunity(&self, trial: &TrialRecord) -> Result<()> {
@@ -655,20 +647,17 @@ impl Store {
         Ok(work)
     }
 
-    pub(crate) fn defer_match(&self, key: (B256, u64), retry_ms: u64) -> Result<()> {
+    pub(crate) fn fail_match(&self, key: (B256, u64), retry_ms: u64, error: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE actual_liquidations SET match_attempts = match_attempts + 1, match_retry_ms = ?3
+            "UPDATE actual_liquidations SET match_attempts = match_attempts + 1,
+                match_retry_ms = ?3,
+                class = CASE WHEN match_attempts >= 7 THEN 'Unresolved' ELSE class END,
+                reason = CASE WHEN match_attempts >= 7 THEN ?4 ELSE reason END,
+                received_class = CASE WHEN match_attempts >= 7 THEN NULL ELSE received_class END
              WHERE tx_hash = ?1 AND log_index = ?2",
-            params![key.0.as_slice(), i64::try_from(key.1)?, i64::try_from(retry_ms)?],
+            params![key.0.as_slice(), i64::try_from(key.1)?, i64::try_from(retry_ms)?, redact(error, &[])],
         )?;
         Ok(())
-    }
-
-    pub(crate) fn matcher_archive_exhausted(&self, day: &str) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM rpc_usage WHERE day = ?1 AND method = 'matcher_archive' AND count >= 20000)",
-            [day], |row| row.get(0),
-        )?)
     }
 
     pub fn pending_actuals(&self) -> Result<Vec<ActualLiquidation>> {
@@ -942,6 +931,7 @@ CREATE INDEX IF NOT EXISTS block_timings_by_block ON block_timings (block);
 CREATE INDEX IF NOT EXISTS trials_by_finished_ms ON trials (finished_ms);
 CREATE INDEX IF NOT EXISTS opportunities_by_opened_ms ON opportunities (opened_ms);
 CREATE INDEX IF NOT EXISTS actual_by_block_time_ms ON actual_liquidations (block_time_ms);
+CREATE INDEX IF NOT EXISTS pending_actual_by_time ON actual_liquidations (block_time_ms) WHERE class = 'Pending';
 CREATE INDEX IF NOT EXISTS actual_by_borrower_block ON actual_liquidations (protocol, borrower, block);
 CREATE INDEX IF NOT EXISTS gaps_by_to_ms ON gaps (to_ms);
 CREATE INDEX IF NOT EXISTS gaps_by_from_ms ON gaps (from_ms);

@@ -118,14 +118,6 @@ fn price_deadline(now: Instant, deadline: Instant) -> Instant {
     (now + Duration::from_millis(120)).min(deadline - Duration::from_millis(225))
 }
 
-fn usage_method(archive: bool, method: &str) -> String {
-    if archive {
-        format!("archive:{method}")
-    } else {
-        method.to_owned()
-    }
-}
-
 fn skipped_block(previous: u64, claimed: u64) -> bool {
     previous > claimed
 }
@@ -752,11 +744,14 @@ struct Runtime {
 impl Runtime {
     fn new(db: &Path, logger: Logger, archive_url: Option<String>) -> Result<Self> {
         let public = || Rpc::public(PUBLIC_RPC_URLS.map(str::to_owned).to_vec(), logger.clone());
+        let archive = archive_url
+            .map(|url| Store::open(db).map(|store| Rpc::metered_archive(url, logger.clone(), store)))
+            .transpose()?;
         Ok(Self {
             rpc: public(),
             background: Background {
                 public: public(),
-                archive: archive_url.map(|url| Rpc::archive(url, logger.clone())),
+                archive,
             },
             store: Store::open(db)?,
             trial_rpc: Arc::new(public()),
@@ -900,13 +895,10 @@ impl Runtime {
         for rpc in std::iter::once(&self.rpc)
             .chain(std::iter::once(&self.background.public))
             .chain(std::iter::once(self.trial_rpc.as_ref()))
-            .chain(self.background.archive.as_ref())
             .chain(probes.iter().map(|(_, rpc)| rpc))
         {
             for (method, count) in rpc.usage() {
-                *totals
-                    .entry(usage_method(rpc.is_archive(), &method))
-                    .or_insert(0) += count;
+                *totals.entry(method).or_insert(0) += count;
             }
         }
         let mut usage = self.usage.borrow_mut();
@@ -1255,6 +1247,11 @@ pub async fn run(cfg: Config) -> Result<()> {
     run_with_blocks(cfg, None).await
 }
 
+#[cfg(unix)]
+fn termination_signal() -> std::io::Result<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+}
+
 /// Optional feed of observed block numbers for the liquidation matcher. Consumers
 /// should fill gaps by number, including when a broadcast receiver reports lag.
 pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>) -> Result<()> {
@@ -1272,6 +1269,8 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         .zip(PUBLIC_RPC_URLS.map(|url| Rpc::public(vec![url.to_owned()], runtime.logger.clone())))
         .collect::<Vec<_>>();
     let contracts = Contracts::load(&runtime.rpc, &cfg.out_dir).await?;
+    #[cfg(unix)]
+    let mut terminate = termination_signal()?;
     let (send, latest) = watch::channel(None);
     let (stop_matcher, matcher_stop) = watch::channel(false);
     let mut ingestion = tokio::task::spawn_blocking({
@@ -1343,7 +1342,15 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
                 None => std::future::pending().await,
             }
         } => result.map_err(Into::into).and_then(|result| result),
-        result = tokio::signal::ctrl_c() => result.map_err(Into::into),
+        result = async {
+            #[cfg(unix)]
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => result,
+                _ = terminate.recv() => Ok(()),
+            }
+            #[cfg(not(unix))]
+            tokio::signal::ctrl_c().await
+        } => result.map_err(Into::into),
     };
     let _ = stop_matcher.send(true);
     if !runtime.warmed.get()
@@ -1365,6 +1372,32 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
 mod tests {
     use super::*;
     use alloy::primitives::B256;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_signal_handles_sigterm() {
+        const CHILD: &str = "BOT_SIGTERM_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "watch::tests::shutdown_signal_handles_sigterm"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let mut terminate = termination_signal().unwrap();
+        let mut send = tokio::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .spawn()
+            .unwrap();
+        let (status, received) = tokio::join!(
+            send.wait(),
+            time::timeout(Duration::from_secs(2), terminate.recv()),
+        );
+        assert!(status.unwrap().success());
+        received.unwrap().unwrap();
+    }
 
     fn head(number: u64, received_ms: u64) -> Head {
         Head {
@@ -1822,12 +1855,6 @@ mod tests {
             ),
             vec![(100, borrower), (101, borrower)]
         );
-    }
-
-    #[test]
-    fn archive_usage_has_its_own_method_key() {
-        assert_eq!(usage_method(false, "eth_call"), "eth_call");
-        assert_eq!(usage_method(true, "eth_call"), "archive:eth_call");
     }
 
     #[test]

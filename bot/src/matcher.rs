@@ -330,6 +330,7 @@ async fn resolve_actual(
     store: &mut Store,
     actual: &ActualLiquidation,
 ) -> Result<bool> {
+    let denials = archive.matcher_budget_denials();
     let mut facts = read_facts(archive, store, actual).await?;
     let (class, reason) = classify(&facts);
     if class == Class::Pending {
@@ -352,6 +353,7 @@ async fn resolve_actual(
         classify(&facts).0
     });
     let key = (actual.tx_hash, actual.log_index);
+    ensure!(archive.matcher_budget_denials() == denials, RpcError::ArchiveBudget);
     store.set_live_estimate(key, received_class, same_pair, live_net, winner_net)?;
     store.set_class(key, class, &reason, json!({
         "asset_supported": facts.asset_supported, "is_vai": facts.is_vai, "forced": facts.forced,
@@ -403,17 +405,14 @@ async fn resolve_estimate(
         .iter()
         .filter_map(|record| record.error.as_deref())
         .collect::<Vec<_>>();
-    ensure!(
-        archive.matcher_budget_denials() == denials
-            && !errors.iter().any(|error| [
-                "RPC transport failure",
-                "RPC endpoint is lagging",
-                "RPC rate limit exceeded",
-            ]
-            .iter()
-            .any(|message| error.contains(message))),
-        "archive replay temporarily unavailable"
-    );
+    if let Some(error) = errors.iter().find(|error| [
+        "RPC transport failure",
+        "RPC endpoint is lagging",
+        "RPC rate limit exceeded",
+    ].iter().any(|message| error.contains(message))) {
+        anyhow::bail!("archive replay temporarily unavailable: {error}");
+    }
+    ensure!(archive.matcher_budget_denials() == denials, RpcError::ArchiveBudget);
     let replay_winner_net = reprice(archive, estimate, actual.gas_price, |_| at).await?;
     store.set_estimate(key, estimate.and_then(|record| record.net_usd), json!({
             "state_block": at.block(), "tx_index": (class == Class::MidBlock).then_some(actual.tx_index),
@@ -428,8 +427,8 @@ fn retry_delay_ms(attempts: u32) -> u64 {
     (5_000 << attempts.min(10)).min(3_600_000)
 }
 
-fn next_utc_day(now: u64) -> u64 {
-    now - now % UTC_DAY_MS + UTC_DAY_MS
+fn archive_resume(store: &Store, now: u64) -> Result<Option<u64>> {
+    store.archive_resume_ms(&crate::log::utc_day(now / UTC_DAY_MS))
 }
 
 #[derive(Default)]
@@ -468,7 +467,7 @@ async fn resolve_ready(
     let mut resolved = 0;
     loop {
         let now = now_ms();
-        if store.matcher_archive_exhausted(&crate::log::utc_day(now / UTC_DAY_MS))? {
+        if archive_resume(store, now)?.is_some() {
             break;
         }
         let block = active.load(Ordering::Acquire);
@@ -489,34 +488,27 @@ async fn resolve_ready(
                 .map(|()| true)
         };
         let now = now_ms();
-        let exhausted = archive.matcher_budget_denials() != denials;
-        match result {
-            Ok(true) => resolved += usize::from(class == Class::Pending),
-            result => {
-                let retry_at = if exhausted {
-                    next_utc_day(now)
-                } else {
-                    now + retry_delay_ms(attempts)
-                };
-                store.defer_match((actual.tx_hash, actual.log_index), retry_at)?;
-                if let Err(error) = result {
-                    archive.log_match(
-                        if class == Class::Pending { "resolve" } else { "estimate" },
-                        json!({"tx_hash": actual.tx_hash, "log_index": actual.log_index, "retry_ms": retry_at}),
-                        Some(&error.to_string()),
-                    );
-                }
-            }
-        }
-        if exhausted {
+        if archive.matcher_budget_denials() != denials {
             break;
+        }
+        if matches!(result, Ok(true)) {
+            resolved += usize::from(class == Class::Pending);
+        } else {
+            let error = result.err().map_or_else(|| "missing archive facts".into(), |err| format!("{err:#}"));
+            let retry_at = now + retry_delay_ms(attempts);
+            store.fail_match((actual.tx_hash, actual.log_index), retry_at, &error)?;
+            archive.log_match(
+                if class == Class::Pending { "resolve" } else { "estimate" },
+                json!({"tx_hash": actual.tx_hash, "log_index": actual.log_index, "attempt": attempts + 1}),
+                Some(&error),
+            );
         }
     }
     Ok(resolved)
 }
 
-const CURSOR: &str = "liquidations";
-const OBSERVED: &str = "liquidation_observed_head";
+pub(crate) const CURSOR: &str = "liquidations";
+pub(crate) const OBSERVED: &str = "liquidation_observed_head";
 const ARCHIVE_RANGE: u64 = 50_000;
 const PUBLIC_RANGE: u64 = 100;
 type LogKey = (B256, u64);
@@ -565,6 +557,17 @@ async fn logs(rpc: &Rpc, from: u64, through: u64) -> Result<Vec<Log>, RpcError> 
     serde_json::from_value(reply).map_err(|_| RpcError::Other("invalid liquidation logs".into()))
 }
 
+#[derive(Debug)]
+struct ArchiveRangeBudget;
+
+impl std::fmt::Display for ArchiveRangeBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("archive budget exhausted for historical liquidation logs")
+    }
+}
+
+impl std::error::Error for ArchiveRangeBudget {}
+
 async fn collect_range(
     public: &Rpc,
     archive: Option<&Rpc>,
@@ -578,12 +581,14 @@ async fn collect_range(
             Err(RpcError::Lagging.into())
         }
         Err(error) => {
+            let historical = error == RpcError::HistoryUnavailable;
             let archive = archive.context(error)?;
             let mut end = through.min(from.saturating_add(ARCHIVE_RANGE - 1));
             loop {
                 match logs(archive, from, end).await {
                     Ok(logs) => return Ok((logs, end, true)),
                     Err(RpcError::Range) if end > from => end = from + (end - from) / 2,
+                    Err(RpcError::ArchiveBudget) if historical => return Err(ArchiveRangeBudget.into()),
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -819,7 +824,6 @@ pub(crate) async fn ingest(
                 };
                 if through <= cursor || !retry.ready(now_ms()) { continue }
                 let from = cursor + 1;
-                let denials = archive.as_ref().map(Rpc::matcher_budget_denials);
                 let scan = async {
                     let (logs, end, historical) = collect_range(&public, archive.as_ref(), from, through).await?;
                     let rpc = if historical { archive.as_ref().unwrap() } else { &public };
@@ -848,8 +852,12 @@ pub(crate) async fn ingest(
                     }
                     Err(error) => {
                         let now = now_ms();
-                        let exhausted = denials != archive.as_ref().map(Rpc::matcher_budget_denials);
-                        retry.failed(now, exhausted.then(|| next_utc_day(now)));
+                        let resume = if error.is::<ArchiveRangeBudget>() {
+                            archive_resume(&store, now)?
+                        } else {
+                            None
+                        };
+                        retry.failed(now, resume);
                         public.log_match("liquidations", json!({"from": from, "retry_ms": retry.next_ms}), Some(&error.to_string()));
                     }
                 }
@@ -874,11 +882,7 @@ pub(crate) async fn resolve_loop(
             Err(error) => archive.log_match("resolve", json!({}), Some(&error.to_string())),
         }
         let now = now_ms();
-        let delay = if store.matcher_archive_exhausted(&crate::log::utc_day(now / UTC_DAY_MS))? {
-            next_utc_day(now) - now
-        } else {
-            5_000
-        };
+        let delay = archive_resume(&store, now)?.map_or(5_000, |resume| resume - now);
         time::sleep(Duration::from_millis(delay)).await;
     }
 }
@@ -959,7 +963,7 @@ mod tests {
         assert_eq!(deadline_ms(10_000, &[20.0, 10.0]), 9_995);
     }
 
-    fn pending_fixture() -> (Store, ActualLiquidation, Contracts, Logger) {
+    pub(super) fn pending_fixture() -> (Store, ActualLiquidation, Contracts, Logger) {
         let store = Store::open(":memory:").unwrap();
         let actual = ActualLiquidation {
             protocol: Protocol::Venus,
@@ -1075,9 +1079,74 @@ mod tests {
         assert_eq!(store.ready_matches(now_ms(), 0).unwrap()[0].2, 0);
         assert!(
             !store
-                .matcher_archive_exhausted(&crate::log::utc_day(now_ms() / UTC_DAY_MS + 1))
-                .unwrap()
+                .archive_resume_ms(&crate::log::utc_day(now_ms() / UTC_DAY_MS + 1))
+                .unwrap().is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn eighth_failure_is_unresolved_and_persists_the_error() {
+        let (mut store, mut actual, contracts, logger) = pending_fixture();
+        actual.debt = Address::with_last_byte(2);
+        store.insert_actual(&actual).unwrap();
+        let rpc = Rpc::fake(logger, |_| {
+            json!({"error": {"code": -32000, "message": "permanent archive failure"}})
+        });
+        for _ in 0..8 {
+            store.connection().execute("UPDATE actual_liquidations SET match_retry_ms = 0", []).unwrap();
+            resolve_pending(&rpc, &rpc, &mut store, &contracts).await.unwrap();
+        }
+        assert!(store.ready_matches(i64::MAX as u64, 0).unwrap().is_empty());
+        assert!(store.pending_actuals().unwrap().is_empty());
+        let rows = crate::stats::daily(&store, "1970-01-01", "1970-01-01").unwrap();
+        assert_eq!(rows[0].classes["Unresolved"], 1);
+        let reason: String = store.connection().query_row(
+            "SELECT reason FROM actual_liquidations", [], |row| row.get(0)
+        ).unwrap();
+        assert!(reason.contains("permanent archive failure"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn budget_denied_mid_replay_does_not_spend_an_attempt_or_save_an_estimate() {
+        let (mut store, mut actual, contracts, logger) = pending_fixture();
+        actual.protocol = Protocol::Aave;
+        store.insert_actual(&actual).unwrap();
+        let key = (actual.tx_hash, actual.log_index);
+        store.set_class(key, Class::Missed, "missed", json!({})).unwrap();
+        for _ in 0..7 {
+            store.fail_match(key, 0, "previous failure").unwrap();
+        }
+        let budget = Store::open(":memory:").unwrap();
+        let day = crate::log::utc_day(now_ms() / UTC_DAY_MS);
+        budget.add_rpc_usage(&day, "matcher_archive", 19_999).unwrap();
+        let rpc = Rpc::fake(logger.clone(), |_| json!({"error": {"code": 3, "message": "multicall reverted"}})).with_matcher_budget(budget);
+        resolve_pending(&rpc, &rpc, &mut store, &contracts).await.unwrap();
+        assert!(rpc.matcher_budget_denials() > 0);
+        assert_eq!(store.ready_matches(now_ms(), 0).unwrap()[0].2, 7);
+        let rows = crate::stats::daily(&store, "1970-01-01", "1970-01-01").unwrap();
+        assert_eq!(rows[0].replays.pending, 1);
+        assert_eq!(rows[0].replays.estimated, 0);
+
+        store.set_live_estimate(key, Some(Class::InTime), None, None, None).unwrap();
+        let failing = Rpc::fake(logger, |_| json!({"error": {"code": -32000, "message": "replay failed"}}));
+        resolve_pending(&failing, &failing, &mut store, &contracts).await.unwrap();
+        let rows = crate::stats::daily(&store, "1970-01-01", "1970-01-01").unwrap();
+        assert_eq!(rows[0].classes["Unresolved"], 1);
+        assert!(rows[0].received_classes.is_empty());
+        assert_eq!(rows[0].replays, crate::stats::ReplayCounts::default());
+
+    }
+
+    #[test]
+    fn archive_month_cap_includes_other_archive_methods_and_resets_in_january() {
+        let (store, _, _, _) = pending_fixture();
+        store.add_rpc_usage("2026-11-30", "matcher_archive", 220_000).unwrap();
+        store.add_rpc_usage("2026-12-01", "archive:eth_call", 219_999).unwrap();
+        store.add_rpc_usage("2026-12-12", "eth_call", 500).unwrap();
+        assert!(store.reserve_archive_call("2026-12-12", "matcher_archive", 20_000).unwrap());
+        assert!(!store.reserve_archive_call("2026-12-12", "matcher_archive", 20_000).unwrap());
+        assert_eq!(store.archive_resume_ms("2026-12-12").unwrap(), Some(1_798_761_600_000));
+        assert!(store.reserve_archive_call("2027-01-01", "matcher_archive", 20_000).unwrap());
     }
 
     #[tokio::test]
@@ -1128,7 +1197,7 @@ mod tests {
                 std::slice::from_ref(&actual)
             );
             store
-                .defer_match((actual.tx_hash, actual.log_index), 0)
+                .fail_match((actual.tx_hash, actual.log_index), 0, "test failure")
                 .unwrap();
             let archive = Rpc::fake(logger, |request| {
                 assert_eq!(request["params"][1], "0x29");
@@ -1292,9 +1361,9 @@ mod tests {
     #[test]
     fn archive_budget_is_daily_and_trial_query_is_strict() {
         let (store, _, _, _) = pending_fixture();
-        assert!(store.reserve_matcher_archive_call("2026-12-15", 1).unwrap());
-        assert!(!store.reserve_matcher_archive_call("2026-12-15", 1).unwrap());
-        assert!(store.reserve_matcher_archive_call("2026-12-16", 1).unwrap());
+        assert!(store.reserve_archive_call("2026-12-15", "matcher_archive", 1).unwrap());
+        assert!(!store.reserve_archive_call("2026-12-15", "matcher_archive", 1).unwrap());
+        assert!(store.reserve_archive_call("2026-12-16", "matcher_archive", 1).unwrap());
         let prior = record(10, 20, 1.0);
         let target = record(11, 20, 2.0);
         store.insert_trial_batch(&[prior.clone(), target]).unwrap();
@@ -1316,6 +1385,26 @@ mod tests {
 #[cfg(test)]
 mod review_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn intake_budget_denial_only_delays_history() {
+        let (store, _, _, logger) = super::tests::pending_fixture();
+        let day = crate::log::utc_day(now_ms() / UTC_DAY_MS);
+        store.add_rpc_usage(&day, "matcher_archive", 20_000).unwrap();
+        let archive = Rpc::matcher_archive("invalid".into(), logger.clone(), store);
+        let public = Rpc::fake(logger, |request| {
+            let from = request["params"][0]["fromBlock"].as_str().unwrap();
+            if from == "0x1" {
+                json!({"error": {"code": 4444, "message": "pruned history unavailable"}})
+            } else {
+                json!({"error": {"code": 429, "message": "rate limited"}})
+            }
+        });
+        let recent = collect_range(&public, Some(&archive), 42, 42).await.unwrap_err();
+        let historical = collect_range(&public, Some(&archive), 1, 60_000).await.unwrap_err();
+        assert!(recent.downcast_ref::<ArchiveRangeBudget>().is_none());
+        assert!(historical.downcast_ref::<ArchiveRangeBudget>().is_some());
+    }
 
     #[test]
     fn log_retry_backs_off_and_resets_after_success() {
@@ -1339,9 +1428,8 @@ mod review_tests {
     }
 
     #[test]
-    fn retry_delay_grows_and_budget_wait_ends_at_utc_midnight() {
+    fn retry_delay_grows() {
         assert_eq!(retry_delay_ms(0), 5_000);
         assert_eq!(retry_delay_ms(1), 10_000);
-        assert_eq!(next_utc_day(UTC_DAY_MS - 1), UTC_DAY_MS);
     }
 }
