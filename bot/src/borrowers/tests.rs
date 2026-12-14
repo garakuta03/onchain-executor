@@ -397,3 +397,85 @@ async fn archive_scan_splits_transport_without_retrying_the_chunk_again() {
     assert_eq!(calls, [(1, 20), (1, 10), (11, 20)]);
     assert_eq!(chunk.split_size, Some(10));
 }
+
+#[tokio::test]
+async fn aave_canary_finds_borrow_in_second_window_without_skipping_blocks() {
+    let rpc = Rpc::public(
+        vec![],
+        crate::log::Logger::new(std::path::Path::new("/tmp"), vec![]),
+    );
+    let deployment = 33_571_625;
+    let first_borrow = 35_500_318;
+    let head = 35_600_000;
+    let scan = Scan::new(&rpc, Protocol::Aave, head).await.unwrap();
+    let store = Store::open(":memory:").unwrap();
+    let cursor = cursor_name(Protocol::Aave);
+    let mut size = ChunkSize::default();
+    let mut probed = Vec::new();
+
+    let through = scan
+        .canary_with(&store, deployment, head, &mut size, async |from, to| {
+            assert_eq!(store.cursor(cursor).unwrap(), None);
+            probed.push((from, to));
+            Ok(BorrowChunk {
+                borrowers: if (from..=to).contains(&first_borrow) {
+                    vec![ON_BEHALF]
+                } else {
+                    vec![]
+                },
+                split_size: None,
+            })
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(through, deployment + 1_950_000 - 1);
+    assert_eq!(probed, ranges(deployment, through, CHUNK));
+    assert_eq!(store.cursor(cursor).unwrap(), Some(through));
+    assert_eq!(store.borrowers(Protocol::Aave).unwrap(), [ON_BEHALF]);
+
+    let scanned = Mutex::new(Vec::new());
+    scan.scan_with(&store, through + 1, head, false, size, |from, to| {
+        scanned.lock().unwrap().push((from, to));
+        std::future::ready(Ok(BorrowChunk::default()))
+    })
+    .await
+    .unwrap();
+    let scanned = scanned.into_inner().unwrap();
+    assert_eq!(scanned, ranges(through + 1, head, CHUNK));
+    assert_eq!(store.cursor(cursor).unwrap(), Some(head));
+}
+
+#[tokio::test]
+async fn empty_canary_stops_at_five_million_or_head_without_checkpointing() {
+    let rpc = Rpc::public(
+        vec![],
+        crate::log::Logger::new(std::path::Path::new("/tmp"), vec![]),
+    );
+    let start = 33_571_625;
+    for (head, end) in [
+        (start + 6_000_000, start + 4_999_999),
+        (start + 1_010_000, start + 1_010_000),
+    ] {
+        let scan = Scan::new(&rpc, Protocol::Aave, head).await.unwrap();
+        let store = Store::open(":memory:").unwrap();
+        let mut probed = Vec::new();
+        let error = scan
+            .canary_with(
+                &store,
+                start,
+                head,
+                &mut ChunkSize::default(),
+                async |from, to| {
+                    probed.push((from, to));
+                    Ok(BorrowChunk::default())
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("canary returned no events"));
+        assert_eq!(probed, ranges(start, end, CHUNK));
+        assert_eq!(store.cursor(cursor_name(Protocol::Aave)).unwrap(), None);
+        assert!(store.borrowers(Protocol::Aave).unwrap().is_empty());
+    }
+}

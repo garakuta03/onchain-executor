@@ -23,7 +23,8 @@ mod tests;
 const CHUNK: u64 = 50_000;
 const MAX_IN_FLIGHT: usize = 6;
 const SMALL_RESULT: usize = 5_000;
-const CANARY_BLOCKS: u64 = 1_000_000;
+const CANARY_WINDOW: u64 = 1_000_000;
+const CANARY_MAX_BLOCKS: u64 = 5 * CANARY_WINDOW;
 const BACKFILL_HEAD_DELAY: u64 = 20;
 const CATCH_UP_OVERLAP: u64 = 50;
 const RETRY_DELAYS_MS: [u64; 3] = [200, 400, 800];
@@ -316,20 +317,36 @@ impl<'a> Scan<'a> {
         head: u64,
         size: &mut ChunkSize,
     ) -> Result<u64> {
-        let end = start.saturating_add(CANARY_BLOCKS - 1).min(head);
-        let mut from = start;
-        loop {
-            let to = from.saturating_add(size.blocks - 1).min(end);
-            let chunk = self.borrow_logs(from, to).await?;
-            size.observe(to - from + 1, &chunk);
-            if !chunk.borrowers.is_empty() {
-                self.save(store, start, to, &chunk.borrowers, true)?;
-                return Ok(to);
+        self.canary_with(store, start, head, size, async |from, to| {
+            self.borrow_logs(from, to).await
+        })
+        .await
+    }
+
+    async fn canary_with(
+        &self,
+        store: &Store,
+        start: u64,
+        head: u64,
+        size: &mut ChunkSize,
+        mut fetch: impl AsyncFnMut(u64, u64) -> Result<BorrowChunk>,
+    ) -> Result<u64> {
+        let end = start.saturating_add(CANARY_MAX_BLOCKS - 1).min(head);
+        for (mut from, window_end) in ranges(start, end, CANARY_WINDOW) {
+            loop {
+                let to = from.saturating_add(size.blocks - 1).min(window_end);
+                let chunk = fetch(from, to).await?;
+                size.observe(to - from + 1, &chunk);
+                if !chunk.borrowers.is_empty() {
+                    // Every prior block from deployment has been checked in order.
+                    self.save(store, start, to, &chunk.borrowers, true)?;
+                    return Ok(to);
+                }
+                if to == window_end {
+                    break;
+                }
+                from = to + 1;
             }
-            if to == end {
-                break;
-            }
-            from = to + 1;
         }
         bail!(
             "{} Borrow canary returned no events in blocks {start}–{end}",
