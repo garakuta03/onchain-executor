@@ -395,6 +395,9 @@ fn classify(error: &Value, urls: &[String], method: &str) -> RpcError {
     ]
     .iter()
     .any(|text| lower.contains(text))
+        || (method == "eth_getLogs"
+            && (lower.contains("logs count") || lower.contains("log count"))
+            && lower.contains("exceeds the limit"))
         || (lower.contains("limit exceeded")
             && (method == "eth_getLogs" || lower.contains("logs") || lower.contains("blocks")))
     {
@@ -929,6 +932,7 @@ mod get_logs_tests {
     fn result_caps_split_logs_and_rate_limits_take_priority() {
         for message in [
             "query returned more than 10000 results",
+            "logs count exceeds the limit 50000",
             "Too many logs",
             "limit exceeded",
             "getLogs limit exceeded",

@@ -192,7 +192,9 @@ async fn splits_result_caps_and_repeated_transport_but_stops_on_rate() {
             );
         } else {
             expected.extend([(1, 10), (11, 20)]);
-            assert_eq!(result.unwrap(), [ON_BEHALF, ON_BEHALF]);
+            let chunk = result.unwrap();
+            assert_eq!(chunk.borrowers, [ON_BEHALF, ON_BEHALF]);
+            assert_eq!(chunk.split_size, Some(10));
         }
         assert_eq!(calls, expected);
     }
@@ -217,7 +219,7 @@ async fn empty_split_chunks_are_counted_and_logged() {
         })
         .await
         .unwrap();
-    assert_eq!(result, [ON_BEHALF]);
+    assert_eq!(result.borrowers, [ON_BEHALF]);
     assert_eq!(rpc.empty_log_chunks(), 1);
     let file = std::fs::read_dir(&dir)
         .unwrap()
@@ -271,4 +273,103 @@ async fn catch_up_replays_fifty_blocks_and_deduplicates() {
     assert_eq!(store.borrowers(Protocol::Aave).unwrap(), [ON_BEHALF, USER]);
     assert_eq!(store.cursor(cursor).unwrap(), Some(110));
     server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_scan_commits_only_the_contiguous_prefix() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{Barrier, Notify};
+
+    let rpc = Rpc::public(
+        vec![],
+        crate::log::Logger::new(std::path::Path::new("/tmp"), vec![]),
+    );
+    let scan = Scan::new(&rpc, Protocol::Aave, 8 * CHUNK).await.unwrap();
+    let store = Store::open(":memory:").unwrap();
+    let cursor = cursor_name(Protocol::Aave);
+    store
+        .save_borrowers(Protocol::Aave, &[ON_BEHALF], cursor, 7)
+        .unwrap();
+
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let started = Barrier::new(6);
+    let later_finished = Notify::new();
+    let first = 8;
+    let fetch = |from, _| {
+        let (active, peak, started, later_finished) = (&active, &peak, &started, &later_finished);
+        async move {
+            let running = active.fetch_add(1, Ordering::Relaxed) + 1;
+            peak.fetch_max(running, Ordering::Relaxed);
+            if from < first + 6 * CHUNK {
+                started.wait().await;
+            }
+            if from == first + 2 * CHUNK {
+                later_finished.notify_one();
+            }
+            if from == first {
+                later_finished.notified().await;
+            }
+            active.fetch_sub(1, Ordering::Relaxed);
+            if from == first + CHUNK {
+                bail!("interrupted middle chunk");
+            }
+            let who = Address::with_last_byte(if from == first { 3 } else { 4 });
+            Ok(BorrowChunk {
+                borrowers: vec![who],
+                split_size: None,
+            })
+        }
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        scan.scan_with(&store, first, 8 * CHUNK, false, ChunkSize::default(), fetch),
+    )
+    .await
+    .unwrap();
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted middle chunk")
+    );
+    assert_eq!(peak.load(Ordering::Relaxed), 6);
+    assert_eq!(store.cursor(cursor).unwrap(), Some(first + CHUNK - 1));
+    assert_eq!(
+        store.borrowers(Protocol::Aave).unwrap(),
+        [ON_BEHALF, Address::with_last_byte(3)]
+    );
+}
+
+#[tokio::test]
+async fn following_chunks_shrink_after_split_and_grow_after_small_results() {
+    let rpc = Rpc::public(
+        vec![],
+        crate::log::Logger::new(std::path::Path::new("/tmp"), vec![]),
+    );
+    let head = 20 * CHUNK;
+    let scan = Scan::new(&rpc, Protocol::Aave, head).await.unwrap();
+    let store = Store::open(":memory:").unwrap();
+    let calls = Mutex::new(Vec::new());
+    scan.scan_with(&store, 1, head, false, ChunkSize::default(), |from, to| {
+        calls.lock().unwrap().push((from, to));
+        std::future::ready(Ok(BorrowChunk {
+            borrowers: vec![ON_BEHALF],
+            split_size: (from == 1).then_some(CHUNK / 2),
+        }))
+    })
+    .await
+    .unwrap();
+    let calls = calls.into_inner().unwrap();
+    assert_eq!(calls[6], (6 * CHUNK + 1, 6 * CHUNK + CHUNK / 2));
+    assert_eq!(calls[17].1 - calls[17].0 + 1, CHUNK);
+    assert_eq!(calls.first().unwrap().0, 1);
+    assert_eq!(calls.last().unwrap().1, head);
+    assert!(calls.windows(2).all(|pair| pair[0].1 + 1 == pair[1].0));
+    assert!(calls.iter().all(|&(from, to)| to - from < CHUNK));
+    assert_eq!(
+        store.cursor(cursor_name(Protocol::Aave)).unwrap(),
+        Some(head)
+    );
+    assert_eq!(store.borrower_count(Protocol::Aave).unwrap(), 1);
 }

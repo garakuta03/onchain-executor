@@ -9,8 +9,9 @@ use alloy::{
     sol_types::SolEvent,
 };
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 mod accounts;
 pub(crate) mod multicall;
@@ -20,6 +21,8 @@ pub use accounts::{Account, Health, Position, load_accounts, load_health};
 mod tests;
 
 const CHUNK: u64 = 50_000;
+const MAX_IN_FLIGHT: usize = 6;
+const SMALL_RESULT: usize = 5_000;
 const CANARY_BLOCKS: u64 = 1_000_000;
 const BACKFILL_HEAD_DELAY: u64 = 20;
 const CATCH_UP_OVERLAP: u64 = 50;
@@ -108,6 +111,45 @@ async fn deployment(rpc: &Rpc, address: Address, head: u64) -> Result<u64> {
     Ok(low)
 }
 
+#[derive(Debug, Default)]
+struct BorrowChunk {
+    borrowers: Vec<Address>,
+    split_size: Option<u64>,
+}
+
+struct ChunkSize {
+    blocks: u64,
+    small_chunks: usize,
+}
+
+impl Default for ChunkSize {
+    fn default() -> Self {
+        Self {
+            blocks: CHUNK,
+            small_chunks: 0,
+        }
+    }
+}
+
+impl ChunkSize {
+    fn observe(&mut self, blocks: u64, chunk: &BorrowChunk) {
+        if let Some(smaller) = chunk.split_size {
+            self.blocks = self.blocks.min(smaller);
+            self.small_chunks = 0;
+        } else if blocks == self.blocks && self.blocks < CHUNK {
+            if chunk.borrowers.len() < SMALL_RESULT {
+                self.small_chunks += 1;
+                if self.small_chunks == MAX_IN_FLIGHT {
+                    self.blocks = (self.blocks * 2).min(CHUNK);
+                    self.small_chunks = 0;
+                }
+            } else {
+                self.small_chunks = 0;
+            }
+        }
+    }
+}
+
 struct Scan<'a> {
     rpc: &'a Rpc,
     protocol: Protocol,
@@ -128,7 +170,7 @@ impl<'a> Scan<'a> {
         })
     }
 
-    async fn borrow_logs(&self, from: u64, to: u64) -> Result<Vec<Address>> {
+    async fn borrow_logs(&self, from: u64, to: u64) -> Result<BorrowChunk> {
         self.borrow_logs_with(from, to, async |from, to| {
             self.rpc
                 .call(
@@ -148,9 +190,9 @@ impl<'a> Scan<'a> {
         from: u64,
         to: u64,
         mut fetch: impl AsyncFnMut(u64, u64) -> Result<Value, RpcError>,
-    ) -> Result<Vec<Address>> {
+    ) -> Result<BorrowChunk> {
         let mut pending = vec![(from, to)];
-        let mut borrowers = Vec::new();
+        let mut chunk = BorrowChunk::default();
         while let Some((from, to)) = pending.pop() {
             let mut retry_delays = RETRY_DELAYS_MS.into_iter();
             let mut transport_failures = 0;
@@ -172,6 +214,8 @@ impl<'a> Scan<'a> {
                             || (error == RpcError::Transport && transport_failures > 1)) =>
                 {
                     let mid = from + (to - from) / 2;
+                    let half = (mid - from + 1).max(to - mid);
+                    chunk.split_size = Some(chunk.split_size.unwrap_or(half).min(half));
                     pending.extend([(mid + 1, to), (from, mid)]);
                     continue;
                 }
@@ -190,18 +234,56 @@ impl<'a> Scan<'a> {
                             .is_some_and(|block| (from..=to).contains(&block)),
                     "Borrow log outside requested filter"
                 );
-                borrowers.push(decode_borrow(self.protocol, &log).context("invalid Borrow event")?);
+                chunk
+                    .borrowers
+                    .push(decode_borrow(self.protocol, &log).context("invalid Borrow event")?);
             }
         }
-        Ok(borrowers)
+        Ok(chunk)
     }
 
-    async fn scan(&self, store: &Store, from: u64, to: u64, progress: bool) -> Result<()> {
-        for (from, to) in ranges(from, to, CHUNK) {
-            let borrowers = self.borrow_logs(from, to).await?;
-            self.save(store, from, to, &borrowers, progress)?;
+    async fn scan(
+        &self,
+        store: &Store,
+        from: u64,
+        to: u64,
+        progress: bool,
+        size: ChunkSize,
+    ) -> Result<()> {
+        self.scan_with(store, from, to, progress, size, |from, to| {
+            self.borrow_logs(from, to)
+        })
+        .await
+    }
+
+    async fn scan_with<F: Future<Output = Result<BorrowChunk>>>(
+        &self,
+        store: &Store,
+        from: u64,
+        to: u64,
+        progress: bool,
+        mut size: ChunkSize,
+        fetch: impl Fn(u64, u64) -> F,
+    ) -> Result<()> {
+        let mut next = (from <= to).then_some(from);
+        let mut pending = FuturesOrdered::new();
+        loop {
+            // Completed responses waiting on earlier blocks also count against the limit.
+            while pending.len() < MAX_IN_FLIGHT
+                && let Some(from) = next
+            {
+                let through = from.saturating_add(size.blocks - 1).min(to);
+                next = (through < to).then(|| through + 1);
+                let result = fetch(from, through);
+                pending.push_back(async move { (from, through, result.await) });
+            }
+            let Some((from, through, result)) = pending.next().await else {
+                return Ok(());
+            };
+            let chunk = result?;
+            self.save(store, from, through, &chunk.borrowers, progress)?;
+            size.observe(through - from + 1, &chunk);
         }
-        Ok(())
     }
 
     fn save(
@@ -223,14 +305,27 @@ impl<'a> Scan<'a> {
         Ok(())
     }
 
-    async fn canary(&self, store: &Store, start: u64, head: u64) -> Result<u64> {
+    async fn canary(
+        &self,
+        store: &Store,
+        start: u64,
+        head: u64,
+        size: &mut ChunkSize,
+    ) -> Result<u64> {
         let end = start.saturating_add(CANARY_BLOCKS - 1).min(head);
-        for (from, to) in ranges(start, end, CHUNK) {
-            let borrowers = self.borrow_logs(from, to).await?;
-            if !borrowers.is_empty() {
-                self.save(store, start, to, &borrowers, true)?;
+        let mut from = start;
+        loop {
+            let to = from.saturating_add(size.blocks - 1).min(end);
+            let chunk = self.borrow_logs(from, to).await?;
+            size.observe(to - from + 1, &chunk);
+            if !chunk.borrowers.is_empty() {
+                self.save(store, start, to, &chunk.borrowers, true)?;
                 return Ok(to);
             }
+            if to == end {
+                break;
+            }
+            from = to + 1;
         }
         bail!(
             "{} Borrow canary returned no events in blocks {start}–{end}",
@@ -252,6 +347,7 @@ pub async fn backfill(archive: &Rpc, store: &Store, protocol: Protocol) -> Resul
         return store.borrower_count(protocol);
     };
     let scan = Scan::new(archive, protocol, head).await?;
+    let mut size = ChunkSize::default();
     let through = match cursor {
         Some(cursor) => cursor,
         None => {
@@ -263,7 +359,7 @@ pub async fn backfill(archive: &Rpc, store: &Store, protocol: Protocol) -> Resul
                 "{} checking Borrow canary from block {start}",
                 protocol.as_str()
             );
-            scan.canary(store, start, head).await?
+            scan.canary(store, start, head, &mut size).await?
         }
     };
     if through < head {
@@ -272,7 +368,7 @@ pub async fn backfill(archive: &Rpc, store: &Store, protocol: Protocol) -> Resul
             protocol.as_str(),
             through + 1
         );
-        scan.scan(store, through + 1, head, true).await?;
+        scan.scan(store, through + 1, head, true, size).await?;
     }
     store.borrower_count(protocol)
 }
@@ -285,7 +381,7 @@ pub async fn catch_up(rpc: &Rpc, store: &Store, protocol: Protocol, head: u64) -
         let from = through.saturating_sub(CATCH_UP_OVERLAP - 1);
         Scan::new(rpc, protocol, head)
             .await?
-            .scan(store, from, head, false)
+            .scan(store, from, head, false, ChunkSize::default())
             .await?;
     }
     Ok(())
