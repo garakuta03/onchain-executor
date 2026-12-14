@@ -24,6 +24,9 @@ contract VenusLiquidator is LiquidatorBase {
         address vBNB_,
         address wbnb_
     ) LiquidatorBase(owner_, profitReceiver_, flashPool_, swapRouter_) {
+        if (comptroller_ == address(0) || vBNB_ == address(0) || wbnb_ == address(0)) {
+            revert ZeroAddress();
+        }
         comptroller = IVenusComptroller(comptroller_);
         vBNB = vBNB_;
         wbnb = IWBNB(wbnb_);

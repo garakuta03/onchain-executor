@@ -36,7 +36,7 @@ contract MockVenusMarket is MockERC20 {
         if (liquidateError != 0) return liquidateError;
         ++liquidationCalls;
         require(IERC20(underlying).transferFrom(msg.sender, address(this), repayAmount));
-        MockVenusMarket(collateral).mint(msg.sender, 110);
+        MockVenusMarket(collateral).mint(msg.sender, 55);
         return 0;
     }
 
@@ -44,18 +44,18 @@ contract MockVenusMarket is MockERC20 {
         require(underlying == address(0));
         ++liquidationCalls;
         valueReceived = msg.value;
-        MockVenusMarket(collateral).mint(msg.sender, 110);
+        MockVenusMarket(collateral).mint(msg.sender, 55);
     }
 
     function redeem(uint256 amount) external returns (uint256) {
         if (redeemError != 0) return redeemError;
         redeemed += amount;
         _burn(msg.sender, amount);
+        uint256 underlyingAmount = amount * 2;
         if (underlying == address(0)) {
-            (bool success,) = msg.sender.call{value: amount}("");
-            require(success);
+            payable(msg.sender).transfer(underlyingAmount);
         } else {
-            MockERC20(underlying).mint(msg.sender, amount);
+            MockERC20(underlying).mint(msg.sender, underlyingAmount);
         }
         return 0;
     }
@@ -85,7 +85,7 @@ contract MockVenusDispatcher {
             address asset = MockVenusMarket(vToken).underlying();
             require(IERC20(asset).transferFrom(msg.sender, address(this), repayAmount));
         }
-        MockVenusMarket(vTokenCollateral).mint(msg.sender, 105);
+        MockVenusMarket(vTokenCollateral).mint(msg.sender, 53);
     }
 }
 
@@ -96,8 +96,7 @@ contract MockWBNB is MockERC20 {
 
     function withdraw(uint256 amount) external {
         _burn(msg.sender, amount);
-        (bool success,) = msg.sender.call{value: amount}("");
-        require(success);
+        payable(msg.sender).transfer(amount);
     }
 }
 
@@ -130,10 +129,23 @@ contract VenusLiquidatorTest is Test {
         dispatcher = new MockVenusDispatcher(address(vBNB));
         pool = new MockPool();
         router = new MockRouter();
-        liquidator = new VenusLiquidator(
-            address(this), RECEIVER, address(pool), address(router), address(comptroller), address(vBNB), address(wbnb)
-        );
+        liquidator = _deploy(address(comptroller), address(vBNB), address(wbnb));
         debt.mint(address(pool), REPAY);
+    }
+
+    function test_constructorRejectsZeroComptroller() public {
+        vm.expectRevert(LiquidatorBase.ZeroAddress.selector);
+        _deploy(address(0), address(vBNB), address(wbnb));
+    }
+
+    function test_constructorRejectsZeroVBNB() public {
+        vm.expectRevert(LiquidatorBase.ZeroAddress.selector);
+        _deploy(address(comptroller), address(0), address(wbnb));
+    }
+
+    function test_constructorRejectsZeroWBNB() public {
+        vm.expectRevert(LiquidatorBase.ZeroAddress.selector);
+        _deploy(address(comptroller), address(vBNB), address(0));
     }
 
     function test_usesLiquidatorContractWhenSet() public {
@@ -145,7 +157,7 @@ contract VenusLiquidatorTest is Test {
         assertEq(debt.balanceOf(address(dispatcher)), REPAY);
         assertEq(debt.allowance(address(liquidator), address(dispatcher)), 0);
         assertEq(vDebt.liquidationCalls(), 0);
-        assertEq(vCollateral.redeemed(), 105);
+        assertEq(vCollateral.redeemed(), 53);
         assertEq(debt.balanceOf(RECEIVER), PROFIT);
     }
 
@@ -167,6 +179,23 @@ contract VenusLiquidatorTest is Test {
         vCollateral.setErrors(0, 9);
         vm.expectRevert(abi.encodeWithSelector(VenusLiquidator.VenusError.selector, 9));
         _run(vDebt, vCollateral, collateral, debt);
+    }
+
+    function test_revertsOnVBNBRedeemErrorCode() public {
+        vBNB.setErrors(0, 9);
+        vm.expectRevert(abi.encodeWithSelector(VenusLiquidator.VenusError.selector, 9));
+        _run(vDebt, vBNB, wbnb, debt);
+    }
+
+    function test_sharedUnderlyingSkipsSwap() public {
+        MockVenusMarket sharedAssetCollateral = new MockVenusMarket(address(debt));
+
+        uint256 profit = liquidator.liquidate(address(vDebt), BORROWER, REPAY, address(sharedAssetCollateral), 8, "");
+
+        assertEq(profit, 8);
+        assertEq(debt.balanceOf(RECEIVER), 8);
+        assertEq(router.calls(), 0);
+        assertEq(sharedAssetCollateral.redeemed(), 55);
     }
 
     function test_bnbDebtUnwrapsAndPaysValue() public {
@@ -204,7 +233,7 @@ contract VenusLiquidatorTest is Test {
         vCollateral.mint(address(liquidator), 50);
 
         assertEq(_run(vDebt, vCollateral, collateral, debt), PROFIT);
-        assertEq(vCollateral.redeemed(), 110);
+        assertEq(vCollateral.redeemed(), 55);
         assertEq(vCollateral.balanceOf(address(liquidator)), 50);
     }
 
@@ -212,6 +241,10 @@ contract VenusLiquidatorTest is Test {
         vm.prank(BORROWER);
         vm.expectRevert(LiquidatorBase.NotOwner.selector);
         _run(vDebt, vCollateral, collateral, debt);
+    }
+
+    function _deploy(address comptroller_, address vBNB_, address wbnb_) private returns (VenusLiquidator) {
+        return new VenusLiquidator(address(this), RECEIVER, address(pool), address(router), comptroller_, vBNB_, wbnb_);
     }
 
     function _fundWbnbLoan() private {
