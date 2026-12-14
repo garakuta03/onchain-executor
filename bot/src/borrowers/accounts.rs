@@ -136,7 +136,16 @@ pub async fn load_prices(
     assets: &[(Protocol, Address)],
     block: u64,
 ) -> Vec<Result<U256, (Address, String)>> {
-    run(rpc, block, None, |calls| async move {
+    load_prices_until(rpc, assets, block, None).await
+}
+
+pub(crate) async fn load_prices_until(
+    rpc: &Rpc,
+    assets: &[(Protocol, Address)],
+    block: u64,
+    deadline: Option<Instant>,
+) -> Vec<Result<U256, (Address, String)>> {
+    run(rpc, block, deadline, |calls| async move {
         gather(assets.iter().map(|&(protocol, asset)| {
             let calls = &calls;
             async move {
@@ -410,13 +419,13 @@ pub(crate) async fn load_market_assets(
     rpc: &Rpc,
     block: u64,
     deadline: Instant,
-) -> Result<[Vec<Address>; 2]> {
+) -> [Result<Vec<Address>>; 2] {
     run(rpc, block, Some(deadline), |calls| async move {
-        let (venus, aave) = tokio::try_join!(
+        let (venus, aave) = tokio::join!(
             metadata(&calls, COMPTROLLER, Venus::getAllMarketsCall {}),
             metadata(&calls, AAVE_POOL, Pool::getReservesListCall {}),
-        )?;
-        Ok([venus, aave])
+        );
+        [venus, aave]
     })
     .await
 }

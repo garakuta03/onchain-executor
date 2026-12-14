@@ -281,7 +281,7 @@ impl Rpc {
             .await
             .map_err(|error| HttpFailure::transport(None, error, &self.urls))?;
         let status = response.status().as_u16();
-        if status == 413 && method == "eth_getLogs" {
+        if status == 413 && matches!(method, "eth_getLogs" | "eth_call") {
             return decode_response(status, Value::Null, &self.urls, method);
         }
         let body = response
@@ -356,7 +356,7 @@ fn decode_response(
     urls: &[String],
     method: &str,
 ) -> Result<Value, HttpFailure> {
-    if status == 413 && method == "eth_getLogs" {
+    if status == 413 && matches!(method, "eth_getLogs" | "eth_call") {
         return Err(HttpFailure {
             error: RpcError::Range,
             http_status: Some(status),
@@ -429,11 +429,6 @@ fn classify(error: &Value, urls: &[String], method: &str) -> RpcError {
     } else if code == Some(429) || rate_message(message) {
         RpcError::Rate
     } else if [
-        "block range",
-        "blocks range",
-        "query range",
-        "query returned more than",
-        "too many logs",
         "too many results",
         "response size",
         "response limit",
@@ -447,11 +442,12 @@ fn classify(error: &Value, urls: &[String], method: &str) -> RpcError {
     ]
     .iter()
     .any(|text| lower.contains(text))
-        || (method == "eth_getLogs"
-            && (lower.contains("logs count") || lower.contains("log count"))
-            && lower.contains("exceeds the limit"))
-        || (lower.contains("limit exceeded")
-            && (method == "eth_getLogs" || lower.contains("logs") || lower.contains("blocks")))
+        || (method == "eth_getLogs" && (
+            ["block range", "blocks range", "query range", "query returned more than", "too many logs", "limit exceeded"]
+                .iter().any(|text| lower.contains(text))
+            || ((lower.contains("logs count") || lower.contains("log count"))
+                && lower.contains("exceeds the limit"))
+        ))
     {
         RpcError::Range
     } else if code == Some(-32005) {

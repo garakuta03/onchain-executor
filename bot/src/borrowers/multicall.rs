@@ -1,6 +1,6 @@
 use crate::{
     abi::{AaveDataProvider, AavePool, VToken, VenusComptroller, read_raw},
-    rpc::Rpc,
+    rpc::{Rpc, RpcError},
 };
 use alloy::{
     primitives::{Address, Bytes, address},
@@ -274,7 +274,14 @@ async fn dispatch(
             }
             (failed, "multicall subcall failed".to_owned())
         }
-        Err(error) => (batch, format!("{error:#}")),
+        Err(error) if can_split(&error) => (batch, format!("{error:#}")),
+        Err(error) => {
+            let message = format!("{error:#}");
+            for (_, replies) in batch {
+                answer(replies, Err(message.clone()));
+            }
+            return;
+        }
     };
     match failed.len() {
         0 => {}
@@ -285,6 +292,19 @@ async fn dispatch(
             Box::pin(dispatch(rpc, block, deadline, failed, false)).await;
             Box::pin(dispatch(rpc, block, deadline, right, false)).await;
         }
+    }
+}
+
+fn can_split(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<RpcError>() {
+        Some(RpcError::Range | RpcError::Revert(_)) => true,
+        Some(RpcError::Other(message)) => {
+            let message = message.to_ascii_lowercase();
+            ["out of gas", "gas required exceeds allowance", "exceeds block gas limit",
+                "exceeds gas cap", "gas limit exceeded"]
+                .iter().any(|reason| message.contains(reason))
+        }
+        _ => false,
     }
 }
 

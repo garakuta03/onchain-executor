@@ -237,7 +237,7 @@ impl Schedule {
         self.far.insert((at, key));
     }
 
-    fn record(&mut self, key: Key, at: u64, block: u64, screen: Screen) {
+    fn record(&mut self, key: Key, at: u64, block: u64, mut screen: Screen) {
         if let Some(&(required, queued)) = self.dirty.get(&key) {
             if required > block {
                 return;
@@ -245,6 +245,9 @@ impl Schedule {
             self.dirty.remove(&key);
             self.urgent.remove(&(queued, key));
             self.urgent_near.remove(&(queued, key));
+        }
+        if screen.debt_usd == 0.0 {
+            screen.assets.clear();
         }
         let entry = self.watch.entry(key).or_insert(WatchEntry {
             tier: Tier::Ignored,
@@ -281,6 +284,22 @@ impl Schedule {
                 self.debt.remove(&key);
             }
         }
+    }
+
+    fn background_batch(&self, at: u64, initial: &mut impl Iterator<Item = Key>) -> Vec<Key> {
+        let mut due = self
+            .far
+            .iter()
+            .take_while(|&&(due, _)| due <= at)
+            .map(|&(_, key)| key);
+        let mut keys: Vec<_> = due.by_ref().take(BATCH / 2).collect();
+        keys.extend(
+            initial
+                .take(BATCH - keys.len())
+                .filter(|key| !self.watch.contains_key(key) && !self.dirty.contains_key(key)),
+        );
+        keys.extend(due.take(BATCH - keys.len()));
+        keys
     }
 
     fn hot(&self, at: u64) -> (Vec<Key>, Vec<Key>) {
@@ -338,7 +357,7 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
     })
     .await??;
     let Runtime {
-        rpc,
+        background,
         store,
         logger,
         schedule,
@@ -357,27 +376,17 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
             continue;
         };
         let at = now_ms();
-        let keys: Vec<_> =
-            {
-                let state = schedule.borrow();
-                let mut due = state
-                    .far
-                    .iter()
-                    .take_while(|&&(due, _)| due <= at)
-                    .map(|&(_, key)| key);
-                let mut keys: Vec<_> = due.by_ref().take(BATCH / 2).collect();
-                keys.extend(initial.by_ref().take(BATCH - keys.len()).filter(|key| {
-                    !state.watch.contains_key(key) && !state.dirty.contains_key(key)
-                }));
-                keys.extend(due.take(BATCH - keys.len()));
-                keys
-            };
+        let keys = schedule.borrow().background_batch(at, &mut initial);
         if keys.is_empty() {
             continue;
         }
-        let results =
-            borrowers::screen_accounts(rpc, &keys, block, Instant::now() + Duration::from_secs(2))
-                .await;
+        let results = borrowers::screen_accounts(
+            &background.public,
+            &keys,
+            block,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await;
         let mut state = schedule.borrow_mut();
         let mut failures = 0;
         for (key, result) in keys.into_iter().zip(results) {
@@ -428,7 +437,7 @@ async fn follow(
         .cursor(cursor_name)?
         .context("borrowers need an archive backfill first")?;
     if cursor < startup
-        && let Some(archive) = &runtime.archive
+        && let Some(archive) = &runtime.background.archive
     {
         loop {
             let result = borrowers::catch_up_observed(
@@ -467,7 +476,7 @@ async fn follow(
         let result = async {
             let assets = if protocol == Protocol::Venus {
                 borrowers::load_venus_markets(
-                    &runtime.rpc,
+                    &runtime.background.public,
                     block,
                     Instant::now() + Duration::from_secs(2),
                 )
@@ -476,7 +485,7 @@ async fn follow(
                 Vec::new()
             };
             borrowers::follow_borrows(
-                &runtime.rpc,
+                &runtime.background.public,
                 &runtime.store,
                 protocol,
                 &assets,
@@ -508,9 +517,67 @@ async fn follow(
     }
 }
 
+fn venus_reading(liquidity: U256, shortfall: U256, debt_usd: f64, assets: Vec<Address>) -> Screen {
+    let health = if debt_usd == 0.0 {
+        f64::INFINITY
+    } else {
+        judge::venus_health_with_debt(liquidity, shortfall, debt_usd * 1e18)
+    };
+    Screen {
+        health,
+        debt_usd,
+        assets,
+    }
+}
+
+#[derive(Default)]
+struct PriceWatch {
+    markets: [Vec<Address>; 2],
+    baselines: [HashMap<Address, U256>; 2],
+    pending: HashSet<Key>,
+}
+
+impl PriceWatch {
+    fn assets(&self) -> Vec<Key> {
+        let mut assets: Vec<_> = PROTOCOLS
+            .into_iter()
+            .zip(&self.markets)
+            .flat_map(|(protocol, assets)| assets.iter().map(move |&asset| (protocol, asset)))
+            .collect();
+        assets.sort_by_key(|key| !self.pending.contains(key));
+        assets
+    }
+
+    fn observe(&mut self, readings: impl IntoIterator<Item = (Key, Option<U256>)>) -> Vec<Key> {
+        let mut prices = [HashMap::new(), HashMap::new()];
+        for (key @ (protocol, asset), price) in readings {
+            if let Some(price) = price {
+                self.pending.remove(&key);
+                prices[usize::from(protocol == Protocol::Aave)].insert(asset, price);
+            } else {
+                self.pending.insert(key);
+            }
+        }
+        PROTOCOLS
+            .into_iter()
+            .zip(self.baselines.iter_mut().zip(prices))
+            .flat_map(|(protocol, (baseline, prices))| {
+                judge::update_price_baseline(baseline, &prices)
+                    .into_iter()
+                    .map(move |asset| (protocol, asset))
+            })
+            .collect()
+    }
+}
+
+struct Background {
+    public: Rpc,
+    archive: Option<Rpc>,
+}
+
 struct Runtime {
     rpc: Rpc,
-    archive: Option<Rpc>,
+    background: Background,
     store: Store,
     logger: Logger,
     schedule: RefCell<Schedule>,
@@ -518,6 +585,21 @@ struct Runtime {
 }
 
 impl Runtime {
+    fn new(db: &Path, logger: Logger, archive_url: Option<String>) -> Result<Self> {
+        let public = || Rpc::public(PUBLIC_RPC_URLS.map(str::to_owned).to_vec(), logger.clone());
+        Ok(Self {
+            rpc: public(),
+            background: Background {
+                public: public(),
+                archive: archive_url.map(|url| Rpc::archive(url, logger.clone())),
+            },
+            store: Store::open(db)?,
+            logger,
+            schedule: RefCell::default(),
+            usage: RefCell::default(),
+        })
+    }
+
     fn borrowed(&self, protocol: Protocol, through: u64, keys: &[Address]) {
         let at = now_ms();
         let mut state = self.schedule.borrow_mut();
@@ -540,7 +622,8 @@ impl Runtime {
         let day = utc_day(now_ms() / 86_400_000);
         let mut totals = HashMap::new();
         for rpc in std::iter::once(&self.rpc)
-            .chain(self.archive.as_ref())
+            .chain(std::iter::once(&self.background.public))
+            .chain(self.background.archive.as_ref())
             .chain(probes.iter().map(|(_, rpc)| rpc))
         {
             for (method, count) in rpc.usage() {
@@ -558,60 +641,40 @@ impl Runtime {
         Ok(())
     }
 
-    async fn prices(
-        &self,
-        block: u64,
-        deadline: Instant,
-        baselines: &mut [HashMap<Address, U256>; 2],
-    ) -> Vec<Key> {
-        let result = time::timeout_at(deadline, async {
-            let markets = borrowers::load_market_assets(&self.rpc, block, deadline).await?;
-            let assets: Vec<_> = PROTOCOLS
-                .into_iter()
-                .zip(&markets)
-                .flat_map(|(protocol, assets)| assets.iter().map(move |&a| (protocol, a)))
-                .collect();
-            let mut prices = [HashMap::new(), HashMap::new()];
-            for ((protocol, asset), result) in assets
-                .iter()
-                .copied()
-                .zip(borrowers::load_prices(&self.rpc, &assets, block).await)
-            {
-                match result {
-                    Ok(price) if !price.is_zero() => {
-                        prices[usize::from(protocol == Protocol::Aave)].insert(asset, price);
-                    }
-                    _ => log(
-                        &self.logger,
-                        "price_read",
-                        json!({"block": block, "asset": asset}),
-                        Some("oracle price unavailable"),
-                    ),
-                }
-            }
-            Ok::<_, anyhow::Error>(prices)
-        })
-        .await;
-        match result {
-            Ok(Ok(prices)) => PROTOCOLS
-                .into_iter()
-                .zip(baselines.iter_mut().zip(prices))
-                .flat_map(|(protocol, (baseline, prices))| {
-                    judge::update_price_baseline(baseline, &prices)
-                        .into_iter()
-                        .map(move |asset| (protocol, asset))
-                })
-                .collect(),
-            _ => {
-                log(
+    async fn prices(&self, block: u64, deadline: Instant, prices: &mut PriceWatch) -> Vec<Key> {
+        let discovery = borrowers::load_market_assets(&self.rpc, block, deadline).await;
+        for (protocol, (markets, result)) in PROTOCOLS
+            .into_iter()
+            .zip(prices.markets.iter_mut().zip(discovery))
+        {
+            match result {
+                Ok(markets_at_block) => *markets = markets_at_block,
+                Err(error) => log(
                     &self.logger,
-                    "prices",
-                    json!({"block": block}),
-                    Some("market price read failed"),
-                );
-                Vec::new()
+                    "market_discovery",
+                    json!({
+                        "block": block, "protocol": protocol.as_str(),
+                    }),
+                    Some(&error.to_string()),
+                ),
             }
         }
+        let assets = prices.assets();
+        let results = borrowers::load_prices_until(&self.rpc, &assets, block, Some(deadline)).await;
+        prices.observe(assets.into_iter().zip(results).map(|(key, result)| {
+            let price = result.ok().filter(|price| !price.is_zero());
+            if price.is_none() {
+                log(
+                    &self.logger,
+                    "price_read",
+                    json!({
+                        "block": block, "protocol": key.0.as_str(), "asset": key.1,
+                    }),
+                    Some("oracle price unavailable"),
+                );
+            }
+            (key, price)
+        }))
     }
 
     fn apply_screen(
@@ -645,12 +708,12 @@ impl Runtime {
         &self,
         head: &Head,
         deadline: Instant,
-        baselines: &mut [HashMap<Address, U256>; 2],
+        prices: &mut PriceWatch,
     ) -> Result<Vec<borrowers::Account>> {
         let block = head.number;
         let at = now_ms();
         let price_deadline = deadline.min(Instant::now() + Duration::from_millis(200));
-        let moved = self.prices(block, price_deadline, baselines).await;
+        let moved = self.prices(block, price_deadline, prices).await;
         let (near, unknown) = {
             let mut state = self.schedule.borrow_mut();
             state.invalidate_prices(&moved, block, at);
@@ -703,12 +766,11 @@ impl Runtime {
                     liquidity,
                     shortfall,
                 }) => {
-                    let health = judge::venus_health_with_debt(liquidity, shortfall, debt * 1e18);
-                    if health >= 1.10 || !shortfall.is_zero() {
+                    let screen = venus_reading(liquidity, shortfall, debt, assets);
+                    if debt > 0.0 && (screen.health >= 1.10 || !shortfall.is_zero()) {
                         refresh.push(key);
-                    }
-                    if shortfall.is_zero() {
-                        self.store.close_opportunity(key.0, key.1, block)?;
+                    } else {
+                        self.apply_screen(key, screen, head, at, &mut candidates)?;
                     }
                 }
                 Err((_, error)) => self.failed_read(key, block, &error),
@@ -750,8 +812,20 @@ impl Runtime {
                         eligible.push(account)
                     }
                     Ok(account) => {
+                        if account.debt_usd == 0.0 {
+                            self.schedule.borrow_mut().record(
+                                (protocol, account.borrower),
+                                at,
+                                block,
+                                Screen {
+                                    health: account.health,
+                                    debt_usd: 0.0,
+                                    assets: Vec::new(),
+                                },
+                            );
+                        }
                         self.store
-                            .close_opportunity(protocol, account.borrower, block)?
+                            .close_opportunity(protocol, account.borrower, block)?;
                     }
                     Err((address, error)) => self.failed_read((protocol, address), block, &error),
                 }
@@ -802,7 +876,7 @@ async fn process(
     contracts: &Contracts,
     probes: &[(&str, Rpc)],
 ) -> Result<()> {
-    let mut baselines = [HashMap::new(), HashMap::new()];
+    let mut prices = PriceWatch::default();
     let mut cache = TrialCache::default();
     let mut previous = 0;
     let mut previous_received = None;
@@ -831,11 +905,7 @@ async fn process(
         let started = Instant::now();
         let budget = BLOCK_MS.saturating_sub(now_ms().saturating_sub(head.received_ms));
         let accounts = runtime
-            .judge_block(
-                &head,
-                started + Duration::from_millis(budget),
-                &mut baselines,
-            )
+            .judge_block(&head, started + Duration::from_millis(budget), &mut prices)
             .await?;
         let judge_ms = elapsed_ms(started);
         let trial_started = Instant::now();
@@ -949,16 +1019,7 @@ pub async fn run(cfg: Config) -> Result<()> {
 pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>) -> Result<()> {
     let logger = Logger::new(&cfg.log_dir, cfg.archive_rpc_url.iter().cloned().collect());
     let db = cfg.state_dir.join("bot.sqlite");
-    let runtime = Runtime {
-        rpc: Rpc::public(PUBLIC_RPC_URLS.map(str::to_owned).to_vec(), logger.clone()),
-        archive: cfg
-            .archive_rpc_url
-            .map(|url| Rpc::archive(url, logger.clone())),
-        store: Store::open(&db)?,
-        logger,
-        schedule: RefCell::default(),
-        usage: RefCell::default(),
-    };
+    let runtime = Runtime::new(&db, logger, cfg.archive_rpc_url)?;
     for protocol in PROTOCOLS {
         runtime
             .store
@@ -1121,5 +1182,144 @@ mod tests {
             Some("-854us")
         );
         assert_eq!(ntp_offset("Server: test\nDelay: 3ms"), None);
+    }
+
+    #[test]
+    fn startup_keys_wait_for_background_and_do_not_consume_near_slots() {
+        let mut schedule = Schedule::default();
+        let near = (Protocol::Venus, Address::with_last_byte(1));
+        let startup = (Protocol::Venus, Address::with_last_byte(2));
+        schedule.record(
+            near,
+            100,
+            10,
+            Screen {
+                health: 1.01,
+                debt_usd: 600.0,
+                assets: Vec::new(),
+            },
+        );
+        assert_eq!(
+            schedule.background_batch(100, &mut [startup, near].into_iter()),
+            vec![startup]
+        );
+        assert_eq!(schedule.hot(100), (vec![near], Vec::new()));
+    }
+
+    #[test]
+    fn venus_health_uses_cached_debt_and_zero_debt_is_known_ignored() {
+        let mut schedule = Schedule::default();
+        let borrower = (Protocol::Venus, Address::with_last_byte(1));
+        let usd = U256::from(10u64.pow(18));
+        let asset = Address::with_last_byte(2);
+        let reading = venus_reading(usd * U256::from(40), U256::ZERO, 500.0, vec![asset]);
+        assert!((reading.health - 1.08).abs() < 1e-9);
+        schedule.record(borrower, 100, 10, reading);
+        assert_eq!(schedule.debt[&borrower], 500.0);
+
+        let no_debt = venus_reading(U256::ZERO, U256::ZERO, 0.0, vec![asset]);
+        schedule.record(borrower, 200, 11, no_debt);
+        assert_eq!(schedule.watch[&borrower].tier, Tier::Ignored);
+        assert!(!schedule.watch[&borrower].unknown);
+    }
+
+    #[test]
+    fn zero_debt_removes_existing_asset_dependencies() {
+        let mut schedule = Schedule::default();
+        for protocol in PROTOCOLS {
+            let asset = Address::with_last_byte(2);
+            let key = (protocol, Address::with_last_byte(1));
+            schedule.record(
+                key,
+                10,
+                1,
+                Screen {
+                    debt_usd: 500.0,
+                    health: 1.0,
+                    assets: vec![asset],
+                },
+            );
+            schedule.record(
+                key,
+                20,
+                2,
+                Screen {
+                    debt_usd: 0.0,
+                    health: f64::INFINITY,
+                    assets: vec![asset],
+                },
+            );
+            assert!(schedule.watch[&key].assets.is_empty());
+            schedule.invalidate_prices(&[(protocol, asset)], 3, 30);
+            assert!(schedule.hot(30).1.is_empty());
+        }
+    }
+
+    #[test]
+    fn missed_prices_stay_pending_and_keep_protocol_baselines() {
+        let mut prices = PriceWatch::default();
+        let asset = Address::with_last_byte(1);
+        prices.markets = [vec![asset], vec![asset]];
+        let [venus, aave] = PROTOCOLS.map(|protocol| (protocol, asset));
+        assert!(
+            prices
+                .observe([
+                    (venus, Some(U256::from(1000))),
+                    (aave, Some(U256::from(1000)))
+                ])
+                .is_empty()
+        );
+        assert_eq!(
+            prices.observe([(venus, Some(U256::from(1001))), (aave, None)]),
+            vec![venus]
+        );
+        assert_eq!(prices.assets(), vec![aave, venus]);
+        assert_eq!(
+            prices.observe([
+                (aave, Some(U256::from(1001))),
+                (venus, Some(U256::from(1001)))
+            ]),
+            vec![aave]
+        );
+        assert!(prices.pending.is_empty());
+    }
+
+    #[test]
+    fn background_rpc_cannot_take_the_hot_multicall_slots() {
+        let logger = Logger::new(
+            &std::env::temp_dir().join("task7-background-slots"),
+            Vec::new(),
+        );
+        let runtime = Runtime::new(Path::new(":memory:"), logger, None).unwrap();
+        let background = &runtime.background.public.multicall_slots;
+        let _all = background.try_acquire_many(4).unwrap();
+        assert!(background.try_acquire().is_err());
+        assert!(runtime.rpc.multicall_slots.try_acquire_many(4).is_ok());
+    }
+
+    #[tokio::test]
+    async fn judge_uses_only_public_rpc_even_when_archive_is_configured() {
+        let logger = Logger::new(&std::env::temp_dir().join("task7-judge-rpc"), Vec::new());
+        let mut runtime = Runtime::new(Path::new(":memory:"), logger.clone(), None).unwrap();
+        runtime.background.archive = Some(Rpc::fake(logger.clone(), |_| {
+            panic!("archive on block path")
+        }));
+        runtime.background.public =
+            Rpc::fake(logger.clone(), |_| panic!("background RPC on block path"));
+        runtime.rpc = Rpc::fake(logger, |request| {
+            assert_eq!(request["method"], "eth_call");
+            assert_eq!(request["params"][1], "0x2a");
+            json!({"jsonrpc": "2.0", "error": {"code": -32000, "message": "unavailable"}})
+        });
+        let accounts = runtime
+            .judge_block(
+                &head(42, now_ms()),
+                Instant::now() + Duration::from_secs(1),
+                &mut PriceWatch::default(),
+            )
+            .await
+            .unwrap();
+        assert!(accounts.is_empty());
+        assert_eq!(runtime.rpc.usage(), vec![("eth_call".to_owned(), 1)]);
     }
 }

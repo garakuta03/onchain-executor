@@ -463,3 +463,57 @@ async fn screening_reads_debt_and_assets_without_loading_positions() {
     assert_eq!(ignored.health, f64::INFINITY);
     assert_eq!(ignored.assets, vec![ASSET]);
 }
+
+#[tokio::test]
+async fn batch_failures_only_split_for_execution_or_size_errors() {
+    let keys = [(Protocol::Venus, Address::with_last_byte(10)), (Protocol::Venus, Address::with_last_byte(11))];
+    for (message, expected) in [
+        ("rate limit exceeded", 1),
+        ("invalid response", 1),
+        ("header not found", 2), // The public RPC's own lag retry.
+        ("invalid argument", 1),
+        ("invalid block range", 1),
+        ("execution reverted", 3),
+        ("response too large", 3),
+        ("out of gas", 3),
+    ] {
+        let rpc = fake_with("split-policy", move |request, calls| async move {
+            if message == "invalid response" {
+                return json!({"jsonrpc": "2.0"});
+            }
+            if calls.len() > 1 || expected < 3 {
+                return json!({"jsonrpc": "2.0", "id": request["id"], "error": {
+                    "code": -32000, "message": message,
+                }});
+            }
+            response(&request, calls.into_iter().map(reply).collect())
+        });
+        let readings = load_health(&rpc, &keys, 42, deadline()).await;
+        assert_eq!(requests(&rpc), expected, "{message}");
+        assert_eq!(readings.iter().all(Result::is_ok), expected == 3, "{message}");
+    }
+}
+
+#[tokio::test]
+async fn price_deadline_retains_successes_before_a_split_times_out() {
+    let slow = Address::with_last_byte(11);
+    let fast = Address::with_last_byte(10);
+    let rpc = fake_with("price-deadline", move |request, calls| async move {
+        if calls.len() > 1 {
+            return json!({"jsonrpc":"2.0", "id":request["id"], "error":{
+                "code": -32000, "message": "response too large",
+            }});
+        }
+        let data = &calls[0].callData;
+        if data.starts_with(&VenusOracle::getUnderlyingPriceCall::SELECTOR)
+            && VenusOracle::getUnderlyingPriceCall::abi_decode(data).unwrap().vToken == slow
+        {
+            std::future::pending::<()>().await;
+        }
+        response(&request, calls.into_iter().map(reply).collect())
+    });
+    let results = load_prices_until(&rpc, &[(Protocol::Venus, fast), (Protocol::Venus, slow)],
+        42, Some(tokio::time::Instant::now() + std::time::Duration::from_millis(100))).await;
+    assert!(results[0].is_ok());
+    assert_eq!(results[1].as_ref().unwrap_err().0, slow);
+}
