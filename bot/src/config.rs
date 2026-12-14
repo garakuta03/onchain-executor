@@ -1,0 +1,72 @@
+//! Settings shared by the bot's command entry points.
+
+use std::{fs, io, path::PathBuf};
+
+pub const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+pub const PUBLIC_RPC_URLS: [&str; 3] = [
+    "https://bsc-rpc.publicnode.com",
+    "https://rpc-bsc.48.club",
+    "https://bsc.blockrazor.xyz",
+];
+pub const MCP_HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
+pub const DEFAULT_MCP_PORT: u16 = 8787;
+
+pub struct Config {
+    pub archive_rpc_url: Option<String>,
+    pub state_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub out_dir: PathBuf,
+}
+
+impl Config {
+    pub fn load() -> io::Result<Self> {
+        let root = PathBuf::from(REPO_ROOT);
+        let archive_rpc_url = match fs::read_to_string(root.join(".env")) {
+            Ok(contents) => archive_url(&contents)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let state_dir = root.join("state");
+        Ok(Self {
+            archive_rpc_url,
+            log_dir: state_dir.join("logs"),
+            state_dir,
+            out_dir: root.join("out"),
+        })
+    }
+}
+
+fn archive_url(contents: &str) -> io::Result<Option<String>> {
+    let Some(value) = contents.lines().rev().find_map(|line| {
+        let line = line.trim();
+        let (key, value) = line
+            .strip_prefix("export ")
+            .unwrap_or(line)
+            .split_once('=')?;
+        (key.trim() == "BSC_ARCHIVE_RPC_URL").then_some(value.trim())
+    }) else {
+        return Ok(None);
+    };
+    let value = match value.chars().next() {
+        Some(quote @ ('\'' | '"')) => value[1..].split_once(quote).map(|(value, _)| value),
+        _ => Some(
+            value
+                .split_once(" #")
+                .map_or(value, |(value, _)| value.trim_end()),
+        ),
+    };
+    match value {
+        Some("") => Ok(None),
+        Some(value)
+            if reqwest::Url::parse(value).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.host().is_some()
+            }) =>
+        {
+            Ok(Some(value.to_owned()))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "BSC_ARCHIVE_RPC_URL must be an HTTP or HTTPS URL",
+        )),
+    }
+}
