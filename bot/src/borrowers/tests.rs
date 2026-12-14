@@ -373,3 +373,27 @@ async fn following_chunks_shrink_after_split_and_grow_after_small_results() {
     );
     assert_eq!(store.borrower_count(Protocol::Aave).unwrap(), 1);
 }
+
+#[tokio::test]
+async fn archive_scan_splits_transport_without_retrying_the_chunk_again() {
+    let dir = std::env::temp_dir().join(format!("bot-archive-split-{}", std::process::id()));
+    let rpc = Rpc::archive(
+        "https://example.invalid".into(),
+        crate::log::Logger::new(&dir, vec![]),
+    );
+    let scan = Scan::new(&rpc, Protocol::Aave, 20).await.unwrap();
+    let mut calls = Vec::new();
+    let chunk = scan
+        .borrow_logs_with(1, 20, async |from, to| {
+            calls.push((from, to));
+            if (from, to) == (1, 20) {
+                Err(RpcError::Transport)
+            } else {
+                Ok(json!([]))
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls, [(1, 20), (1, 10), (11, 20)]);
+    assert_eq!(chunk.split_size, Some(10));
+}

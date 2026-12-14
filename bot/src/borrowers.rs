@@ -194,12 +194,15 @@ impl<'a> Scan<'a> {
         let mut pending = vec![(from, to)];
         let mut chunk = BorrowChunk::default();
         while let Some((from, to)) = pending.pop() {
+            // Archive log calls already retry transport and rate failures in Rpc.
+            let archive = self.rpc.is_archive();
             let mut retry_delays = RETRY_DELAYS_MS.into_iter();
             let mut transport_failures = 0;
             let result = loop {
                 let result = fetch(from, to).await;
                 transport_failures += usize::from(matches!(result, Err(RpcError::Transport)));
-                if matches!(result, Err(RpcError::Rate | RpcError::Transport))
+                if !archive
+                    && matches!(result, Err(RpcError::Rate | RpcError::Transport))
                     && let Some(ms) = retry_delays.next()
                 {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -211,7 +214,8 @@ impl<'a> Scan<'a> {
                 Err(error)
                     if from < to
                         && (error == RpcError::Range
-                            || (error == RpcError::Transport && transport_failures > 1)) =>
+                            || (error == RpcError::Transport
+                                && (archive || transport_failures > 1))) =>
                 {
                     let mid = from + (to - from) / 2;
                     let half = (mid - from + 1).max(to - mid);

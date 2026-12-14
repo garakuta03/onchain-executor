@@ -107,12 +107,16 @@ impl Rpc {
         }
     }
 
+    fn archive_heavy(&self, method: &str) -> bool {
+        self.archive
+            && matches!(
+                method,
+                "eth_callMany" | "eth_getLogs" | "eth_call" | "eth_estimateGas" | "eth_getCode"
+            )
+    }
+
     fn request_timeout(&self, method: &str) -> Duration {
-        Duration::from_secs(if self.archive && method == "eth_getLogs" {
-            30
-        } else {
-            10
-        })
+        Duration::from_secs(if self.archive_heavy(method) { 60 } else { 10 })
     }
 
     pub(crate) fn record_empty_log_chunk(&self, protocol: &str, from: u64, to: u64) {
@@ -153,13 +157,17 @@ impl Rpc {
         params: Value,
     ) -> Result<(Value, Duration), RpcError> {
         let mut elapsed = Duration::ZERO;
-        let value = call_with_failover(self.urls.len(), async |endpoint| {
-            let (result, duration) = self
-                .logged_attempt(endpoint, method, &params, json!({"endpoint": endpoint}))
-                .await;
-            elapsed += duration;
-            result
-        })
+        let value = call_with_failover(
+            self.urls.len(),
+            self.archive_heavy(method),
+            async |endpoint| {
+                let (result, duration) = self
+                    .logged_attempt(endpoint, method, &params, json!({"endpoint": endpoint}))
+                    .await;
+                elapsed += duration;
+                result
+            },
+        )
         .await?;
         Ok((value, elapsed))
     }
@@ -253,10 +261,13 @@ impl Rpc {
 
 async fn call_with_failover<T>(
     endpoints: usize,
+    retry_transient: bool,
     mut attempt: impl AsyncFnMut(usize) -> Result<T, RpcError>,
 ) -> Result<T, RpcError> {
     let mut last_error = RpcError::Transport;
-    for round in 0..=1 {
+    let mut retry_lag = true;
+    let mut transient_delays = [Duration::from_millis(200), Duration::from_millis(400)].into_iter();
+    loop {
         let mut saw_lag = false;
         for endpoint in 0..endpoints {
             match attempt(endpoint).await {
@@ -267,10 +278,18 @@ async fn call_with_failover<T>(
                 result => return result,
             }
         }
-        if round == 1 || !saw_lag {
+        let delay = if saw_lag && retry_lag {
+            retry_lag = false;
+            LAG_RETRY_DELAY
+        } else if retry_transient
+            && matches!(last_error, RpcError::Transport | RpcError::Rate)
+            && let Some(delay) = transient_delays.next()
+        {
+            delay
+        } else {
             break;
-        }
-        tokio::time::sleep(LAG_RETRY_DELAY).await;
+        };
+        tokio::time::sleep(delay).await;
     }
     Err(last_error)
 }
@@ -854,7 +873,7 @@ mod review_tests {
     async fn lag_tries_each_endpoint_then_retries_once_after_delay() {
         let mut calls = Vec::new();
         let start = tokio::time::Instant::now();
-        let result = call_with_failover(2, |endpoint| {
+        let result = call_with_failover(2, false, |endpoint| {
             calls.push((endpoint, start.elapsed()));
             std::future::ready(if calls.len() == 3 {
                 Ok(json!("ready"))
@@ -875,7 +894,7 @@ mod review_tests {
 
         let mut calls = 0;
         assert_eq!(
-            call_with_failover(2, |_| {
+            call_with_failover(2, false, |_| {
                 calls += 1;
                 std::future::ready(Err::<(), _>(RpcError::Lagging))
             })
@@ -970,18 +989,79 @@ mod get_logs_tests {
     }
 
     #[test]
-    fn archive_get_logs_uses_a_thirty_second_timeout() {
+    fn heavy_archive_calls_get_sixty_seconds() {
         let logger = Logger::new(std::path::Path::new("/tmp"), vec![]);
         let archive = Rpc::archive("https://example.invalid".into(), logger.clone());
         let public = Rpc::public(vec!["https://example.invalid".into()], logger);
+        for method in [
+            "eth_callMany",
+            "eth_getLogs",
+            "eth_call",
+            "eth_estimateGas",
+            "eth_getCode",
+        ] {
+            assert_eq!(
+                archive.request_timeout(method),
+                Duration::from_secs(60),
+                "{method}"
+            );
+            assert_eq!(
+                public.request_timeout(method),
+                Duration::from_secs(10),
+                "{method}"
+            );
+        }
         assert_eq!(
-            archive.request_timeout("eth_getLogs"),
-            Duration::from_secs(30)
-        );
-        assert_eq!(archive.request_timeout("eth_call"), Duration::from_secs(10));
-        assert_eq!(
-            public.request_timeout("eth_getLogs"),
+            archive.request_timeout("eth_blockNumber"),
             Duration::from_secs(10)
         );
+    }
+
+    #[tokio::test]
+    async fn archive_retries_transport_and_rate_with_backoff() {
+        use std::sync::Arc;
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let received = attempts.clone();
+        let mut rpc = Rpc::fake(
+            Logger::new(std::path::Path::new("/tmp"), vec![]),
+            move |_| {
+                let mut attempts = received.lock().unwrap();
+                attempts.push(Instant::now());
+                match attempts.len() {
+                    1 => json!({"unexpected":true}),
+                    2 => json!({"error":{"code":429,"message":"rate limited"}}),
+                    _ => json!({"result":[[{"value":"00"}]]}),
+                }
+            },
+        );
+        rpc.archive = true;
+        assert_eq!(
+            rpc.call("eth_callMany", json!([])).await.unwrap(),
+            json!([[{"value":"00"}]])
+        );
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 3);
+        assert!(attempts[1] - attempts[0] >= Duration::from_millis(200));
+        assert!(attempts[2] - attempts[1] >= Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn archive_retry_limit_and_public_single_attempt() {
+        let mut rpc = Rpc::fake(
+            Logger::new(std::path::Path::new("/tmp"), vec![]),
+            |_| json!({"error":{"code":429,"message":"rate limited"}}),
+        );
+        assert_eq!(
+            rpc.call("eth_callMany", json!([])).await,
+            Err(RpcError::Rate)
+        );
+        assert_eq!(rpc.usage(), vec![("eth_callMany".into(), 1)]);
+        rpc.archive = true;
+        assert_eq!(
+            rpc.call("eth_callMany", json!([])).await,
+            Err(RpcError::Rate)
+        );
+        assert_eq!(rpc.usage(), vec![("eth_callMany".into(), 4)]);
     }
 }
