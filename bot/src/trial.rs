@@ -26,7 +26,7 @@ use std::{
 
 const QUOTER: Address = address!("0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997");
 const USDT: Address = address!("0x55d398326f99059ff775485246999027b3197955");
-const VAI: Address = address!("0x4BD17003473389A42DAF6a0a729f6Fdb328BbBd7");
+pub(crate) const VAI: Address = address!("0x4BD17003473389A42DAF6a0a729f6Fdb328BbBd7");
 const FEES: [u32; 4] = [100, 500, 2500, 10000];
 const WAD: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
 const AAVE_USD: u64 = 100_000_000;
@@ -166,7 +166,7 @@ pub enum At {
 }
 
 impl At {
-    fn block(self) -> u64 {
+    pub(crate) fn block(self) -> u64 {
         match self {
             Self::Block(block) | Self::LiveBlock(block) | Self::MidBlock { block, .. } => block,
         }
@@ -199,9 +199,9 @@ pub fn best(records: &[TrialRecord]) -> Option<&TrialRecord> {
 }
 
 #[derive(Clone, Copy)]
-struct State<'a> {
-    rpc: &'a Rpc,
-    at: At,
+pub(crate) struct State<'a> {
+    pub(crate) rpc: &'a Rpc,
+    pub(crate) at: At,
 }
 
 #[derive(Debug)]
@@ -279,7 +279,7 @@ impl State<'_> {
         parse_bytes(value.as_str().context("missing call result bytes")?)
     }
 
-    async fn read<C: SolCall>(&self, to: Address, call: C) -> Result<C::Return> {
+    pub(crate) async fn read<C: SolCall>(&self, to: Address, call: C) -> Result<C::Return> {
         let bytes = self
             .call(
                 json!({"to":to,"data":Bytes::from(call.abi_encode())}),
@@ -289,7 +289,7 @@ impl State<'_> {
         C::abi_decode_returns_validate(&bytes).with_context(|| C::SIGNATURE)
     }
 
-    async fn underlying(&self, protocol: Protocol, asset: Address) -> Result<Address> {
+    pub(crate) async fn underlying(&self, protocol: Protocol, asset: Address) -> Result<Address> {
         match protocol {
             Protocol::Aave => Ok(asset),
             Protocol::Venus if asset == VBNB => Ok(WBNB),
@@ -297,7 +297,7 @@ impl State<'_> {
         }
     }
 
-    async fn oracle(&self) -> Result<Address> {
+    pub(crate) async fn oracle(&self) -> Result<Address> {
         let provider = self
             .read(AAVE_POOL, AavePool::ADDRESSES_PROVIDERCall {})
             .await?;
@@ -305,7 +305,7 @@ impl State<'_> {
             .await
     }
 
-    async fn aggregate(
+    pub(crate) async fn aggregate(
         &self,
         calls: Vec<Call3>,
     ) -> Result<Vec<crate::borrowers::multicall::CallResult>> {

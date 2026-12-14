@@ -30,6 +30,7 @@ sol! {
     error NotOwner();
 }
 
+#[derive(Clone)]
 pub struct Contracts {
     pub venus_code: Bytes,
     pub aave_code: Bytes,

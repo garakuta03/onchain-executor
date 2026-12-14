@@ -35,7 +35,7 @@ pub enum Class {
 }
 
 impl Class {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::OutOfScope => "OutOfScope",
             Self::MidBlock => "MidBlock",
@@ -111,6 +111,23 @@ impl Store {
             tx.execute_batch("ALTER TABLE block_timings RENAME TO legacy_block_timings;")?;
         }
         tx.execute_batch(SCHEMA)?;
+        for (column, kind) in [
+            ("live_net_usd", "REAL"),
+            ("same_pair", "INTEGER"),
+            ("received_class", "TEXT"),
+            ("winner_net_usd", "REAL"),
+        ] {
+            let present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('actual_liquidations') WHERE name = ?1)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !present {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE actual_liquidations ADD COLUMN {column} {kind}"
+                ))?;
+            }
+        }
         if legacy_timings {
             // The original recording times are unknown. Keep them at the epoch.
             tx.execute_batch(
@@ -129,7 +146,20 @@ impl Store {
     }
 
     pub fn insert_trial(&self, trial: &TrialRecord) -> Result<()> {
-        self.conn.execute(
+        Self::write_trial(&self.conn, trial)
+    }
+
+    pub(crate) fn insert_trial_batch(&self, records: &[TrialRecord]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for record in records {
+            Self::write_trial(&tx, record)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_trial(conn: &Connection, trial: &TrialRecord) -> Result<()> {
+        conn.execute(
             "INSERT INTO trials (
                 protocol, borrower, state_block, head_received_ms, started_ms, finished_ms,
                 debt, collateral, repay, profit, profit_usd, gas_used, gas_estimated,
@@ -157,8 +187,128 @@ impl Store {
         Ok(())
     }
 
+    pub fn trials_before(
+        &self,
+        protocol: Protocol,
+        borrower: Address,
+        block: u64,
+    ) -> Result<Vec<TrialRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT state_block, head_received_ms, started_ms, finished_ms,
+                    debt, collateral, repay, profit, profit_usd, gas_used, gas_estimated,
+                    gas_price, net_usd, error FROM trials
+             WHERE protocol = ?1 AND borrower = ?2 AND state_block < ?3 ORDER BY state_block, rowid",
+        )?;
+        let mut rows = statement.query(params![
+            protocol.as_str(),
+            borrower.as_slice(),
+            i64::try_from(block)?
+        ])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            records.push(TrialRecord {
+                protocol,
+                borrower,
+                state_block: row.get::<_, i64>(0)?.try_into()?,
+                head_received_ms: row.get::<_, i64>(1)?.try_into()?,
+                started_ms: row.get::<_, i64>(2)?.try_into()?,
+                finished_ms: row.get::<_, i64>(3)?.try_into()?,
+                debt: Address::new(row.get(4)?),
+                collateral: Address::new(row.get(5)?),
+                repay: row.get_ref(6)?.as_str()?.parse()?,
+                profit: row
+                    .get::<_, Option<String>>(7)?
+                    .map(|value| value.parse())
+                    .transpose()?,
+                profit_usd: row.get(8)?,
+                gas_used: row.get::<_, i64>(9)?.try_into()?,
+                gas_estimated: row.get(10)?,
+                gas_price: row.get_ref(11)?.as_str()?.parse()?,
+                net_usd: row.get(12)?,
+                error: row.get(13)?,
+            });
+        }
+        Ok(records)
+    }
+
+    pub(crate) fn latest_rtts(&self, received_ms: u64) -> Result<Vec<f64>> {
+        let mut statement = self.conn.prepare(
+            "SELECT ms FROM (
+                SELECT ms, row_number() OVER (PARTITION BY endpoint ORDER BY recorded_ms DESC, rowid DESC) AS sample
+                FROM rtt WHERE recorded_ms <= ?1
+             ) WHERE sample = 1",
+        )?;
+        Ok(statement
+            .query_map([i64::try_from(received_ms)?], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn miss_reason(&self, actual: &ActualLiquidation) -> Result<Option<String>> {
+        let reason = self
+            .conn
+            .query_row(
+                "SELECT reason FROM gaps
+             WHERE (from_block <= ?1 AND to_block >= ?1 AND reason = 'downtime')
+                OR (reason != 'downtime' AND
+                    ((from_block <= ?2 AND to_block >= ?2) OR (from_ms <= ?3 AND to_ms >= ?3)))
+             ORDER BY (reason = 'downtime') DESC LIMIT 1",
+                params![
+                    i64::try_from(actual.block)?,
+                    i64::try_from(actual.block.saturating_sub(1))?,
+                    i64::try_from(actual.block_time_ms)?
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if reason.is_some() {
+            return Ok(reason);
+        }
+        let known: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM borrowers WHERE protocol = ?1 AND borrower = ?2)",
+            params![actual.protocol.as_str(), actual.borrower.as_slice()],
+            |row| row.get(0),
+        )?;
+        Ok((!known).then(|| "borrower not listed".to_owned()))
+    }
+
+    pub(crate) fn set_live_estimate(
+        &self,
+        key: (B256, u64),
+        received_class: Class,
+        same_pair: Option<bool>,
+        live_net_usd: Option<f64>,
+        winner_net_usd: Option<f64>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE actual_liquidations SET received_class = ?3, same_pair = ?4,
+                live_net_usd = ?5, winner_net_usd = ?6 WHERE tx_hash = ?1 AND log_index = ?2",
+            params![
+                key.0.as_slice(),
+                i64::try_from(key.1)?,
+                received_class.as_str(),
+                same_pair,
+                live_net_usd,
+                winner_net_usd
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn reserve_matcher_archive_call(&self, day: &str, limit: u64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT INTO rpc_usage (day, method, count) VALUES (?1, 'matcher_archive', 1)
+             ON CONFLICT (day, method) DO UPDATE SET count = count + 1 WHERE count < ?2",
+            params![day, i64::try_from(limit)?],
+        )? == 1)
+    }
+
     pub fn open_or_extend_opportunity(&self, trial: &TrialRecord) -> Result<()> {
-        self.record_eligible(trial.protocol, trial.borrower, trial.state_block, trial.head_received_ms)
+        self.record_eligible(
+            trial.protocol,
+            trial.borrower,
+            trial.state_block,
+            trial.head_received_ms,
+        )
     }
 
     pub(crate) fn record_eligible(

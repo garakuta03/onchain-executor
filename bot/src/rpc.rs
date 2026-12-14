@@ -72,6 +72,8 @@ pub struct Rpc {
     logger: Logger,
     usage: Mutex<BTreeMap<String, u64>>,
     archive: bool,
+    matcher_budget: Option<Mutex<crate::store::Store>>,
+    matcher_budget_denials: AtomicU64,
     empty_log_chunks: AtomicU64,
 }
 
@@ -92,6 +94,8 @@ impl Rpc {
             logger,
             usage: Mutex::new(BTreeMap::new()),
             archive: false,
+            matcher_budget: None,
+            matcher_budget_denials: AtomicU64::new(0),
             empty_log_chunks: AtomicU64::new(0),
         }
     }
@@ -127,6 +131,17 @@ impl Rpc {
         }
     }
 
+    pub(crate) fn matcher_archive(url: String, logger: Logger, store: crate::store::Store) -> Self {
+        Self {
+            matcher_budget: Some(Mutex::new(store)),
+            ..Self::archive(url, logger)
+        }
+    }
+
+    pub(crate) fn matcher_budget_denials(&self) -> u64 {
+        self.matcher_budget_denials.load(Ordering::Relaxed)
+    }
+
     fn archive_heavy(&self, method: &str) -> bool {
         self.archive
             && matches!(
@@ -160,6 +175,10 @@ impl Rpc {
 
     pub(crate) fn is_archive(&self) -> bool {
         self.archive
+    }
+
+    pub(crate) fn log_match(&self, action: &str, input: Value, error: Option<&str>) {
+        self.logger.log("matcher", action, input, error);
     }
 
     pub(crate) fn log_trial(&self, input: Value, error: Option<&str>) {
@@ -222,6 +241,18 @@ impl Rpc {
         let Some(url) = self.urls.get(endpoint) else {
             return (Err(RpcError::Transport), Duration::ZERO);
         };
+        if let Some(budget) = &self.matcher_budget {
+            let day = crate::log::utc_day(
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_secs() / 86_400,
+            );
+            let allowed = budget.lock().unwrap().reserve_matcher_archive_call(&day, 20_000);
+            if !matches!(allowed, Ok(true)) {
+                self.matcher_budget_denials.fetch_add(1, Ordering::Relaxed);
+                let error = if allowed.is_ok() { "daily archive budget exhausted" } else { "archive budget unavailable" };
+                return (Err(RpcError::Other(error.into())), Duration::ZERO);
+            }
+        }
         let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         self.count_request(method);
         let start = Instant::now();

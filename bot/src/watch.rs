@@ -4,6 +4,7 @@ use crate::{
     config::{Config, PUBLIC_RPC_NAMES, PUBLIC_RPC_URLS, WS_URL},
     judge::{self, Tier, WatchEntry, WatchList},
     log::{Logger, utc_day},
+    matcher,
     rpc::{Head, Rpc, subscribe_observed},
     store::{Protocol, Store},
     trial::{At, TrialCache, trial},
@@ -16,6 +17,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -582,6 +584,7 @@ struct Runtime {
     logger: Logger,
     schedule: RefCell<Schedule>,
     usage: RefCell<HashMap<String, u64>>,
+    active_trial_block: Arc<AtomicU64>,
 }
 
 impl Runtime {
@@ -597,6 +600,7 @@ impl Runtime {
             logger,
             schedule: RefCell::default(),
             usage: RefCell::default(),
+            active_trial_block: Arc::default(),
         })
     }
 
@@ -902,6 +906,7 @@ async fn process(
         previous = sequence;
         previous_received = Some(head.received_ms);
 
+        runtime.active_trial_block.store(head.number, Ordering::Release);
         let started = Instant::now();
         let budget = BLOCK_MS.saturating_sub(now_ms().saturating_sub(head.received_ms));
         let accounts = runtime
@@ -920,10 +925,9 @@ async fn process(
                 &mut cache,
             )
             .await;
-            for record in &records {
-                runtime.store.insert_trial(record)?;
-            }
+            runtime.store.insert_trial_batch(&records)?;
         }
+        runtime.active_trial_block.store(0, Ordering::Release);
         let trial_ms = elapsed_ms(trial_started);
         let recv_delay_ms =
             i64::try_from(i128::from(head.received_ms) - i128::from(head.block_time_ms))?;
@@ -1019,7 +1023,7 @@ pub async fn run(cfg: Config) -> Result<()> {
 pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>) -> Result<()> {
     let logger = Logger::new(&cfg.log_dir, cfg.archive_rpc_url.iter().cloned().collect());
     let db = cfg.state_dir.join("bot.sqlite");
-    let runtime = Runtime::new(&db, logger, cfg.archive_rpc_url)?;
+    let runtime = Runtime::new(&db, logger, cfg.archive_rpc_url.clone())?;
     for protocol in PROTOCOLS {
         runtime
             .store
@@ -1032,6 +1036,30 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         .collect::<Vec<_>>();
     let contracts = Contracts::load(&runtime.rpc, &cfg.out_dir).await?;
     let (send, latest) = watch::channel(None);
+    let (stop_matcher, matcher_stop) = watch::channel(false);
+    let mut ingestion = tokio::task::spawn_blocking({
+        let (db, logger, url, latest) = (db.clone(), runtime.logger.clone(), cfg.archive_rpc_url.clone(), latest.clone());
+        let mut stop = matcher_stop.clone();
+        let handle = tokio::runtime::Handle::current();
+        move || handle.block_on(async {
+            tokio::select! {
+                result = matcher::ingest(&db, logger, url, latest) => result,
+                _ = stop.changed() => Ok(()),
+            }
+        })
+    });
+    let mut resolver = cfg.archive_rpc_url.map(|url| tokio::task::spawn_blocking({
+        let (db, logger, contracts) = (db.clone(), runtime.logger.clone(), contracts.clone());
+        let mut stop = matcher_stop;
+        let active_trial_block = runtime.active_trial_block.clone();
+        let handle = tokio::runtime::Handle::current();
+        move || handle.block_on(async {
+            tokio::select! {
+                result = matcher::resolve_loop(&db, logger, url, &contracts, &active_trial_block) => result,
+                _ = stop.changed() => Ok(()),
+            }
+        })
+    }));
     log(&runtime.logger, "start", json!({}), None);
     let outcome = tokio::select! {
         result = async { tokio::try_join!(
@@ -1042,8 +1070,16 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
             sweep(&runtime, &db, latest),
             telemetry(&runtime, &probes),
         ) } => result.map(|_| ()),
+        result = &mut ingestion => result.map_err(Into::into).and_then(|result| result),
+        result = async {
+            match resolver.as_mut() {
+                Some(task) => task.await,
+                None => std::future::pending().await,
+            }
+        } => result.map_err(Into::into).and_then(|result| result),
         result = tokio::signal::ctrl_c() => result.map_err(Into::into),
     };
+    let _ = stop_matcher.send(true);
     runtime.flush_usage(&probes)?;
     log(
         &runtime.logger,

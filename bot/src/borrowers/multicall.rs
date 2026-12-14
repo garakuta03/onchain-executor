@@ -1,13 +1,14 @@
 use crate::{
-    abi::{AaveDataProvider, AavePool, VToken, VenusComptroller, read_raw},
+    abi::{AaveDataProvider, AavePool, VToken, VenusComptroller},
     rpc::{Rpc, RpcError},
+    trial::{At, State},
 };
 use alloy::{
     primitives::{Address, Bytes, address},
     sol,
     sol_types::SolCall,
 };
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow};
 use futures_util::{StreamExt, future::maybe_done, stream};
 use std::{
     collections::HashMap,
@@ -140,6 +141,19 @@ pub(super) async fn run<'a, T, F>(
 where
     F: Future<Output = T>,
 {
+    run_at(rpc, At::Block(block), deadline, work).await
+}
+
+pub(super) async fn run_at<'a, T, F>(
+    rpc: &'a Rpc,
+    at: At,
+    deadline: Option<Instant>,
+    work: impl FnOnce(Calls<'a>) -> F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    let block = at.block();
     let (calls, mut pending) = mpsc::unbounded_channel();
     // Poll every borrower before sending the next round.
     let work = tokio::task::unconstrained(work(Calls {
@@ -176,7 +190,7 @@ where
             .chain(batches(light, LIGHT_LIMIT));
         stream::iter(batches)
             .for_each_concurrent(MAX_CONCURRENT, |batch| async move {
-                dispatch(rpc, block, deadline, batch, true).await;
+                dispatch(rpc, at, deadline, batch, true).await;
             })
             .await;
     }
@@ -223,7 +237,7 @@ fn answer(replies: Vec<Reply>, result: Result<Bytes, String>) {
 
 async fn dispatch(
     rpc: &Rpc,
-    block: u64,
+    at: At,
     deadline: Option<Instant>,
     batch: Batch,
     retry_single: bool,
@@ -240,18 +254,14 @@ async fn dispatch(
             .acquire()
             .await
             .expect("multicall semaphore is open");
-        aggregate(
-            rpc,
-            block,
-            batch.iter().map(|(call, _)| call.clone()).collect(),
-        )
+        State { rpc, at }.aggregate(batch.iter().map(|(call, _)| call.clone()).collect())
         .await
     };
     let result = if let Some(deadline) = deadline {
         match timeout_at(deadline, call).await {
             Ok(result) if Instant::now() < deadline => result,
             _ => {
-                rpc.record_multicall_timeout(block, batch.len());
+                rpc.record_multicall_timeout(at.block(), batch.len());
                 for (_, replies) in batch {
                     answer(replies, Err(DEADLINE.into()));
                 }
@@ -286,11 +296,11 @@ async fn dispatch(
     match failed.len() {
         0 => {}
         1 if count == 1 && !retry_single => answer(failed.pop().unwrap().1, Err(error)),
-        1 => Box::pin(dispatch(rpc, block, deadline, failed, false)).await,
+        1 => Box::pin(dispatch(rpc, at, deadline, failed, false)).await,
         _ => {
             let right = failed.split_off(failed.len() / 2);
-            Box::pin(dispatch(rpc, block, deadline, failed, false)).await;
-            Box::pin(dispatch(rpc, block, deadline, right, false)).await;
+            Box::pin(dispatch(rpc, at, deadline, failed, false)).await;
+            Box::pin(dispatch(rpc, at, deadline, right, false)).await;
         }
     }
 }
@@ -306,15 +316,4 @@ fn can_split(error: &anyhow::Error) -> bool {
         }
         _ => false,
     }
-}
-
-async fn aggregate(rpc: &Rpc, block: u64, calls: Vec<Call3>) -> Result<Vec<CallResult>> {
-    let count = calls.len();
-    let data = aggregate3Call { calls }.abi_encode();
-    debug_assert!(data.len() <= MAX_CALLDATA);
-    let bytes = read_raw(rpc, MULTICALL3, block, data).await?;
-    let results =
-        aggregate3Call::abi_decode_returns_validate(&bytes).context("invalid aggregate3 result")?;
-    ensure!(results.len() == count, "aggregate3 result count mismatch");
-    Ok(results)
 }

@@ -3,6 +3,7 @@ pub mod borrowers;
 pub mod config;
 pub mod judge;
 pub mod log;
+pub mod matcher;
 pub mod rpc;
 pub mod store;
 pub mod trial;

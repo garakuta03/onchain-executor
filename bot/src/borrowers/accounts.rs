@@ -1,11 +1,12 @@
 use super::{
     Address, Protocol, Rpc, U256,
-    multicall::{Calls, gather, metadata, read, run},
+    multicall::{Calls, gather, metadata, read, run, run_at},
 };
 use crate::abi::{
     AAVE_POOL, AaveAddressesProvider as Provider, AaveDataProvider, AaveOracle, AavePool as Pool,
     COMPTROLLER, TokenMetadata, VToken, VaiController, VenusComptroller as Venus, VenusOracle,
 };
+use crate::trial::At;
 use crate::judge::{aave_health, venus_health_with_debt};
 use anyhow::{Context, Result, ensure};
 use tokio::time::Instant;
@@ -44,9 +45,19 @@ pub(crate) async fn load_accounts_until(
     block: u64,
     deadline: Option<Instant>,
 ) -> Vec<Result<Account, (Address, String)>> {
+    load_accounts_at(rpc, protocol, borrowers, At::Block(block), deadline).await
+}
+
+pub(crate) async fn load_accounts_at(
+    rpc: &Rpc,
+    protocol: Protocol,
+    borrowers: &[Address],
+    at: At,
+    deadline: Option<Instant>,
+) -> Vec<Result<Account, (Address, String)>> {
     let mut results = Vec::with_capacity(borrowers.len());
     for borrowers in borrowers.chunks(INITIAL_ACCOUNT_CHUNK) {
-        let chunk = run(rpc, block, deadline, |calls| async move {
+        let chunk = run_at(rpc, at, deadline, |calls| async move {
             let market = match Market::load(&calls, protocol).await {
                 Ok(market) => market,
                 Err(error) => {
