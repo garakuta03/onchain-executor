@@ -91,6 +91,10 @@ pub struct Store {
 }
 
 impl Store {
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path

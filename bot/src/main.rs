@@ -2,15 +2,20 @@ use anyhow::{Context, Result, ensure};
 use bot::{
     abi::Contracts,
     borrowers,
-    config::{Config, PUBLIC_RPC_NAMES, PUBLIC_RPC_URLS, WS_URL},
+    config::{Config, DEFAULT_MCP_PORT, PUBLIC_RPC_NAMES, PUBLIC_RPC_URLS, REPO_ROOT, WS_URL},
     log::Logger,
+    mcp,
     rpc::{Head, Rpc, subscribe},
+    stats,
     store::{Protocol, Store},
 };
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::time::{self, Instant};
 
 mod soak;
@@ -29,6 +34,20 @@ enum Command {
     Backfill,
     /// Watch new BSC blocks and simulate liquidations.
     Run,
+    /// Serve read-only bot statistics on loopback.
+    Mcp {
+        #[arg(long, default_value_t = DEFAULT_MCP_PORT)]
+        port: u16,
+    },
+    /// Print daily liquidation and miss summaries.
+    Report {
+        /// First JST date (YYYY-MM-DD), inclusive.
+        #[arg(long)]
+        from: Option<String>,
+        /// Last JST date (YYYY-MM-DD), inclusive. Defaults to today.
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Check the environment for BSC dry-run monitoring.
     Doctor {
         /// Monitor block subscriptions and log queries continuously.
@@ -40,6 +59,23 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
+    let state = Path::new(REPO_ROOT).join("state");
+    let command = match command {
+        Command::Mcp { port } => {
+            let result = mcp::serve(state.join("bot.sqlite"), port).await;
+            if let Err(error) = &result {
+                Logger::new(&state.join("logs"), Vec::new()).log(
+                    "mcp",
+                    "serve",
+                    json!({"port": port}),
+                    Some(&error.to_string()),
+                );
+            }
+            return result;
+        }
+        Command::Report { from, to } => return owner_report(&state, from, to),
+        other => other,
+    };
     let config = Config::load()?;
     let logger = Logger::new(
         &config.log_dir,
@@ -49,6 +85,7 @@ async fn main() -> Result<()> {
         Command::Run => return bot::watch::run(config).await,
         Command::Backfill => return backfill(&config, &logger).await,
         Command::Doctor { soak } => soak,
+        Command::Mcp { .. } | Command::Report { .. } => unreachable!(),
     };
     let public = PUBLIC_RPC_NAMES
         .into_iter()
@@ -59,6 +96,78 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     doctor(&config, &logger, &public).await
+}
+
+fn owner_report(state: &Path, from: Option<String>, to: Option<String>) -> Result<()> {
+    let to = to.unwrap_or_else(|| stats::jst_day(stats::now_ms()));
+    let from = from.as_deref().unwrap_or(&to);
+    let result = (|| {
+        let store = Store::open_readonly(state.join("bot.sqlite"))?;
+        let (daily, misses) = stats::report(&store, from, &to)?;
+        println!("Daily summary ({from} through {to}, JST)");
+        if daily.is_empty() {
+            println!("  No opportunities or liquidation events.");
+        }
+        for row in daily {
+            println!(
+                "  {} {} | {} opportunities, {} closed without liquidation | {} events, {} borrowers, {} transactions",
+                row.day,
+                row.protocol,
+                row.opportunities,
+                row.closed_without_liquidation,
+                row.events,
+                row.borrowers,
+                row.transactions
+            );
+            println!(
+                "    Expected live trial profit USD {:.2} | Matched live USD {:.2} | Winner gas USD {:.2} | After the fact USD {:.2}",
+                row.expected_profit_usd,
+                row.live_matched_profit_usd,
+                row.live_winner_gas_profit_usd,
+                row.after_the_fact_profit_usd
+            );
+            for (class, count) in row.classes {
+                println!("    {class} {count}");
+            }
+            for (class, count) in row.received_classes {
+                println!("    Receipt deadline {class} {count}");
+            }
+        }
+        println!("Miss summary ({from} through {to}, JST)");
+        if misses.reasons.is_empty() {
+            println!("  No miss or failure reasons recorded.");
+        }
+        for (reason, count) in misses.reasons {
+            println!("  {reason} {count}");
+        }
+        println!(
+            "  After-the-fact profit USD {:.2}",
+            misses.after_the_fact_profit_usd
+        );
+        for (label, latency) in [
+            ("Receive", misses.receive_delay_ms),
+            ("Judge", misses.judge_ms),
+            ("Trial", misses.trial_ms),
+        ] {
+            if let (Some(median), Some(p95)) = (latency.median, latency.p95) {
+                println!(
+                    "  {label} latency median {median:.2} ms, p95 {p95:.2} ms ({} samples)",
+                    latency.samples
+                );
+            } else {
+                println!("  {label} latency unavailable (0 samples)");
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })();
+    let error = result.as_ref().err().map(ToString::to_string);
+    Logger::new(&state.join("logs"), Vec::new()).log(
+        "report",
+        "summary",
+        json!({"from": from, "to": to}),
+        error.as_deref(),
+    );
+    result
 }
 
 async fn backfill(config: &Config, logger: &Logger) -> Result<()> {
