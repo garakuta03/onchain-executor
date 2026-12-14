@@ -14,8 +14,8 @@ pub const SIM_ADDRESS: Address = address!("0x00000000000000000000000000000000000
 
 pub(crate) const AAVE_POOL: Address = address!("0x6807dc923806fE8Fd134338EABCA509979a7e0cB");
 pub(crate) const COMPTROLLER: Address = address!("0xfD36E2c2a6789Db23113685031d7F16329158384");
-const VBNB: Address = address!("0xA07c5b74C9B40447a954e1466938b865b6BBea36");
-const WBNB: Address = address!("0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c");
+pub(crate) const VBNB: Address = address!("0xA07c5b74C9B40447a954e1466938b865b6BBea36");
+pub(crate) const WBNB: Address = address!("0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c");
 const SWAP_ROUTER: Address = address!("0x1b81D678ffb9C0263b24A97847620C99d213eB14");
 
 sol! {

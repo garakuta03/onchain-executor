@@ -125,6 +125,18 @@ impl Rpc {
         );
     }
 
+    pub(crate) fn is_archive(&self) -> bool {
+        self.archive
+    }
+
+    pub(crate) fn log_trial(&self, input: Value, error: Option<&str>) {
+        self.logger.log("trial", "liquidation", input, error);
+    }
+
+    pub(crate) fn redact_error(&self, message: &str) -> String {
+        redact(message, &self.urls)
+    }
+
     pub fn empty_log_chunks(&self) -> u64 {
         self.empty_log_chunks.load(Ordering::Relaxed)
     }
@@ -354,6 +366,8 @@ fn classify(error: &Value, urls: &[String], method: &str) -> RpcError {
             "archive requests require a personal token",
             "pruned history unavailable",
             "header not found",
+            "unknown block",
+            "block not found",
             "block range extends beyond current head block",
         ]
         .iter()

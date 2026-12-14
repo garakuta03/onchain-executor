@@ -5,3 +5,4 @@ pub mod judge;
 pub mod log;
 pub mod rpc;
 pub mod store;
+pub mod trial;

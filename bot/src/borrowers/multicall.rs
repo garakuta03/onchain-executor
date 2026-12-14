@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-const MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
+pub(crate) const MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
 const MAX_CALLDATA: usize = 256 * 1024;
 const HEADER_BYTES: usize = 68;
 const ENTRY_BYTES: usize = 160;
