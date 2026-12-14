@@ -54,7 +54,7 @@
       "debtMarket": "0x55d398326f99059fF775485246999027B3197955",
       "collateralMarket": "0x7130d2A12B9BCbFAe4f2634d864A1Ee1Ce3Ead9c",
       "actualRepay": "4619118517116584992266",
-      "repayAmount": "4619118517116584992266",
+      "repayAmount": "4619118512601550729062",
       "repayUsd": 4613.96819997,
       "eligible": false,
       "path": "0x7130d2a12b9bcbfae4f2634d864a1ee1ce3ead9c000064bb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c00006455d398326f99059ff775485246999027b3197955",
