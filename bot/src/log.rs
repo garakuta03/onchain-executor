@@ -157,7 +157,7 @@ pub struct Logger(Arc<LogState>);
 struct LogState {
     dir: PathBuf,
     secrets: Vec<String>,
-    day: Mutex<Option<String>>,
+    write: Mutex<()>,
 }
 
 impl Logger {
@@ -165,20 +165,26 @@ impl Logger {
         Self(Arc::new(LogState {
             dir: dir.into(),
             secrets: secret_parts(&secrets),
-            day: Mutex::new(None),
+            write: Mutex::new(()),
         }))
     }
 
     pub fn log(&self, actor: &str, action: &str, input: Value, error: Option<&str>) {
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if self.write_at(seconds, actor, action, input, error).is_err() {
+        let clock = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        };
+        if self
+            .write_with_clock(clock, actor, action, input, error)
+            .is_err()
+        {
             eprintln!("failed to write bot activity log");
         }
     }
 
+    #[cfg(test)]
     fn write_at(
         &self,
         seconds: u64,
@@ -187,30 +193,27 @@ impl Logger {
         input: Value,
         error: Option<&str>,
     ) -> io::Result<()> {
-        let mut latest = self.0.day.lock().unwrap();
-        let day = utc_day(seconds / 86_400);
+        self.write_with_clock(|| seconds, actor, action, input, error)
+    }
+
+    fn write_with_clock(
+        &self,
+        clock: impl FnOnce() -> u64,
+        actor: &str,
+        action: &str,
+        input: Value,
+        error: Option<&str>,
+    ) -> io::Result<()> {
+        let _write = self.0.write.lock().unwrap();
         let dir = &self.0.dir;
-        if latest.as_deref() != Some(&day) {
-            fs::create_dir_all(dir)?;
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                if let Some(date) = name.to_str().and_then(|name| name.strip_suffix(".jsonl"))
-                    && date.len() == 10
-                    && date < day.as_str()
-                    && entry.file_type()?.is_file()
-                {
-                    let path = entry.path();
-                    let temp = path.with_extension("jsonl.gz.tmp");
-                    let mut gzip =
-                        GzEncoder::new(private_file(&temp, false)?, Compression::default());
-                    io::copy(&mut File::open(&path)?, &mut gzip)?;
-                    gzip.finish()?.sync_all()?;
-                    fs::rename(&temp, path.with_extension("jsonl.gz"))?;
-                    fs::remove_file(path)?;
-                }
-            }
-            *latest = Some(day.clone());
+        fs::create_dir_all(dir)?;
+        // Both processes take this lock when appending or archiving a day.
+        let lock = private_file(&dir.join(".rotation.lock"), true)?;
+        lock.lock()?;
+        let seconds = clock();
+        let day = utc_day(seconds / 86_400);
+        if rotate(dir, &day).is_err() {
+            eprintln!("failed to rotate bot activity logs");
         }
         let ts = format!(
             "{day}T{:02}:{:02}:{:02}Z",
@@ -231,6 +234,46 @@ impl Logger {
         line.push(b'\n');
         private_file(&dir.join(format!("{day}.jsonl")), true)?.write_all(&line)
     }
+}
+
+fn rotate(dir: &Path, day: &str) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(date) = name.to_str().and_then(|name| name.strip_suffix(".jsonl"))
+            && date.len() == 10
+            && date < day
+            && entry.file_type()?.is_file()
+        {
+            archive_day(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn archive_day(path: &Path) -> io::Result<()> {
+    let temp = path.with_extension(format!("jsonl.gz.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut gzip = GzEncoder::new(private_file(&temp, false)?, Compression::default());
+        io::copy(&mut File::open(path)?, &mut gzip)?;
+        gzip.finish()?;
+
+        let mut archive = private_file(&path.with_extension("jsonl.gz"), true)?;
+        let original_length = archive.metadata()?.len();
+        let mut member = File::open(&temp)?;
+        let appended = (|| {
+            io::copy(&mut member, &mut archive)?;
+            archive.sync_all()?;
+            fs::remove_file(path)
+        })();
+        if appended.is_err() {
+            archive.set_len(original_length)?;
+            archive.sync_all()?;
+        }
+        appended
+    })();
+    let _ = fs::remove_file(temp);
+    result
 }
 
 fn private_file(path: &Path, append: bool) -> io::Result<File> {
@@ -280,6 +323,58 @@ mod tests {
     }
 
     #[test]
+    fn rotation_preserves_gzip_members_after_clock_moves_back() {
+        let dir = std::env::temp_dir().join(format!("bot-clock-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let first = Logger::new(&dir, vec![]);
+        let second = Logger::new(&dir, vec![]);
+        for (logger, seconds, action) in [
+            (&first, 1_735_689_599, "first"),
+            (&second, 1_735_689_600, "next day"),
+            (&first, 1_735_689_599, "second"),
+            (&second, 1_735_689_600, "next day again"),
+        ] {
+            logger
+                .write_at(seconds, "test", action, json!({}), None)
+                .unwrap();
+        }
+        let mut entries = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(dir.join("2024-12-31.jsonl.gz")).unwrap())
+            .read_to_string(&mut entries)
+            .unwrap();
+        let actions: Vec<Value> = entries
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["action"].clone())
+            .collect();
+        assert_eq!(actions, [json!("first"), json!("second")]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rotation_failure_still_writes_current_line() {
+        let dir = std::env::temp_dir().join(format!("bot-rotation-error-{}", std::process::id()));
+        fs::create_dir_all(dir.join("2024-12-31.jsonl.gz")).unwrap();
+        let logger = Logger::new(&dir, vec![]);
+        logger
+            .write_at(1_735_689_599, "test", "before", json!({}), None)
+            .unwrap();
+        logger
+            .write_at(1_735_689_600, "test", "after", json!({}), None)
+            .unwrap();
+        assert!(dir.join("2024-12-31.jsonl").is_file());
+        let line: Value =
+            serde_json::from_slice(&fs::read(dir.join("2025-01-01.jsonl")).unwrap()).unwrap();
+        assert_eq!(line["action"], "after");
+        fs::remove_dir_all(dir.join("2024-12-31.jsonl.gz")).unwrap();
+        logger
+            .write_at(1_735_689_601, "test", "retry", json!({}), None)
+            .unwrap();
+        assert!(dir.join("2024-12-31.jsonl.gz").is_file());
+        assert!(!dir.join("2024-12-31.jsonl").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rotates_and_gzips_previous_day() {
         let dir = std::env::temp_dir().join(format!("bot-rotate-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -297,7 +392,7 @@ mod tests {
             0o600
         );
         let mut previous = String::new();
-        flate2::read::GzDecoder::new(archive)
+        flate2::read::MultiGzDecoder::new(archive)
             .read_to_string(&mut previous)
             .unwrap();
         let previous: serde_json::Value = serde_json::from_str(&previous).unwrap();

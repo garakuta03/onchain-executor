@@ -1,7 +1,7 @@
 use crate::log::{Logger, redact};
 use alloy::primitives::Bytes;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+use std::{collections::BTreeMap, fmt, sync::Mutex, time::Duration};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RpcError {
@@ -11,6 +11,20 @@ pub enum RpcError {
     Revert(Bytes),
     Other(String),
 }
+
+impl fmt::Display for RpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Transport => "RPC transport failure",
+            Self::Rate => "RPC rate limit exceeded",
+            Self::Range => "RPC range limit exceeded",
+            Self::Revert(_) => "RPC execution reverted",
+            Self::Other(message) => message,
+        })
+    }
+}
+
+impl std::error::Error for RpcError {}
 
 pub struct Rpc {
     urls: Vec<String>,
@@ -91,7 +105,10 @@ impl Rpc {
             .await
             .map_err(|_| RpcError::Transport)?;
         if let Some(error) = body.get("error").filter(|error| error.is_object()) {
-            return Err(classify(error, &self.urls));
+            return match classify(error, &self.urls) {
+                RpcError::Other(_) if !success => Err(RpcError::Transport),
+                error => Err(error),
+            };
         }
         if success
             && let Some(result) = body
@@ -153,7 +170,7 @@ mod tests {
         net::TcpListener,
     };
 
-    async fn server(body: Value) -> (String, tokio::task::JoinHandle<()>) {
+    async fn server(status: &'static str, body: Value) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
@@ -179,7 +196,7 @@ mod tests {
                 "eth_chainId"
             );
             let body = body.to_string();
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         });
         (url, task)
     }
@@ -191,9 +208,81 @@ mod tests {
         )
     }
 
+    #[test]
+    fn rpc_error_implements_standard_error() {
+        for (error, expected) in [
+            (RpcError::Transport, "RPC transport failure"),
+            (RpcError::Rate, "RPC rate limit exceeded"),
+            (RpcError::Range, "RPC range limit exceeded"),
+            (
+                RpcError::Revert(Bytes::from_static(&[0xff])),
+                "RPC execution reverted",
+            ),
+            (
+                RpcError::Other("request rejected".into()),
+                "request rejected",
+            ),
+        ] {
+            let error: &dyn std::error::Error = &error;
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn fails_over_on_http_error_with_unclassified_json_body() {
+        let (first, failed) = server("503 Service Unavailable", json!({
+            "jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "service unavailable"}
+        })).await;
+        let (second, succeeded) = server(
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": "0x38"}),
+        )
+        .await;
+        let rpc = Rpc::public(vec![first, second], logger("http-error"));
+        assert_eq!(
+            rpc.call("eth_chainId", json!([])).await.unwrap(),
+            json!("0x38")
+        );
+        assert_eq!(rpc.usage(), vec![("eth_chainId".to_owned(), 2)]);
+        failed.await.unwrap();
+        succeeded.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn echoed_url_key_is_redacted_from_error_and_log() {
+        let key = "echoed-test-key";
+        let (url, response) = server("200 OK", json!({
+            "jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": format!("invalid credential {key}")}
+        })).await;
+        let dir = std::env::temp_dir().join(format!("bot-rpc-echo-{}", std::process::id()));
+        let rpc = Rpc::archive(format!("{url}/v1/{key}"), Logger::new(&dir, vec![]));
+        let error = rpc.call("eth_chainId", json!([])).await.unwrap_err();
+        assert_eq!(
+            error,
+            RpcError::Other("invalid credential [redacted]".into())
+        );
+        assert!(!error.to_string().contains(key));
+        let log = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .unwrap();
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(!log.contains(key));
+        let entry: Value = serde_json::from_str(&log).unwrap();
+        assert_eq!(entry["error"], "invalid credential [redacted]");
+        assert_eq!(entry["ok"], false);
+        response.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn call_fails_over_to_next_url() {
-        let (url, response) = server(json!({"jsonrpc": "2.0", "id": 1, "result": "0x38"})).await;
+        let (url, response) = server(
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": "0x38"}),
+        )
+        .await;
         let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_url = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
@@ -206,9 +295,12 @@ mod tests {
 
     #[tokio::test]
     async fn revert_is_not_retried_on_other_endpoints() {
-        let (first, response) = server(json!({"jsonrpc": "2.0", "id": 1, "error": {
-            "code": 3, "message": "execution reverted", "data": "0xdeadbeef"
-        }}))
+        let (first, response) = server(
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "error": {
+                "code": 3, "message": "execution reverted", "data": "0xdeadbeef"
+            }}),
+        )
         .await;
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rpc = Rpc::public(
