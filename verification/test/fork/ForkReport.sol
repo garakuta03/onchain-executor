@@ -126,7 +126,10 @@ abstract contract ForkReport is Test {
             for (uint256 j = i; j < cases.length; ++j) {
                 if (cases[j].eligible && cases[j].blockNumber == blockNumber) ++eligibleCount;
             }
-            if (eligibleCount < 2) continue;
+            if (eligibleCount == 1) {
+                results[i].sequential = results[i].independent;
+                continue;
+            }
 
             _selectBeforeBlock(blockNumber - 1);
             address liquidator = _deploy();
@@ -267,7 +270,9 @@ abstract contract ForkReport is Test {
             '"gasCostUsd":"Gas cost in integer 1e8 USD units.",',
             '"flashFee":"Quoted flash loan fee in debt asset base units.",',
             '"reason":"Hex-encoded failure data, or 0x when absent.",',
-            '"seqStatus":"Sequential replay status. Only blocks with multiple eligible cases are replayed.",',
+            '"seqStatus":"Sequential replay status. A sole eligible case uses its independent (B-1) status.",',
+            '"seqSuccess":"Whether the sequential replay succeeded. A sole eligible case uses its independent (B-1) result.",',
+            '"seqNetUsd":"Sequential net USD in integer 1e8 USD units. A sole eligible case uses its independent (B-1) result.",',
             '"atTxStatus":"Replay status immediately before the winner transaction.",',
             '"positiveNetUsd":"Sum of positive net USD from successful replays, in integer 1e8 USD units."},"cases":['
         );
