@@ -22,6 +22,7 @@
 - すべてのアクション(RPC 呼び出し、スクリプトの各処理、フォークテストの各ケース)を `verification/logs/*.jsonl` に 1 行ずつ記録する。項目は `ts, actor, action, input, ok, error`。
 - ログの書き込みは言語ごとに 1 関数に集める(後で制限を加えるため)。RPC の URL と API キーは出さない。
 - 返済額 $500〜$50,000、プロトコルごとに 30 件。
+- コミットメッセージは日本語(接頭辞 `feat:` などはそのまま)。
 - 借入は Aave V3 `flashLoanSimple`。手数料率はチェーンから読む。
 - VAI の清算は対象外。
 
@@ -58,7 +59,7 @@
 - [ ] **Step 2:** Foundry を導入し、`forge-std` と `openzeppelin-contracts` を入れる。依存のバージョンは README でなく `foundry.toml` か lock ファイルで固定する。
 - [ ] **Step 3:** `verification/check-rpc.sh` を作る。`cast` で次を確認して結果を `verification/logs/check-rpc.jsonl` に記録し、1 つでも失敗したら非 0 で終了する: chain id が 56、200 万ブロック前の `eth_call` が成功、同じブロック付近の Aave Pool のログが 1 件以上、上の表の全アドレスにコードがある。
 - [ ] **Step 4:** Run: `bash verification/check-rpc.sh`。Expected: 全項目 `OK`、終了コード 0。API キーがなければここで利用者に依頼する(Task 3 と 4 はキーなしで進められる)。
-- [ ] **Step 5:** Commit(`docs/` を含める): `chore: scaffold foundry project and design docs`
+- [ ] **Step 5:** Commit(`docs/` を含める): `chore: Foundry プロジェクトの雛形と設計書を追加`
 
 ### Task 2: 清算イベントの収集
 
@@ -111,7 +112,7 @@ test('mergeCases は再開時の重複を足さない', () => { assert.equal(mer
 - [ ] **Step 3:** 上の型と関数、CLI を実装する。カナリアは実行開始時に、約 200 万ブロック前の Pool ログを取得して `assertCanary` に通す。
 - [ ] **Step 4:** Run: `npm test`。Expected: PASS
 - [ ] **Step 5:** 両プロトコルで `scan --count 30` を実行する。Expected: 各 30 件、全件 `repayUsd` が 500〜50000。`eligible` の件数を表示する。
-- [ ] **Step 6:** Commit(ケース JSON を含む): `feat: collect BSC liquidation cases`
+- [ ] **Step 6:** Commit(ケース JSON を含む): `feat: BSC の清算ケースを収集`
 
 ### Task 3: 共通基盤
 
@@ -153,7 +154,7 @@ abstract contract LiquidatorBase {
 - [ ] **Step 2:** Run: `forge test --match-path 'verification/test/unit/*'`。Expected: FAIL
 - [ ] **Step 3:** `LiquidatorBase` を実装する(SafeERC20 の `forceApprove`、`receive()` あり)。
 - [ ] **Step 4:** 同じコマンド。Expected: 全 PASS
-- [ ] **Step 5:** Commit: `feat: add flash liquidation base contract`
+- [ ] **Step 5:** Commit: `feat: フラッシュローン清算の共通基盤コントラクトを追加`
 
 ### Task 4: Venus
 
@@ -182,7 +183,7 @@ function liquidate(address vDebt, address borrower, uint256 repayAmount, address
 - [ ] **Step 3:** Run: `forge test --match-path 'verification/test/unit/Venus*'`。Expected: FAIL
 - [ ] **Step 4:** 実装する。`debtAsset` は vBNB なら WBNB、他は `underlying()`。担保は、受け取った vToken の増加分だけを redeem する(Liquidator は一部を財務に回すため)。
 - [ ] **Step 5:** 同じコマンド。Expected: PASS
-- [ ] **Step 6:** Commit: `feat: add Venus liquidator`
+- [ ] **Step 6:** Commit: `feat: Venus 清算コントラクトを追加`
 
 ### Task 5: フォーク検証ハーネスと Venus の実測
 
@@ -209,7 +210,7 @@ struct Result { bytes32 txHash; uint256 blockNumber; bool eligible; bool success
 - [ ] **Step 2:** Run: `forge test --match-path 'verification/test/fork/Venus*' -vv`。Expected: 最初は `ForkReport` 未実装で FAIL
 - [ ] **Step 3:** `ForkReport` を実装する。
 - [ ] **Step 4:** 同じコマンド。Expected: PASS と `venus.json`。黒字が 0 件なら、失敗理由を集計して**停止し、利用者に報告する**。テスト条件は緩めない。
-- [ ] **Step 5:** Commit: `test: replay Venus liquidations on fork`
+- [ ] **Step 5:** Commit: `test: Venus の清算をフォークで再現`
 
 ### Task 6: Aave V3 と総括
 
@@ -236,4 +237,4 @@ function liquidate(address collateralAsset, address debtAsset, address borrower,
 - [ ] **Step 5:** `test_aaveCases`(条件は `test_venusCases` と同じ)を書いて実行する。Expected: PASS と `aave.json`。黒字 0 件なら停止して報告する。
 - [ ] **Step 6:** `summary.md` に、プロトコル別の件数(収集・B−1 適格・成功・差引黒字)、差引利益の合計、失敗理由、「B−1 再現は先着の証拠ではない」「`onchain` の標本とは比較できない」を書く。`README.md` の現在の状態を更新し、実行手順を追記する。
 - [ ] **Step 7:** Run: `forge test` と `cd verification/discovery && npm test`。Expected: 全 PASS
-- [ ] **Step 8:** Commit: `test: add Aave V3 liquidator and phase 1 summary`
+- [ ] **Step 8:** Commit: `test: Aave V3 清算コントラクトとフェーズ1の総括を追加`
