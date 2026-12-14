@@ -1,0 +1,12 @@
+[Unit]
+Description=Onchain dry-run liquidation bot
+
+[Service]
+WorkingDirectory=%h/Projects/onchain-executor
+ExecStart=%h/Projects/onchain-executor/bot/target/release/bot run
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

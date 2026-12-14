@@ -1,0 +1,12 @@
+[Unit]
+Description=Onchain read-only MCP server
+
+[Service]
+WorkingDirectory=%h/Projects/onchain-executor
+ExecStart=%h/Projects/onchain-executor/bot/target/release/bot mcp
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

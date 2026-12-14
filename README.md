@@ -9,7 +9,8 @@ BSC の Venus Core Pool と Aave V3 を対象にした、フラッシュロー�
 | 段階 | 内容 | 状態 |
 |---|---|---|
 | フェーズ1 | 清算コントラクトと、過去ブロックのフォーク検証 | 完了([総括](verification/reports/summary.md)) |
-| それ以降 | 監視ボット、読み取り専用 MCP、少額実弾 | 未着手 |
+| フェーズ2 | ドライラン監視ボット、読み取り専用 MCP | 実装済み・常駐確認待ち |
+| それ以降 | 少額実弾 | 未着手 |
 
 メインネットへのデプロイと実弾送金は **HOLD** です。判定条件は [memo](docs/memo.md) にあります。
 
@@ -24,6 +25,9 @@ verification/
   cases/                検証対象の JSON
   reports/              検証結果と総括
   logs/                 アクションのログ(Git に入れない)
+bot/                    Rust のドライラン監視ボットと読み取り専用 MCP
+deploy/                 systemd ユーザーサービス
+state/                  bot.sqlite とログ(Git に入れない)
 docs/                   メモ、設計書、実装計画
 ```
 
@@ -65,6 +69,65 @@ npm run discover -- enrich --protocol venus --refresh  # 既存の行を再計�
 ```
 
 `onchain` の実績を足すときは、`verification/cases/*.json` の `cases` に `{"protocol": "venus", "source": "onchain", "txHash": "0x..."}` の行を追加して `enrich` を実行します。
+
+## ドライラン監視ボット
+
+### 準備
+
+サービスを動かすユーザーの `~/Projects/onchain-executor` にリポジトリを置きます。リポジトリ直下の `.env` に、NodeReal のアーカイブ RPC URL を `BSC_ARCHIVE_RPC_URL` として設定し、`chmod 600 .env` を実行します。ボットがファイルを直接読み込みます。MCP は RPC の設定を必要としません。
+
+リポジトリのルートで実行します。
+
+```bash
+forge build
+(cd bot && cargo build --release --offline)
+bot/target/release/bot doctor
+bot/target/release/bot backfill
+```
+
+監視は `forge build` が生成する `out/` の成果物を使います。`backfill` は中断しても続きから実行できます。公開 RPC の継続確認には `bot/target/release/bot doctor --soak` を使います。
+
+### systemd で常駐
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/onchain-bot.service deploy/onchain-mcp.service ~/.config/systemd/user/
+loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now onchain-bot onchain-mcp
+systemctl --user status onchain-bot onchain-mcp
+```
+
+`loginctl enable-linger` はログアウト後の常駐に必要です。権限が必要な場合は管理者に対象ユーザーの linger 有効化を依頼します。稼働状況と欠落区間は MCP の `get_bot_health` で確認できます。`systemctl --user restart onchain-bot` で再起動したあとも、このツールで稼働状況と再起動時の欠落区間を確認します。SQLite は `state/bot.sqlite`、JSONL ログは `state/logs/` に保存されます。日別集計は `bot/target/release/bot report` で表示でき、JST の集計期間は `--from` と `--to` に `YYYY-MM-DD` で指定できます。
+
+### 手元の端末から MCP を使う
+
+MCP は `127.0.0.1:8787` で待ち受けます。手元の端末で `<host>` を SSH の接続先に置き換えて実行し、接続を開いたままにします。
+
+```bash
+ssh -N -L 8787:127.0.0.1:8787 <host>
+```
+
+別の端末で Claude Code に登録します。
+
+```bash
+claude mcp add --transport http onchain http://127.0.0.1:8787/mcp
+```
+
+### 実際の清算イベントの分類
+
+清算が入ったブロックを N とし、締め切りは N の作成時刻から送信先への推定片道時間を引いた時刻とします。上から順に最初に合った分類を採用します。
+
+| 順 | 分類 | 条件 |
+|---|---|---|
+| 1 | 対象外 | 借りられない返済資産、VAI、実際の返済額が $500 未満、担保不足なしの強制清算(Venus) |
+| 2 | ブロック内 | ブロック N−1 の状態では清算可能でなかった(NodeReal で確かめる) |
+| 3 | 見逃し | ボットが N−1 以前の状態で清算可能と判定し試行を終えた記録がない(理由: 一覧にない、遠い扱い、停止中、ブロックを飛ばした、RPC エラーなど) |
+| 4 | 遅れた | 試行が締め切り後に終わった |
+| 5 | 赤字 | 締め切り前に終えた最後の試行が黒字でなかった(理由も残す) |
+| 6 | 間に合った | 締め切り前に終えた最後の試行が黒字 |
+
+「間に合った」は実際に先着できた証拠ではありません。リアルタイム監視は公開 RPC のみを使い、過去データの収集と照合には NodeReal を使います。ボットはトランザクションを一切送信しません。
 
 ## コントラクト
 
