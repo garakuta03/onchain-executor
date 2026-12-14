@@ -1,7 +1,16 @@
 use crate::log::{Logger, redact};
-use alloy::primitives::Bytes;
+use alloy::primitives::{B256, Bytes};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{SinkExt, Stream, StreamExt, stream};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fmt, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RpcError {
@@ -52,8 +61,19 @@ impl Rpc {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.call_timed(method, params)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    pub async fn call_timed(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Duration), RpcError> {
         let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         let mut last_error = RpcError::Transport;
+        let mut elapsed = Duration::ZERO;
         for (endpoint, url) in self.urls.iter().enumerate() {
             *self
                 .usage
@@ -61,7 +81,9 @@ impl Rpc {
                 .unwrap()
                 .entry(method.to_owned())
                 .or_default() += 1;
+            let start = Instant::now();
             let result = self.attempt(url, &request).await;
+            elapsed += start.elapsed();
             let error = result.as_ref().err().map(|error| match error {
                 RpcError::Transport => "transport",
                 RpcError::Rate => "rate limit",
@@ -73,7 +95,7 @@ impl Rpc {
                 .log("rpc", method, json!({"endpoint": endpoint}), error);
             match result {
                 Err(error @ (RpcError::Transport | RpcError::Rate)) => last_error = error,
-                _ => return result,
+                _ => return result.map(|value| (value, elapsed)),
             }
         }
         Err(last_error)
@@ -159,6 +181,122 @@ fn classify(error: &Value, urls: &[String]) -> RpcError {
     } else {
         RpcError::Other(redact(message, urls))
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Head {
+    pub number: u64,
+    pub hash: B256,
+    pub block_time_ms: u64,
+    pub received_ms: u64,
+}
+
+impl Head {
+    pub fn parse(header: &Value, received_ms: u64) -> Result<Self> {
+        let field = |name| {
+            header[name]
+                .as_str()
+                .with_context(|| format!("missing header {name}"))
+        };
+        let quantity = |name| {
+            let hex = field(name)?
+                .strip_prefix("0x")
+                .context("invalid header quantity")?;
+            u64::from_str_radix(hex, 16).with_context(|| format!("invalid header {name}"))
+        };
+        let millis = quantity("mixHash")?;
+        ensure!(
+            millis < 1000,
+            "header mixHash must encode less than 1000 milliseconds"
+        );
+        let block_time_ms = quantity("timestamp")?
+            .checked_mul(1000)
+            .and_then(|ms| ms.checked_add(millis))
+            .context("header timestamp overflow")?;
+        Ok(Self {
+            number: quantity("number")?,
+            hash: field("hash")?.parse().context("invalid header hash")?,
+            block_time_ms,
+            received_ms,
+        })
+    }
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Subscribe to `"newHeads"` or to logs using a JSON filter object.
+pub fn subscribe(ws_url: &str, kind: impl Into<Value>) -> impl Stream<Item = Result<Value>> {
+    stream::try_unfold(
+        (ws_url, Some(kind.into()), None),
+        |(url, kind, connection)| async move {
+            let (mut ws, id) = match connection {
+                Some(connection) => connection,
+                None => open_subscription(url, kind.context("missing subscription kind")?).await?,
+            };
+            loop {
+                let mut reply = ws_json(&mut ws).await?;
+                if reply["method"] == "eth_subscription" && reply["params"]["subscription"] == id {
+                    let result = reply["params"]
+                        .as_object_mut()
+                        .and_then(|params| params.remove("result"))
+                        .context("missing subscription result")?;
+                    return Ok(Some((result, (url, None, Some((ws, id))))));
+                }
+            }
+        },
+    )
+}
+
+async fn open_subscription(url: &str, kind: Value) -> Result<(Socket, Value)> {
+    let params = match kind {
+        Value::String(ref name) if name == "newHeads" => json!(["newHeads"]),
+        Value::Object(_) => json!(["logs", kind]),
+        _ => bail!("expected newHeads or a logs filter"),
+    };
+    let (mut ws, _) = connect_async(url).await.map_err(|error| match error {
+        tokio_tungstenite::tungstenite::Error::Http(response)
+            if response.status().as_u16() == 429 =>
+        {
+            RpcError::Rate
+        }
+        _ => RpcError::Transport,
+    })?;
+    let request = json!({"jsonrpc":"2.0", "id":1, "method":"eth_subscribe", "params":params});
+    ws.send(Message::Text(request.to_string().into()))
+        .await
+        .map_err(|_| RpcError::Transport)?;
+    loop {
+        let reply = ws_json(&mut ws).await?;
+        if reply["id"] == 1 {
+            return reply["result"]
+                .as_str()
+                .map(|id| Value::String(id.to_owned()))
+                .map(|id| (ws, id))
+                .context("WebSocket subscription rejected");
+        }
+    }
+}
+
+async fn ws_json(ws: &mut Socket) -> Result<Value> {
+    while let Some(message) = ws.next().await {
+        match message.map_err(|_| RpcError::Transport)? {
+            Message::Text(text) => {
+                let reply: Value = serde_json::from_str(&text).context("invalid WebSocket JSON")?;
+                if reply["error"].is_object() {
+                    let error = classify(&reply["error"], &[]);
+                    if matches!(error, RpcError::Rate | RpcError::Range) {
+                        return Err(error.into());
+                    }
+                    bail!("WebSocket JSON-RPC error");
+                }
+                return Ok(reply);
+            }
+            Message::Close(_) => break,
+            Message::Ping(_) => ws.flush().await.map_err(|_| RpcError::Transport)?,
+            _ => {}
+        }
+    }
+    bail!("WebSocket closed")
 }
 
 #[cfg(test)]
@@ -315,5 +453,86 @@ mod tests {
                 .is_err()
         );
         response.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    const ZERO_HASH: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn head_time_adds_millis_from_mix_hash() {
+        let h = Head::parse(&json!({"number":"0x1","hash": ZERO_HASH,
+            "timestamp":"0x6b204279","mixHash":"0x00000000000000000000000000000000000000000000000000000000000002bc"}), 5).unwrap();
+        assert_eq!(h.block_time_ms, 0x6b204279u64 * 1000 + 700);
+        assert_eq!(h.received_ms, 5);
+        assert_eq!(h.number, 1);
+        assert_eq!(h.hash, alloy::primitives::B256::ZERO);
+    }
+
+    #[test]
+    fn head_rejects_mix_hash_of_1000_or_more() {
+        for mix_hash in [
+            "0x00000000000000000000000000000000000000000000000000000000000003e8",
+            "0x0000000000000000000000000000000000000000000000010000000000000000",
+        ] {
+            assert!(
+                Head::parse(
+                    &json!({"number":"0x1","hash": ZERO_HASH,
+                "timestamp":"0x6b204279","mixHash":mix_hash}),
+                    5
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subscriptions_yield_matching_notifications_then_one_error_on_close() {
+        let filter = json!({"address":"0x0000000000000000000000000000000000001234"});
+        for (kind, expected) in [
+            (json!("newHeads"), json!(["newHeads"])),
+            (filter.clone(), json!(["logs", filter])),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut ws = accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                let request = ws.next().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+                assert_eq!(request["method"], "eth_subscribe");
+                assert_eq!(request["params"], expected);
+                for reply in [
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":"0x1"}),
+                    json!({"method":"eth_subscription","params":{"subscription":"0x2","result":false}}),
+                    json!({"method":"eth_subscription","params":{"subscription":"0x1","result":{"number":"0x1"}}}),
+                ] {
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                ws.close(None).await.unwrap();
+            });
+            let stream = subscribe(&url, kind);
+            tokio::pin!(stream);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                assert_eq!(
+                    stream.next().await.unwrap().unwrap(),
+                    json!({"number":"0x1"})
+                );
+                assert!(stream.next().await.unwrap().is_err());
+                assert!(stream.next().await.is_none());
+                server.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
     }
 }
