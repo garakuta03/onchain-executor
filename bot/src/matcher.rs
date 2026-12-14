@@ -423,8 +423,10 @@ async fn resolve_estimate(
 
 const UTC_DAY_MS: u64 = 86_400_000;
 
-fn retry_delay_ms(attempts: u32) -> u64 {
-    (5_000 << attempts.min(10)).min(3_600_000)
+fn retry_delay_ms(prior_failures: u32) -> u64 {
+    const DELAYS_SECS: [u64; 7] = [5, 60, 900, 3_600, 10_800, 21_600, 43_200];
+    // A failure after the last scheduled retry is terminal.
+    DELAYS_SECS.get(prior_failures as usize).copied().unwrap_or(0) * 1_000
 }
 
 fn archive_resume(store: &Store, now: u64) -> Result<Option<u64>> {
@@ -1428,8 +1430,12 @@ mod review_tests {
     }
 
     #[test]
-    fn retry_delay_grows() {
-        assert_eq!(retry_delay_ms(0), 5_000);
-        assert_eq!(retry_delay_ms(1), 10_000);
+    fn retry_schedule_spans_at_least_twenty_two_hours() {
+        let delays = [0, 1, 2, 3, 4, 5, 6].map(retry_delay_ms);
+        assert_eq!(
+            delays,
+            [5, 60, 900, 3_600, 10_800, 21_600, 43_200].map(|seconds| seconds * 1_000)
+        );
+        assert!(delays.iter().sum::<u64>() >= 22 * 3_600_000);
     }
 }

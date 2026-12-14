@@ -9,7 +9,7 @@ BSC の Venus Core Pool と Aave V3 を対象にした、フラッシュロー�
 | 段階 | 内容 | 状態 |
 |---|---|---|
 | フェーズ1 | 清算コントラクトと、過去ブロックのフォーク検証 | 完了([総括](verification/reports/summary.md)) |
-| フェーズ2 | ドライラン監視ボット、読み取り専用 MCP | 実装済み・常駐確認待ち |
+| フェーズ2 | ドライラン監視ボット、読み取り専用 MCP | 実装済み・常駐中 |
 | それ以降 | 少額実弾 | 未着手 |
 
 メインネットへのデプロイと実弾送金は **HOLD** です。判定条件は [memo](docs/memo.md) にあります。
@@ -116,7 +116,7 @@ claude mcp add --transport http onchain http://127.0.0.1:8787/mcp
 
 MCP の `get_daily_summary` は、JST 日・プロトコル・借り手ごとに試行利益の最大値を集計します。`simulated_profit_on_liquidated_opportunities_usd` は実際の清算イベントに結び付いた機会の試行利益です。`profitable_never_liquidated_borrowers` と `profitable_never_liquidated_usd` は、その日の機会に対応する清算が観測されなかった黒字の借り手数と試行利益です。照合または再現試行が 8 回失敗したイベントは `Unresolved` になります。
 
-`get_bot_health` と `bot report` は清算ログの観測ヘッドからの遅れ、`Pending` の件数と最古のイベントの経過時間、UTC 月初からのアーカイブ RPC 呼び出し数を表示します。アーカイブ RPC の上限は UTC 日あたり 20,000 回、UTC 月あたり 220,000 回です。
+`get_bot_health` と `bot report` は清算ログの観測ヘッドからの遅れ、`Pending` の件数と最古のイベントの経過時間、UTC 月初からのアーカイブ RPC 呼び出し数を表示します。アーカイブ RPC の上限は UTC 日あたり 20,000 回、UTC 月あたり 220,000 回です。`bot backfill` もこの日次・月次上限を共有します。
 
 ### 実際の清算イベントの分類
 
