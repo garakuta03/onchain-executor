@@ -8,7 +8,7 @@
 
 **Architecture:** `bot/` の Rust crate 1 つに、バイナリ `bot`(`doctor` / `backfill` / `run` / `mcp`)を置く。判定・分類は RPC を使わない純粋な関数にし、チェーンとのやり取りは `rpc.rs` に集める。`run` が SQLite に書き、`mcp` は読み取り専用で開く。
 
-**Tech Stack:** Rust 1.100.1、`alloy` 2.8、`tokio` 1.54、`rusqlite` 0.44(bundled)、`rmcp` 3.14、`serde` / `serde_json`、`anyhow`、`clap` 4.6、`flate2`
+**Tech Stack:** Rust 1.100.1、`alloy` 2.8、`tokio` 1.54、`rusqlite` 0.44(bundled)、`rmcp` 3.14(Streamable HTTP サーバー)、`axum`、`serde` / `serde_json`、`anyhow`、`clap` 4.6、`flate2`
 
 **Spec:** [設計書](../specs/2026-12-15-phase2-dryrun-bot-design.md)
 
@@ -20,6 +20,7 @@
 - すべてのアクションを JSONL で残す。項目は `ts, actor, action, input, ok, error`。日ごとに分け、前日分は gzip。
 - `state/`(DB とログ)は Git に入れない。
 - 費用は 0 円。有料の機能が必要になったら止めて相談する。
+- MCP は `127.0.0.1` だけで待ち受ける。待ち受けアドレスは設定で変えられないようにする(変えられるのはポートだけ。既定 8787)。
 - 監視は公開 RPC、過去ブロックの照合と一覧の作成は NodeReal。
 - コミットメッセージは日本語(接頭辞はそのまま)。末尾の署名行は実行時の指示に従う。
 
@@ -69,6 +70,7 @@ bot/src/stats.rs       集計
 bot/src/mcp.rs         MCP
 bot/tests/replay.rs    NodeReal を使う再生テスト(#[ignore])
 deploy/onchain-bot.service
+deploy/onchain-mcp.service
 ```
 
 ---
@@ -426,6 +428,7 @@ async fn pending_is_resolved_on_next_run_without_duplicates() {}
   - `stats::daily(&Store, from, to) -> Vec<DailyRow>`(日 × プロトコル: 機会数、清算されなかった機会数、分類ごとの件数、想定利益、清算イベント数・借り手数・取引数)
   - `stats::recent(&Store, limit) -> Vec<OpportunityRow>`
   - `stats::misses(&Store, from, to) -> MissSummary`(理由別の件数、後追いの想定利益、遅延の中央値と 95%)
+  - `mcp::bind_addr(port: u16) -> SocketAddr`(アドレスは常に `127.0.0.1`)、`mcp::serve(store_path, port) -> Result<()>`(パスは `/mcp`)
   - MCP ツール: `get_bot_health`, `get_daily_summary`, `list_recent_opportunities`, `get_miss_summary`
 
 日付は JST。
@@ -436,23 +439,26 @@ async fn pending_is_resolved_on_next_run_without_duplicates() {}
 #[test] fn gap_ratio_counts_downtime() { /* 1 時間中 6 分の欠落 → 0.1 */ }
 #[test] fn live_and_after_the_fact_profit_are_separate() {}
 #[test] fn empty_db_returns_zeros_not_errors() {}
+#[test] fn mcp_binds_loopback_only() { assert_eq!(bind_addr(8787).to_string(), "127.0.0.1:8787"); }
 #[tokio::test]
 async fn mcp_lists_exactly_four_tools_and_cannot_write() {}
+#[tokio::test]
+async fn mcp_rejects_foreign_host_or_origin() { /* Host や Origin が localhost 以外なら 403(DNS リバインディング対策) */ }
 ```
 
-- [ ] **Step 2〜4:** 失敗確認 → 実装(`rmcp` の stdio)→ `cargo test` が通る。
-- [ ] **Step 5:** `npx @modelcontextprotocol/inspector` を使わず、`bot mcp` に `initialize` と `tools/list` の JSON を標準入力で渡し、4 ツールが返ることを確認する。
+- [ ] **Step 2〜4:** 失敗確認 → 実装(`rmcp` の Streamable HTTP)→ `cargo test` が通る。
+- [ ] **Step 5:** `bot mcp` を起動し、`curl` で `http://127.0.0.1:8787/mcp` に `initialize` と `tools/list` を送って 4 ツールが返ることを確認する。`ss -ltn` で待ち受けが `127.0.0.1:8787` だけであることを確かめる。
 - [ ] **Step 6:** コミット `feat: 集計と読み取り専用 MCP を追加`
 
 ### Task 10: 常駐と手順書
 
 **Files:**
-- Create: `deploy/onchain-bot.service`
+- Create: `deploy/onchain-bot.service`, `deploy/onchain-mcp.service`
 - Modify: `README.md`
 
-- [ ] **Step 1:** ユーザーサービスを書く。`WorkingDirectory` はリポジトリ、`ExecStart=%h/Projects/onchain-executor/bot/target/release/bot run`、`EnvironmentFile=%h/Projects/onchain-executor/.env`、`Restart=always`、`RestartSec=5`、`UMask=0077`。
-- [ ] **Step 2:** `systemctl --user enable --now onchain-bot` で起動する。ログアウト後も動くように `loginctl enable-linger` が必要。権限が足りなければ、利用者に実行してもらうコマンドを報告する。
+- [ ] **Step 1:** ユーザーサービスを書く。`WorkingDirectory` はリポジトリ、`ExecStart=%h/Projects/onchain-executor/bot/target/release/bot run`、`EnvironmentFile=%h/Projects/onchain-executor/.env`、`Restart=always`、`RestartSec=5`、`UMask=0077`。`onchain-mcp.service` は `ExecStart=… bot mcp` で同じ設定(`EnvironmentFile` は付けない。MCP は RPC のキーを必要としない)。
+- [ ] **Step 2:** `systemctl --user enable --now onchain-bot onchain-mcp` で起動する。ログアウト後も動くように `loginctl enable-linger` が必要。権限が足りなければ、利用者に実行してもらうコマンドを報告する。
 - [ ] **Step 3:** `systemctl --user restart onchain-bot` のあと、`get_bot_health` で稼働中になり、欠落区間が 1 件記録されることを確認する。
-- [ ] **Step 4:** README に、準備(`forge build`、`doctor`、`backfill`)、常駐、手元の端末から SSH 経由で MCP を使う設定例(`command: ssh`、`args: ["<host>", "cd ~/Projects/onchain-executor && ./bot/target/release/bot mcp"]`)、状態の表を書く。ホスト名や IP は書かない。
+- [ ] **Step 4:** README に、準備(`forge build`、`doctor`、`backfill`)、常駐、手元の端末から MCP を使う手順(`ssh -N -L 8787:127.0.0.1:8787 <host>` のあと `claude mcp add --transport http onchain http://127.0.0.1:8787/mcp`)、状態の表を書く。ホスト名や IP は書かない。
 - [ ] **Step 5:** `cargo test`、`cargo clippy --all-targets -- -D warnings`、`forge test --match-path 'verification/test/unit/*'` がすべて通ることを確認する。
 - [ ] **Step 6:** コミット `docs: ボットの常駐設定と実行手順を追加`
