@@ -4,7 +4,7 @@ mod tests;
 use crate::log::{redact, sanitize};
 use alloy::primitives::{Address, B256, U256};
 use anyhow::Result;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::Value;
 use std::path::Path;
 
@@ -91,9 +91,35 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let path = path.as_ref();
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.execute_batch(SCHEMA)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let legacy_timings: bool = tx.query_row(
+            "SELECT count(*) > 0 AND count(*) FILTER (WHERE name = 'recorded_ms') = 0
+             FROM pragma_table_info('block_timings')",
+            [],
+            |row| row.get(0),
+        )?;
+        if legacy_timings {
+            tx.execute_batch("ALTER TABLE block_timings RENAME TO legacy_block_timings;")?;
+        }
+        tx.execute_batch(SCHEMA)?;
+        if legacy_timings {
+            // The original recording times are unknown. Keep them at the epoch.
+            tx.execute_batch(
+                "INSERT INTO block_timings (block, recv_delay_ms, judge_ms, trial_ms, recorded_ms)
+                 SELECT block, recv_delay_ms, judge_ms, trial_ms, 0 FROM legacy_block_timings;
+                 DROP TABLE legacy_block_timings;",
+            )?;
+        }
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -165,6 +191,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn close_all_opportunities(&self, block: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE opportunities SET closed_block = ?1 WHERE closed_block IS NULL",
+            [i64::try_from(block)?],
+        )?;
+        Ok(())
+    }
+
     pub fn opportunity_count(&self) -> Result<u64> {
         Ok(self
             .conn
@@ -208,7 +242,7 @@ impl Store {
         reason: &str,
         facts: Value,
     ) -> Result<()> {
-        self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE actual_liquidations SET class = ?3, reason = ?4, facts = ?5
              WHERE tx_hash = ?1 AND log_index = ?2",
             params![
@@ -219,6 +253,12 @@ impl Store {
                 sanitize(facts, &[]).to_string()
             ],
         )?;
+        anyhow::ensure!(
+            updated == 1,
+            "expected one liquidation for {}:{}, updated {updated}",
+            key.0,
+            key.1
+        );
         Ok(())
     }
 
@@ -229,7 +269,7 @@ impl Store {
         net_usd: Option<f64>,
         detail: Value,
     ) -> Result<()> {
-        self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE actual_liquidations SET estimate_net_usd = ?3, estimate_detail = ?4
              WHERE tx_hash = ?1 AND log_index = ?2",
             params![
@@ -239,6 +279,12 @@ impl Store {
                 sanitize(detail, &[]).to_string()
             ],
         )?;
+        anyhow::ensure!(
+            updated == 1,
+            "expected one liquidation for {}:{}, updated {updated}",
+            key.0,
+            key.1
+        );
         Ok(())
     }
 
@@ -405,7 +451,6 @@ fn read_actual(row: &Row<'_>) -> Result<ActualLiquidation> {
 }
 
 const SCHEMA: &str = "
-BEGIN;
 CREATE TABLE IF NOT EXISTS trials (
     protocol TEXT NOT NULL, borrower BLOB NOT NULL, state_block INTEGER NOT NULL,
     head_received_ms INTEGER NOT NULL, started_ms INTEGER NOT NULL, finished_ms INTEGER NOT NULL,
@@ -443,11 +488,11 @@ CREATE TABLE IF NOT EXISTS rtt (
 );
 CREATE TABLE IF NOT EXISTS block_timings (
     block INTEGER NOT NULL, recv_delay_ms INTEGER NOT NULL, judge_ms INTEGER NOT NULL,
-    trial_ms INTEGER NOT NULL
+    trial_ms INTEGER NOT NULL,
+    recorded_ms INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000 AS INTEGER))
 );
 CREATE TABLE IF NOT EXISTS borrowers (
     protocol TEXT NOT NULL, borrower BLOB NOT NULL, PRIMARY KEY (protocol, borrower)
 );
 CREATE TABLE IF NOT EXISTS cursors (name TEXT PRIMARY KEY NOT NULL, block INTEGER NOT NULL);
-COMMIT;
 ";
