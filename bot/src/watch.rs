@@ -397,6 +397,12 @@ impl Schedule {
     }
 }
 
+fn record_watch_tier(store: &Store, key: Key, block: u64, tier: Tier) -> Result<()> {
+    // Any observed departure from the far tier ends its recorded interval.
+    let reason = if tier == Tier::Far { "far_tier" } else { "near_tier" };
+    store.record_watch_reason(key.0, key.1, block, reason)
+}
+
 async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) -> Result<()> {
     let db = db.to_owned();
     let mut initial = tokio::task::spawn_blocking(move || {
@@ -469,12 +475,17 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
                         || screen.health >= 1.0
                     {
                         store.close_opportunity(key.0, key.1, block)?;
-                        runtime.trials.recovered(key);
+                        trials::record_drop(store, runtime.trials.recovered(key))?;
+                    }
+                    let tier = judge::tier(screen.health, screen.debt_usd);
+                    if state.watch.get(&key).is_none_or(|entry| entry.tier != tier) {
+                        record_watch_tier(store, key, block, tier)?;
                     }
                     state.record(key, at, block, screen);
                 }
                 Err(_) => {
                     failures += 1;
+                    store.record_watch_reason(key.0, key.1, block, "rpc_error")?;
                     state.schedule_far(key, at + 5_000);
                 }
             }
@@ -930,7 +941,7 @@ impl Runtime {
     fn candidate(&self, key: Key, screen: &Screen, head: &Head) -> Result<Option<Job>> {
         if screen.debt_usd < 500.0 || screen.health >= 1.0 {
             self.store.close_opportunity(key.0, key.1, head.number)?;
-            self.trials.recovered(key);
+            trials::record_drop(&self.store, self.trials.recovered(key))?;
             return Ok(None);
         }
         self.store
@@ -1012,6 +1023,7 @@ impl Runtime {
                 }) => venus_reading(liquidity, shortfall, debt, assets),
                 Err((_, error)) => {
                     stats.failed += 1;
+                    self.store.record_watch_reason(key.0, key.1, block, "rpc_error")?;
                     self.failed_read(key, block, &error);
                     continue;
                 }
@@ -1022,6 +1034,10 @@ impl Runtime {
             if !dirty {
                 let mut state = self.schedule.borrow_mut();
                 if key.0 == Protocol::Aave {
+                    let tier = judge::tier(screen.health, screen.debt_usd);
+                    if tier != Tier::Near {
+                        record_watch_tier(&self.store, key, block, tier)?;
+                    }
                     state.record(key, now_ms(), block, screen);
                 } else if screen.health >= 1.10
                     || state
@@ -1072,7 +1088,8 @@ async fn process(runtime: &Runtime, mut latest: watch::Receiver<Latest>) -> Resu
             .store
             .record_block_timing_signed(head.number, recv_delay_ms, judge_ms, trial_ms)?;
         let trial_candidates = jobs.len();
-        let (trial_offered, trial_pending, trial_running) = runtime.trials.submit(jobs);
+        let ((trial_offered, trial_pending, trial_running), dropped) = runtime.trials.submit(jobs);
+        trials::record_drop(&runtime.store, dropped)?;
         let newer_received = latest
             .borrow()
             .as_ref()
@@ -1702,7 +1719,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(closed, 12);
+        assert_eq!(closed, 10);
         drop(conn);
         drop(runtime);
         std::fs::remove_dir_all(&dir).unwrap();

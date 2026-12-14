@@ -76,6 +76,7 @@ pub struct ActualLiquidation {
     pub block: u64,
     pub tx_index: u64,
     pub block_time_ms: u64,
+    /// Zero when the event has no observed live receipt time.
     pub received_ms: u64,
     pub borrower: Address,
     pub liquidator: Address,
@@ -111,11 +112,19 @@ impl Store {
             tx.execute_batch("ALTER TABLE block_timings RENAME TO legacy_block_timings;")?;
         }
         tx.execute_batch(SCHEMA)?;
+        let review_migration: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('actual_liquidations')
+             WHERE name = 'match_attempts')",
+            [],
+            |row| row.get(0),
+        )?;
         for (column, kind) in [
             ("live_net_usd", "REAL"),
             ("same_pair", "INTEGER"),
             ("received_class", "TEXT"),
             ("winner_net_usd", "REAL"),
+            ("match_attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("match_retry_ms", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let present: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('actual_liquidations') WHERE name = ?1)",
@@ -134,6 +143,30 @@ impl Store {
                 "INSERT INTO block_timings (block, recv_delay_ms, judge_ms, trial_ms, recorded_ms)
                  SELECT block, recv_delay_ms, judge_ms, trial_ms, 0 FROM legacy_block_timings;
                  DROP TABLE legacy_block_timings;",
+            )?;
+        }
+        if review_migration {
+            tx.execute_batch(
+                "UPDATE opportunities SET closed_block = last_block + 1
+             WHERE closed_block > last_block + 1 AND EXISTS (
+                 SELECT 1 FROM gaps WHERE reason = 'warmup' AND from_block = closed_block
+             );
+             UPDATE actual_liquidations SET received_ms = 0, received_class = NULL
+             WHERE received_ms != 0 AND EXISTS (
+                 SELECT 1 FROM gaps WHERE reason IN ('downtime', 'restart')
+                 AND actual_liquidations.block BETWEEN from_block AND to_block
+             );
+             UPDATE actual_liquidations AS a
+             SET class = 'Pending', reason = NULL, facts = NULL, live_net_usd = NULL,
+                 winner_net_usd = NULL, received_class = NULL, same_pair = NULL
+             WHERE class IN ('InTime', 'Unprofitable')
+               AND json_extract(facts, '$.selected_state_block') IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM opportunities AS o
+                   WHERE o.protocol = a.protocol AND o.borrower = a.borrower
+                     AND o.first_block < a.block AND (o.closed_block IS NULL OR o.closed_block >= a.block)
+                     AND o.first_block <= json_extract(a.facts, '$.selected_state_block')
+               );",
             )?;
         }
         tx.commit()?;
@@ -193,16 +226,50 @@ impl Store {
         borrower: Address,
         block: u64,
     ) -> Result<Vec<TrialRecord>> {
+        self.trials_in_range(protocol, borrower, 0, block)
+    }
+
+    pub(crate) fn opportunity_trials(
+        &self,
+        protocol: Protocol,
+        borrower: Address,
+        block: u64,
+    ) -> Result<Vec<TrialRecord>> {
+        let first: Option<i64> = self.conn.query_row(
+            "SELECT max(first_block) FROM opportunities
+             WHERE protocol = ?1 AND borrower = ?2 AND first_block < ?3
+               AND (closed_block IS NULL OR closed_block >= ?3)",
+            params![
+                protocol.as_str(),
+                borrower.as_slice(),
+                i64::try_from(block)?
+            ],
+            |row| row.get(0),
+        )?;
+        match first {
+            Some(first) => self.trials_in_range(protocol, borrower, first.try_into()?, block),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn trials_in_range(
+        &self,
+        protocol: Protocol,
+        borrower: Address,
+        from: u64,
+        block: u64,
+    ) -> Result<Vec<TrialRecord>> {
         let mut statement = self.conn.prepare(
             "SELECT state_block, head_received_ms, started_ms, finished_ms,
                     debt, collateral, repay, profit, profit_usd, gas_used, gas_estimated,
                     gas_price, net_usd, error FROM trials
-             WHERE protocol = ?1 AND borrower = ?2 AND state_block < ?3 ORDER BY state_block, rowid",
+             WHERE protocol = ?1 AND borrower = ?2 AND state_block < ?3 AND state_block >= ?4 ORDER BY state_block, rowid",
         )?;
         let mut rows = statement.query(params![
             protocol.as_str(),
             borrower.as_slice(),
-            i64::try_from(block)?
+            i64::try_from(block)?,
+            i64::try_from(from)?
         ])?;
         let mut records = Vec::new();
         while let Some(row) = rows.next()? {
@@ -249,9 +316,9 @@ impl Store {
             .query_row(
                 "SELECT reason FROM gaps
              WHERE (from_block <= ?1 AND to_block >= ?1 AND reason = 'downtime')
-                OR (reason != 'downtime' AND
-                    ((from_block <= ?2 AND to_block >= ?2) OR (from_ms <= ?3 AND to_ms >= ?3)))
-             ORDER BY (reason = 'downtime') DESC LIMIT 1",
+                OR (reason != 'downtime' AND from_block <= ?2 AND to_block >= ?2)
+                OR (reason NOT IN ('downtime', 'restart') AND from_ms <= ?3 AND to_ms >= ?3)
+             ORDER BY (reason = 'downtime') DESC, (reason = 'restart') DESC LIMIT 1",
                 params![
                     i64::try_from(actual.block)?,
                     i64::try_from(actual.block.saturating_sub(1))?,
@@ -260,6 +327,30 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
+        if matches!(reason.as_deref(), Some("downtime" | "restart")) {
+            return Ok(Some("downtime".to_owned()));
+        }
+        let previous = i64::try_from(actual.block.saturating_sub(1))?;
+        let watch_reason: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT reason FROM watch_miss
+             WHERE protocol = ?1 AND borrower = ?2 AND state_block <= ?3
+               AND (reason IN ('far_tier', 'near_tier') OR state_block = ?3)
+             ORDER BY state_block DESC,
+               CASE reason WHEN 'dropped_trial_job' THEN 0 WHEN 'rpc_error' THEN 1
+                    ELSE 2 END, rowid DESC LIMIT 1",
+                params![
+                    actual.protocol.as_str(),
+                    actual.borrower.as_slice(),
+                    previous
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(watch_reason) = watch_reason.filter(|reason| reason != "near_tier") {
+            return Ok(Some(watch_reason));
+        }
         if reason.is_some() {
             return Ok(reason);
         }
@@ -271,10 +362,60 @@ impl Store {
         Ok((!known).then(|| "borrower not listed".to_owned()))
     }
 
+    pub(crate) fn record_watch_reason(
+        &self,
+        protocol: Protocol,
+        borrower: Address,
+        block: u64,
+        reason: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO watch_miss (protocol, borrower, state_block, reason)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                protocol.as_str(),
+                borrower.as_slice(),
+                i64::try_from(block)?,
+                reason
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Return live and replay totals for the half-open UTC millisecond range.
+    pub fn expected_profit(
+        &self,
+        protocol: Protocol,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<(f64, f64)> {
+        Ok(self.conn.query_row(
+            "SELECT
+                coalesce((SELECT sum(best) FROM (
+                    SELECT max(net_usd) AS best FROM trials
+                    WHERE protocol = ?1 AND head_received_ms >= ?2 AND head_received_ms < ?3
+                      AND net_usd > 0 AND error IS NULL GROUP BY borrower, state_block
+                )), 0.0),
+                coalesce((SELECT sum(best) FROM (
+                    SELECT max(estimate_net_usd) AS best FROM actual_liquidations
+                    WHERE protocol = ?1 AND block_time_ms >= ?2 AND block_time_ms < ?3
+                      AND estimate_net_usd > 0
+                    GROUP BY borrower, coalesce(json_extract(estimate_detail, '$.state_block'),
+                        CASE WHEN class = 'MidBlock' THEN block ELSE block - 1 END)
+                )), 0.0)",
+            params![
+                protocol.as_str(),
+                i64::try_from(from_ms)?,
+                i64::try_from(to_ms)?
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     pub(crate) fn set_live_estimate(
         &self,
         key: (B256, u64),
-        received_class: Class,
+        received_class: Option<Class>,
         same_pair: Option<bool>,
         live_net_usd: Option<f64>,
         winner_net_usd: Option<f64>,
@@ -285,7 +426,7 @@ impl Store {
             params![
                 key.0.as_slice(),
                 i64::try_from(key.1)?,
-                received_class.as_str(),
+                received_class.map(Class::as_str),
                 same_pair,
                 live_net_usd,
                 winner_net_usd
@@ -353,7 +494,8 @@ impl Store {
 
     pub fn close_all_opportunities(&self, block: u64) -> Result<()> {
         self.conn.execute(
-            "UPDATE opportunities SET closed_block = ?1 WHERE closed_block IS NULL",
+            "UPDATE opportunities SET closed_block = last_block + 1
+             WHERE closed_block IS NULL AND last_block <= ?1",
             [i64::try_from(block)?],
         )?;
         Ok(())
@@ -403,7 +545,8 @@ impl Store {
         facts: Value,
     ) -> Result<()> {
         let updated = self.conn.execute(
-            "UPDATE actual_liquidations SET class = ?3, reason = ?4, facts = ?5
+            "UPDATE actual_liquidations SET class = ?3, reason = ?4, facts = ?5,
+                match_attempts = 0, match_retry_ms = 0
              WHERE tx_hash = ?1 AND log_index = ?2",
             params![
                 key.0.as_slice(),
@@ -448,6 +591,53 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn ready_matches(
+        &self,
+        now: u64,
+        active_block: u64,
+    ) -> Result<Vec<(ActualLiquidation, Class, u32)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT protocol, tx_hash, log_index, block, tx_index, block_time_ms, received_ms,
+                    borrower, liquidator, debt, collateral, repay, gas_price, class, match_attempts
+             FROM actual_liquidations
+             WHERE match_retry_ms <= ?1 AND
+                 ((class = 'Pending' AND (?2 = 0 OR block <= ?2)) OR
+                  (class IN ('MidBlock', 'Missed', 'Late') AND estimate_detail IS NULL))
+             ORDER BY (match_attempts > 0), (class <> 'Pending'), block DESC, tx_index, log_index
+             LIMIT 64",
+        )?;
+        let mut rows =
+            statement.query(params![i64::try_from(now)?, i64::try_from(active_block)?])?;
+        let mut work = Vec::new();
+        while let Some(row) = rows.next()? {
+            let class = match row.get_ref(13)?.as_str()? {
+                "Pending" => Class::Pending,
+                "MidBlock" => Class::MidBlock,
+                "Missed" => Class::Missed,
+                "Late" => Class::Late,
+                _ => unreachable!("filtered matcher classes"),
+            };
+            work.push((read_actual(row)?, class, row.get(14)?));
+        }
+        Ok(work)
+    }
+
+    pub(crate) fn defer_match(&self, key: (B256, u64), retry_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE actual_liquidations SET match_attempts = match_attempts + 1, match_retry_ms = ?3
+             WHERE tx_hash = ?1 AND log_index = ?2",
+            params![key.0.as_slice(), i64::try_from(key.1)?, i64::try_from(retry_ms)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn matcher_archive_exhausted(&self, day: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rpc_usage WHERE day = ?1 AND method = 'matcher_archive' AND count >= 20000)",
+            [day], |row| row.get(0),
+        )?)
+    }
+
     pub fn pending_actuals(&self) -> Result<Vec<ActualLiquidation>> {
         let mut statement = self.conn.prepare(
             "SELECT protocol, tx_hash, log_index, block, tx_index, block_time_ms, received_ms,
@@ -484,12 +674,23 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn extend_warmup(&self, started: u64, first: u64, block: u64, at: u64) -> Result<()> {
+    pub(crate) fn extend_warmup(
+        &self,
+        started: u64,
+        first: u64,
+        block: u64,
+        at: u64,
+    ) -> Result<()> {
         self.conn.execute(
             "UPDATE gaps SET to_ms = max(to_ms, ?3), to_block = max(to_block, ?4)
              WHERE rowid = (SELECT max(rowid) FROM gaps
                  WHERE reason = 'warmup' AND from_ms = ?1 AND from_block = ?2)",
-            params![i64::try_from(started)?, i64::try_from(first)?, i64::try_from(at)?, i64::try_from(block)?],
+            params![
+                i64::try_from(started)?,
+                i64::try_from(first)?,
+                i64::try_from(at)?,
+                i64::try_from(block)?
+            ],
         )?;
         Ok(())
     }
@@ -543,10 +744,14 @@ impl Store {
     }
 
     pub(crate) fn last_block_timing(&self) -> Result<Option<(u64, u64)>> {
-        let row = self.conn.query_row(
-            "SELECT block, recorded_ms FROM block_timings ORDER BY rowid DESC LIMIT 1",
-            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        ).optional()?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT block, recorded_ms FROM block_timings ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
         match row {
             Some((block, recorded)) => Ok(Some((block.try_into()?, recorded.try_into()?))),
             None => Ok(None),
@@ -693,6 +898,10 @@ CREATE TABLE IF NOT EXISTS block_timings (
 );
 CREATE TABLE IF NOT EXISTS borrowers (
     protocol TEXT NOT NULL, borrower BLOB NOT NULL, PRIMARY KEY (protocol, borrower)
+);
+CREATE TABLE IF NOT EXISTS watch_miss (
+    protocol TEXT NOT NULL, borrower BLOB NOT NULL, state_block INTEGER NOT NULL, reason TEXT NOT NULL,
+    PRIMARY KEY (protocol, borrower, state_block, reason)
 );
 CREATE TABLE IF NOT EXISTS cursors (name TEXT PRIMARY KEY NOT NULL, block INTEGER NOT NULL);
 ";

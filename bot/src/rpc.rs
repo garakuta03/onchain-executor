@@ -248,8 +248,12 @@ impl Rpc {
             );
             let allowed = budget.lock().unwrap().reserve_matcher_archive_call(&day, 20_000);
             if !matches!(allowed, Ok(true)) {
-                self.matcher_budget_denials.fetch_add(1, Ordering::Relaxed);
-                let error = if allowed.is_ok() { "daily archive budget exhausted" } else { "archive budget unavailable" };
+                let error = if allowed.is_ok() {
+                    self.matcher_budget_denials.fetch_add(1, Ordering::Relaxed);
+                    "daily archive budget exhausted"
+                } else {
+                    "archive budget unavailable"
+                };
                 return (Err(RpcError::Other(error.into())), Duration::ZERO);
             }
         }

@@ -187,11 +187,23 @@ fn close_all_opportunities_ends_open_rows_across_protocols() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(closed, vec![Some(11), Some(12), Some(12)]);
+    assert_eq!(closed, vec![Some(11), Some(11), Some(11)]);
 
     trial.state_block = 14;
     store.open_or_extend_opportunity(&trial).unwrap();
     assert_eq!(store.opportunity_count().unwrap(), 4);
+    store.close_all_opportunities(14).unwrap();
+    assert_eq!(
+        store
+            .conn
+            .query_row(
+                "SELECT closed_block FROM opportunities WHERE first_block = 14",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        15
+    );
 }
 
 #[test]
@@ -280,4 +292,177 @@ fn reopening_legacy_block_timings_preserves_samples() {
         assert_eq!(sample, (12, 30, 4, 6, 0));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn matcher_only_uses_trials_from_the_opportunity_covering_the_previous_block() {
+    let store = Store::open(":memory:").unwrap();
+    let mut rec = trial();
+    rec.state_block = 10;
+    store.open_or_extend_opportunity(&rec).unwrap();
+    store.insert_trial(&rec).unwrap();
+    store
+        .close_opportunity(rec.protocol, rec.borrower, 11)
+        .unwrap();
+    assert_eq!(
+        store
+            .opportunity_trials(rec.protocol, rec.borrower, 11)
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&rec)
+    );
+    store
+        .record_eligible(rec.protocol, rec.borrower, 20, 0)
+        .unwrap();
+    assert!(
+        store
+            .opportunity_trials(rec.protocol, rec.borrower, 21)
+            .unwrap()
+            .is_empty()
+    );
+    rec.state_block = 20;
+    store.insert_trial(&rec).unwrap();
+    store.close_all_opportunities(30).unwrap();
+    assert_eq!(
+        store
+            .opportunity_trials(rec.protocol, rec.borrower, 21)
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&rec)
+    );
+    assert!(
+        store
+            .opportunity_trials(rec.protocol, rec.borrower, 30)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn expected_profit_counts_one_positive_estimate_per_borrower_and_state_block() {
+    let store = Store::open(":memory:").unwrap();
+    let mut rec = trial();
+    for net in [2.0, 3.0, -7.0] {
+        rec.net_usd = Some(net);
+        store.insert_trial(&rec).unwrap();
+    }
+    rec.state_block += 1;
+    rec.net_usd = Some(-9.0);
+    store.insert_trial(&rec).unwrap();
+    for (index, net) in [(0, 5.0), (1, 7.0), (2, -20.0)] {
+        let mut a = actual();
+        a.protocol = rec.protocol;
+        a.log_index = index;
+        store.insert_actual(&a).unwrap();
+        store
+            .set_estimate(
+                (a.tx_hash, index),
+                Some(net),
+                serde_json::json!({"state_block": 10}),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .expected_profit(rec.protocol, 0, i64::MAX as u64)
+            .unwrap(),
+        (3.0, 7.0)
+    );
+}
+
+#[test]
+fn watcher_miss_reasons_prefer_specific_failures_to_tier_and_gaps() {
+    let store = Store::open(":memory:").unwrap();
+    let a = actual();
+    let block = a.block - 1;
+    store
+        .record_watch_reason(a.protocol, a.borrower, block - 1, "far_tier")
+        .unwrap();
+    assert_eq!(store.miss_reason(&a).unwrap().as_deref(), Some("far_tier"));
+    store
+        .record_watch_reason(a.protocol, a.borrower, block, "rpc_error")
+        .unwrap();
+    assert_eq!(store.miss_reason(&a).unwrap().as_deref(), Some("rpc_error"));
+    store
+        .record_watch_reason(a.protocol, a.borrower, block, "dropped_trial_job")
+        .unwrap();
+    assert_eq!(
+        store.miss_reason(&a).unwrap().as_deref(),
+        Some("dropped_trial_job")
+    );
+    store
+        .record_gap(0, 0, a.block, a.block, "downtime")
+        .unwrap();
+    assert_eq!(store.miss_reason(&a).unwrap().as_deref(), Some("downtime"));
+}
+
+#[test]
+fn fresh_match_work_precedes_retries_and_classification_survives_estimate_retry() {
+    let store = Store::open(":memory:").unwrap();
+    let a = actual();
+    let mut b = a.clone();
+    b.log_index += 1;
+    store.insert_actual(&a).unwrap();
+    store.insert_actual(&b).unwrap();
+    let key = (a.tx_hash, a.log_index);
+    store.defer_match(key, 10).unwrap();
+    let ready = store.ready_matches(10, 0).unwrap();
+    assert_eq!(
+        ready
+            .iter()
+            .map(|(row, _, _)| row.log_index)
+            .collect::<Vec<_>>(),
+        [b.log_index, a.log_index]
+    );
+    assert_eq!(store.ready_matches(9, 0).unwrap().len(), 1);
+    store
+        .set_class(
+            key,
+            Class::MidBlock,
+            "previous block healthy",
+            serde_json::json!({"eligible_at_prev": false}),
+        )
+        .unwrap();
+    assert_eq!(store.pending_actuals().unwrap(), [b]);
+    store.defer_match(key, 20).unwrap();
+    assert_eq!(store.ready_matches(20, 0).unwrap()[1].1, Class::MidBlock);
+    store
+        .set_estimate(key, Some(2.0), serde_json::json!({"state_block": a.block}))
+        .unwrap();
+    assert_eq!(store.ready_matches(20, 0).unwrap().len(), 1);
+}
+
+#[test]
+fn matcher_migration_requeues_classification_using_a_closed_opportunity() {
+    let dir = std::env::temp_dir().join(format!("task8-matcher-migration-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("bot.sqlite");
+    let a = actual();
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let store = Store { conn };
+        store.insert_actual(&a).unwrap();
+        store
+            .record_eligible(a.protocol, a.borrower, 7, 100)
+            .unwrap();
+        store.close_opportunity(a.protocol, a.borrower, 9).unwrap();
+        store
+            .record_eligible(a.protocol, a.borrower, 11, 200)
+            .unwrap();
+        store
+            .record_gap(100, 200, a.block, a.block, "downtime")
+            .unwrap();
+        store.conn.execute(
+            "UPDATE actual_liquidations SET class = 'InTime', facts = '{\"selected_state_block\":7}'",
+            [],
+        ).unwrap();
+    }
+    {
+        let store = Store::open(&db).unwrap();
+        let pending = store.pending_actuals().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].received_ms, 0);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

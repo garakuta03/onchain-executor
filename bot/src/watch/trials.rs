@@ -77,6 +77,7 @@ struct Queue {
     policies: HashMap<Key, Policy>,
     retired: HashSet<Key>,
     judging: u64,
+    dropped: Vec<Job>,
 }
 
 impl Queue {
@@ -105,12 +106,29 @@ impl Queue {
                 .min_by(|a, b| self.priority(a, b))
                 .unwrap();
             if self.priority(&job, &worst).is_le() {
+                self.dropped.push(job);
                 return false;
             }
             self.pending.remove(&worst.key);
+            self.dropped.push(worst);
         }
-        self.pending.insert(job.key, job);
+        if let Some(previous) = self.pending.insert(job.key, job)
+            && previous.block != job.block
+        {
+            self.dropped.push(previous);
+        }
         true
+    }
+
+    fn expire(&mut self, now: u64) {
+        self.pending.retain(|_, job| {
+            if now.saturating_sub(job.received) >= 2_000 {
+                self.dropped.push(*job);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn take(&mut self) -> Option<(Job, Option<Fingerprint>)> {
@@ -201,7 +219,7 @@ impl Trials {
         self.update(|queue| queue.judging = block);
     }
 
-    pub fn submit(&self, jobs: Vec<Job>) -> (usize, usize, usize) {
+    pub fn submit(&self, jobs: Vec<Job>) -> ((usize, usize, usize), Vec<Job>) {
         let now = now_ms();
         let stats = self.update(|queue| {
             let mut offered = 0;
@@ -209,21 +227,32 @@ impl Trials {
                 offered += usize::from(queue.offer(job, now));
             }
             queue.judging = 0;
-            (offered, queue.pending.len(), queue.running.len())
+            (
+                (offered, queue.pending.len(), queue.running.len()),
+                std::mem::take(&mut queue.dropped),
+            )
         });
         self.changed.notify_one();
         stats
     }
 
-    pub fn recovered(&self, key: Key) {
+    pub fn recovered(&self, key: Key) -> Option<Job> {
         self.update(|queue| {
-            queue.pending.remove(&key);
+            let dropped = queue.pending.remove(&key);
             queue.policies.remove(&key);
             if queue.running.contains_key(&key) {
                 queue.retired.insert(key);
             }
-        });
+            dropped
+        })
     }
+}
+
+pub(super) fn record_drop(store: &Store, jobs: impl IntoIterator<Item = Job>) -> Result<()> {
+    for job in jobs {
+        store.record_watch_reason(job.key.0, job.key.1, job.block, "dropped_trial_job")?;
+    }
+    Ok(())
 }
 
 enum Outcome {
@@ -352,19 +381,19 @@ pub(super) async fn run(
     let mut caches: Vec<_> = (0..CONCURRENCY).map(|_| TrialCache::default()).collect();
     loop {
         while !caches.is_empty() {
-            let Some((job, cached)) = trials.update(|queue| {
-                let now = now_ms();
-                queue
-                    .pending
-                    .retain(|_, job| now.saturating_sub(job.received) < 2_000);
-                queue.take()
-            }) else {
-                break;
-            };
+            let (next, dropped) = trials.update(|queue| {
+                queue.expire(now_ms());
+                (queue.take(), std::mem::take(&mut queue.dropped))
+            });
+            record_drop(&store, dropped)?;
+            let Some((job, cached)) = next else { break };
             running.push(execute(rpc, contracts, job, cached, caches.pop().unwrap()));
         }
         tokio::select! {
             Some((job, cache, outcome, records, elapsed)) = running.next() => {
+                if matches!(outcome, Outcome::Unavailable) && !records.is_empty() {
+                    store.record_watch_reason(job.key.0, job.key.1, job.block, "rpc_error")?;
+                }
                 store.insert_trial_batch(&records)?;
                 store.add_trial_ms(job.block, elapsed)?;
                 trials.update(|queue| queue.finish(job, outcome, now_ms()));
@@ -486,6 +515,46 @@ mod tests {
         assert_eq!(trials.active.load(Ordering::Acquire), 40);
         trials.update(|queue| queue.finish(j, Outcome::Profitable, 1000));
         assert_eq!(trials.active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn dropped_jobs_are_recorded_for_their_original_state_block() {
+        let store = Store::open(":memory:").unwrap();
+        let mut queue = Queue::default();
+        let first = job(1, 41, 800.0);
+        assert!(queue.offer(first, 1000));
+        assert!(queue.offer(
+            Job {
+                block: 42,
+                received: 1200,
+                ..first
+            },
+            1200
+        ));
+        queue.expire(3200);
+        assert!(queue.take().is_none());
+        record_drop(&store, queue.dropped).unwrap();
+        for block in [42, 43] {
+            let actual = crate::store::ActualLiquidation {
+                protocol: first.key.0,
+                borrower: first.key.1,
+                block,
+                tx_hash: Default::default(),
+                log_index: 0,
+                tx_index: 0,
+                block_time_ms: 0,
+                received_ms: 0,
+                liquidator: Address::ZERO,
+                debt: Address::ZERO,
+                collateral: Address::ZERO,
+                repay: U256::ZERO,
+                gas_price: 0,
+            };
+            assert_eq!(
+                store.miss_reason(&actual).unwrap().as_deref(),
+                Some("dropped_trial_job")
+            );
+        }
     }
 
     #[test]
