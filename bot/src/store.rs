@@ -484,6 +484,16 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn extend_warmup(&self, started: u64, first: u64, block: u64, at: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE gaps SET to_ms = max(to_ms, ?3), to_block = max(to_block, ?4)
+             WHERE rowid = (SELECT max(rowid) FROM gaps
+                 WHERE reason = 'warmup' AND from_ms = ?1 AND from_block = ?2)",
+            params![i64::try_from(started)?, i64::try_from(first)?, i64::try_from(at)?, i64::try_from(block)?],
+        )?;
+        Ok(())
+    }
+
     pub fn add_rpc_usage(&self, day: &str, method: &str, n: u64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO rpc_usage (day, method, count) VALUES (?1, ?2, ?3)
@@ -528,6 +538,26 @@ impl Store {
                 i64::try_from(judge_ms)?,
                 i64::try_from(trial_ms)?
             ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn last_block_timing(&self) -> Result<Option<(u64, u64)>> {
+        let row = self.conn.query_row(
+            "SELECT block, recorded_ms FROM block_timings ORDER BY rowid DESC LIMIT 1",
+            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).optional()?;
+        match row {
+            Some((block, recorded)) => Ok(Some((block.try_into()?, recorded.try_into()?))),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn add_trial_ms(&self, block: u64, elapsed: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE block_timings SET trial_ms = trial_ms + ?2
+             WHERE rowid = (SELECT max(rowid) FROM block_timings WHERE block = ?1)",
+            params![i64::try_from(block)?, i64::try_from(elapsed)?],
         )?;
         Ok(())
     }

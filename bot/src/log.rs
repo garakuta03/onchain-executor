@@ -6,7 +6,8 @@ use std::{
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -152,7 +153,29 @@ pub(crate) fn sanitize(value: Value, secrets: &[String]) -> Value {
 }
 
 #[derive(Clone)]
-pub struct Logger(Arc<LogState>);
+pub struct Logger(Arc<LogState>, Option<Arc<Writer>>);
+
+struct Entry {
+    seconds: u64,
+    actor: String,
+    action: String,
+    input: Value,
+    error: Option<String>,
+}
+
+struct Writer {
+    send: Option<mpsc::Sender<Entry>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.send.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 struct LogState {
     dir: PathBuf,
@@ -166,7 +189,24 @@ impl Logger {
             dir: dir.into(),
             secrets: secret_parts(&secrets),
             write: Mutex::new(()),
-        }))
+        }), None)
+    }
+
+    pub(crate) fn background(dir: &Path, secrets: Vec<String>) -> io::Result<Self> {
+        let logger = Self::new(dir, secrets);
+        let (send, receive) = mpsc::channel::<Entry>();
+        let thread = {
+            let logger = logger.clone();
+            thread::Builder::new().name("bot-jsonl".into()).spawn(move || {
+                for entry in receive {
+                    if logger.write_with_clock(|| entry.seconds, &entry.actor, &entry.action,
+                        entry.input, entry.error.as_deref()).is_err() {
+                        eprintln!("failed to write bot activity log");
+                    }
+                }
+            })?
+        };
+        Ok(Self(logger.0, Some(Arc::new(Writer { send: Some(send), thread: Some(thread) }))))
     }
 
     pub fn log(&self, actor: &str, action: &str, input: Value, error: Option<&str>) {
@@ -176,6 +216,14 @@ impl Logger {
                 .unwrap_or_default()
                 .as_secs()
         };
+        if let Some(writer) = &self.1 {
+            let entry = Entry { seconds: clock(), actor: actor.into(), action: action.into(),
+                input, error: error.map(str::to_owned) };
+            if writer.send.as_ref().unwrap().send(entry).is_err() {
+                eprintln!("bot activity log writer stopped");
+            }
+            return;
+        }
         if self
             .write_with_clock(clock, actor, action, input, error)
             .is_err()
@@ -310,6 +358,25 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{fs, io::Read, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn background_logger_preserves_actions_and_redacts_on_drain() {
+        let dir = std::env::temp_dir().join(format!("bot-log-worker-{}", std::process::id()));
+        let log = Logger::background(&dir, vec!["sensitive-value".into()]).unwrap();
+        let clone = log.clone();
+        for index in 0..64 {
+            clone.log("rpc", "eth_call", json!({"sequence": index, "secret": "sensitive-value"}), None);
+        }
+        drop(clone);
+        drop(log);
+        let day = utc_day(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() / 86_400);
+        let lines = fs::read_to_string(dir.join(format!("{day}.jsonl"))).unwrap();
+        assert_eq!(lines.lines().count(), 64);
+        assert!(!lines.contains("sensitive-value"));
+        let last: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        assert_eq!(last["input"]["sequence"], 63);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn redact_removes_url_and_key_parts() {

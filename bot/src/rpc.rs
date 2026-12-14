@@ -457,6 +457,9 @@ fn classify(error: &Value, urls: &[String], method: &str) -> RpcError {
         .any(|text| lower.contains(text))
     {
         RpcError::Lagging
+    } else if method == "eth_getLogs" && lower.contains("max addresses or topics per search position") {
+        // The filter is accepted by other endpoints. Try those before failing the range.
+        RpcError::Transport
     } else if code == Some(429) || rate_message(message) {
         RpcError::Rate
     } else if [
@@ -715,6 +718,23 @@ mod tests {
             &std::env::temp_dir().join(format!("bot-rpc-{}-{test}", std::process::id())),
             vec![],
         )
+    }
+
+    #[tokio::test]
+    async fn address_filter_limit_fails_over() {
+        let body = json!({"error": {"code": -32000,
+            "message": "exceed max addresses or topics per search position"}});
+        let mut seen = Vec::new();
+        let result = call_with_failover(2, false, async |endpoint| {
+            seen.push(endpoint);
+            if endpoint == 0 {
+                decode_response(200, body.clone(), &[], "eth_getLogs").map_err(|error| error.error)
+            } else {
+                Ok(json!([]))
+            }
+        }).await;
+        assert_eq!(result.unwrap(), json!([]));
+        assert_eq!(seen, vec![0, 1]);
     }
 
     #[test]

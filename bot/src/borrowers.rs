@@ -116,6 +116,7 @@ async fn deployment(rpc: &Rpc, address: Address, head: u64) -> Result<u64> {
 #[derive(Debug, Default)]
 struct BorrowChunk {
     borrowers: Vec<Address>,
+    events: Vec<(u64, Address)>,
     split_size: Option<u64>,
 }
 
@@ -173,18 +174,20 @@ impl<'a> Scan<'a> {
     }
 
     async fn borrow_logs(&self, from: u64, to: u64) -> Result<BorrowChunk> {
+        self.fetch_borrow_logs(from, to, false).await
+    }
+
+    async fn fetch_borrow_logs(&self, from: u64, to: u64, live: bool) -> Result<BorrowChunk> {
         self.borrow_logs_with(from, to, async |from, to| {
-            self.rpc
-                .call(
-                    "eth_getLogs",
-                    json!([{
-                        "address": self.addresses, "topics": [self.topic],
-                        "fromBlock": format!("{from:#x}"), "toBlock": format!("{to:#x}"),
-                    }]),
-                )
-                .await
-        })
-        .await
+            let mut filter = json!({
+                "topics": [self.topic],
+                "fromBlock": format!("{from:#x}"), "toBlock": format!("{to:#x}"),
+            });
+            if !live || self.protocol == Protocol::Aave {
+                filter["address"] = json!(self.addresses);
+            }
+            self.rpc.call("eth_getLogs", json!([filter])).await
+        }).await
     }
 
     async fn borrow_logs_with(
@@ -233,16 +236,14 @@ impl<'a> Scan<'a> {
                     .record_empty_log_chunk(self.protocol.as_str(), from, to);
             }
             for log in logs {
-                ensure!(
-                    self.addresses.contains(&log.address())
-                        && log
-                            .block_number
-                            .is_some_and(|block| (from..=to).contains(&block)),
-                    "Borrow log outside requested filter"
-                );
-                chunk
-                    .borrowers
-                    .push(decode_borrow(self.protocol, &log).context("invalid Borrow event")?);
+                if !self.addresses.contains(&log.address()) || log.removed {
+                    continue;
+                }
+                let block = log.block_number.filter(|block| (from..=to).contains(block))
+                    .context("Borrow log outside requested range")?;
+                let borrower = decode_borrow(self.protocol, &log).context("invalid Borrow event")?;
+                chunk.borrowers.push(borrower);
+                chunk.events.push((block, borrower));
             }
         }
         Ok(chunk)
@@ -444,7 +445,7 @@ pub(crate) async fn follow_borrows(
     assets: &[Address],
     from: u64,
     to: u64,
-) -> Result<Vec<Address>> {
+) -> Result<Vec<(u64, Address)>> {
     let scan = Scan {
         rpc,
         protocol,
@@ -455,7 +456,7 @@ pub(crate) async fn follow_borrows(
         },
     };
     ensure!(!scan.addresses.is_empty(), "no Borrow log markets");
-    let chunk = scan.borrow_logs(from, to).await?;
+    let chunk = scan.fetch_borrow_logs(from, to, true).await?;
     scan.save(store, from, to, &chunk.borrowers, false)?;
-    Ok(chunk.borrowers)
+    Ok(chunk.events)
 }

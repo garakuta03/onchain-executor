@@ -1,0 +1,506 @@
+use super::{Key, elapsed_ms, log, now_ms};
+use crate::{
+    abi::Contracts,
+    borrowers::{Position, load_accounts_until},
+    log::Logger,
+    rpc::Rpc,
+    store::{Store, TrialRecord},
+    trial::{At, TrialCache, best, pairs, trial},
+};
+use alloy::primitives::{Address, U256};
+use anyhow::Result;
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use serde_json::json;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::Notify,
+    time::{self, Instant},
+};
+
+const CAPACITY: usize = 32;
+const CONCURRENCY: usize = 2;
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Job {
+    pub key: Key,
+    pub block: u64,
+    pub received: u64,
+    pub debt: f64,
+    pub price: u64,
+    pub position: u64,
+}
+
+#[derive(Default)]
+struct Policy {
+    until: u64,
+    failures: u32,
+    price: u64,
+    position: u64,
+    static_failure: Option<Fingerprint>,
+}
+
+type Fingerprint = [Vec<(Address, U256)>; 2];
+
+fn fingerprint(position: &Position) -> Fingerprint {
+    [&position.debts, &position.collaterals].map(|assets| {
+        let mut values: Vec<_> = assets
+            .iter()
+            .map(|&(asset, amount, _)| (asset, amount))
+            .collect();
+        values.sort_unstable();
+        values
+    })
+}
+
+fn same_position(a: &Fingerprint, b: &Fingerprint) -> bool {
+    a.iter().zip(b).all(|(a, b)| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(&(a, x), &(b, y))| a == b && x.abs_diff(y) <= x.max(y) / U256::from(100))
+    })
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: HashMap<Key, Job>,
+    running: HashMap<Key, u64>,
+    policies: HashMap<Key, Policy>,
+    retired: HashSet<Key>,
+    judging: u64,
+}
+
+impl Queue {
+    fn priority(&self, a: &Job, b: &Job) -> std::cmp::Ordering {
+        (!self.policies.contains_key(&a.key))
+            .cmp(&!self.policies.contains_key(&b.key))
+            .then_with(|| a.block.cmp(&b.block))
+            .then_with(|| a.debt.total_cmp(&b.debt))
+            .then_with(|| a.key.cmp(&b.key))
+    }
+
+    fn offer(&mut self, job: Job, now: u64) -> bool {
+        if self.running.contains_key(&job.key)
+            || self.policies.get(&job.key).is_some_and(|policy| {
+                now < policy.until
+                    && job.position <= policy.position
+                    && (policy.static_failure.is_some() || job.price <= policy.price)
+            })
+        {
+            return false;
+        }
+        if !self.pending.contains_key(&job.key) && self.pending.len() == CAPACITY {
+            let worst = *self
+                .pending
+                .values()
+                .min_by(|a, b| self.priority(a, b))
+                .unwrap();
+            if self.priority(&job, &worst).is_le() {
+                return false;
+            }
+            self.pending.remove(&worst.key);
+        }
+        self.pending.insert(job.key, job);
+        true
+    }
+
+    fn take(&mut self) -> Option<(Job, Option<Fingerprint>)> {
+        if self.running.len() == CONCURRENCY {
+            return None;
+        }
+        let job = *self.pending.values().max_by(|a, b| self.priority(a, b))?;
+        // Keep a slot available for the first trial of a newly eligible account.
+        if self.running.len() == CONCURRENCY - 1 && self.policies.contains_key(&job.key) {
+            return None;
+        }
+        self.pending.remove(&job.key);
+        self.running.insert(job.key, job.block);
+        let cached = self
+            .policies
+            .get(&job.key)
+            .and_then(|p| p.static_failure.clone());
+        Some((job, cached))
+    }
+
+    fn finish(&mut self, job: Job, outcome: Outcome, now: u64) {
+        self.running.remove(&job.key);
+        if self.retired.remove(&job.key) {
+            return;
+        }
+        let policy = self.policies.entry(job.key).or_default();
+        if job.price > policy.price || job.position > policy.position {
+            policy.failures = 0;
+        }
+        policy.price = job.price;
+        policy.position = job.position;
+        policy.static_failure = None;
+        let delay = match outcome {
+            Outcome::Static(position) => {
+                policy.static_failure = Some(position);
+                10_000
+            }
+            Outcome::Unprofitable => {
+                let delay = (3_000 << policy.failures.min(4)).min(30_000);
+                policy.failures = policy.failures.saturating_add(1);
+                delay
+            }
+            Outcome::Profitable => {
+                policy.failures = 0;
+                0
+            }
+            Outcome::Unavailable => 3_000,
+        };
+        policy.until = now + delay;
+    }
+
+    fn minimum_block(&self) -> u64 {
+        self.pending
+            .values()
+            .map(|job| job.block)
+            .chain(self.running.values().copied())
+            .chain((self.judging != 0).then_some(self.judging))
+            .min()
+            .unwrap_or(0)
+    }
+}
+
+pub(super) struct Trials {
+    queue: Mutex<Queue>,
+    changed: Notify,
+    pub active: Arc<AtomicU64>,
+}
+
+impl Default for Trials {
+    fn default() -> Self {
+        Self {
+            queue: Mutex::default(),
+            changed: Notify::new(),
+            active: Arc::default(),
+        }
+    }
+}
+
+impl Trials {
+    fn update<T>(&self, f: impl FnOnce(&mut Queue) -> T) -> T {
+        let mut queue = self.queue.lock().unwrap();
+        let result = f(&mut queue);
+        self.active.store(queue.minimum_block(), Ordering::Release);
+        result
+    }
+
+    pub fn judging(&self, block: u64) {
+        self.update(|queue| queue.judging = block);
+    }
+
+    pub fn submit(&self, jobs: Vec<Job>) -> (usize, usize, usize) {
+        let now = now_ms();
+        let stats = self.update(|queue| {
+            let mut offered = 0;
+            for job in jobs {
+                offered += usize::from(queue.offer(job, now));
+            }
+            queue.judging = 0;
+            (offered, queue.pending.len(), queue.running.len())
+        });
+        self.changed.notify_one();
+        stats
+    }
+
+    pub fn recovered(&self, key: Key) {
+        self.update(|queue| {
+            queue.pending.remove(&key);
+            queue.policies.remove(&key);
+            if queue.running.contains_key(&key) {
+                queue.retired.insert(key);
+            }
+        });
+    }
+}
+
+enum Outcome {
+    Static(Fingerprint),
+    Unprofitable,
+    Profitable,
+    Unavailable,
+}
+
+fn failed(job: Job, started: u64, error: String) -> TrialRecord {
+    TrialRecord {
+        protocol: job.key.0,
+        borrower: job.key.1,
+        state_block: job.block,
+        head_received_ms: job.received,
+        started_ms: started,
+        finished_ms: now_ms(),
+        debt: Address::ZERO,
+        collateral: Address::ZERO,
+        repay: U256::ZERO,
+        profit: None,
+        profit_usd: None,
+        gas_used: 0,
+        gas_estimated: false,
+        gas_price: 0,
+        net_usd: None,
+        error: Some(error),
+    }
+}
+
+async fn execute(
+    rpc: &Rpc,
+    contracts: &Contracts,
+    job: Job,
+    cached: Option<Fingerprint>,
+    mut cache: TrialCache,
+) -> (Job, TrialCache, Outcome, Vec<TrialRecord>, u64) {
+    let start = Instant::now();
+    let started = now_ms();
+    let (outcome, records) = with_timeout(job, started, TIMEOUT, async {
+        let address = [job.key.1];
+        let account = load_accounts_until(
+            rpc,
+            job.key.0,
+            &address,
+            job.block,
+            Some(start + Duration::from_secs(1)),
+        )
+        .await
+        .pop()
+        .unwrap();
+        let account = match account {
+            Ok(account) if account.debt_usd >= 500.0 && account.health < 1.0 => account,
+            Ok(_) => return (Outcome::Unavailable, Vec::new()),
+            Err((_, error)) => return (Outcome::Unavailable, vec![failed(job, started, error)]),
+        };
+        let fingerprint = fingerprint(&account.position);
+        if let Some(cached) = cached.filter(|cached| same_position(cached, &fingerprint)) {
+            return (Outcome::Static(cached), Vec::new());
+        }
+        if let Some(record) = no_pair(job, started, &account.position) {
+            return (Outcome::Static(fingerprint), vec![record]);
+        }
+        let records = trial(
+            rpc,
+            contracts,
+            &account,
+            At::LiveBlock(job.block),
+            None,
+            job.received,
+            &mut cache,
+        )
+        .await;
+        (outcome(&records, fingerprint), records)
+    })
+    .await;
+    (job, cache, outcome, records, elapsed_ms(start))
+}
+
+fn no_pair(job: Job, started: u64, position: &Position) -> Option<TrialRecord> {
+    pairs(position)
+        .is_empty()
+        .then(|| failed(job, started, "NoDebtCollateralPair".into()))
+}
+
+async fn with_timeout(
+    job: Job,
+    started: u64,
+    duration: Duration,
+    work: impl Future<Output = (Outcome, Vec<TrialRecord>)>,
+) -> (Outcome, Vec<TrialRecord>) {
+    time::timeout(duration, work).await.unwrap_or_else(|_| {
+        (
+            Outcome::Unavailable,
+            vec![failed(job, started, "trial deadline elapsed".into())],
+        )
+    })
+}
+
+fn outcome(records: &[TrialRecord], fingerprint: Fingerprint) -> Outcome {
+    if !records.is_empty()
+        && records.iter().all(|record| {
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("DebtNotOnAave"))
+        })
+    {
+        Outcome::Static(fingerprint)
+    } else if best(records).is_some_and(|record| record.net_usd.unwrap_or_default() > 0.0) {
+        Outcome::Profitable
+    } else {
+        Outcome::Unprofitable
+    }
+}
+
+pub(super) async fn run(
+    db: &Path,
+    rpc: &Rpc,
+    logger: &Logger,
+    contracts: &Contracts,
+    trials: &Trials,
+) -> Result<()> {
+    let store = Store::open(db)?;
+    let mut running = FuturesUnordered::new();
+    let mut caches: Vec<_> = (0..CONCURRENCY).map(|_| TrialCache::default()).collect();
+    loop {
+        while !caches.is_empty() {
+            let Some((job, cached)) = trials.update(|queue| {
+                let now = now_ms();
+                queue
+                    .pending
+                    .retain(|_, job| now.saturating_sub(job.received) < 2_000);
+                queue.take()
+            }) else {
+                break;
+            };
+            running.push(execute(rpc, contracts, job, cached, caches.pop().unwrap()));
+        }
+        tokio::select! {
+            Some((job, cache, outcome, records, elapsed)) = running.next() => {
+                store.insert_trial_batch(&records)?;
+                store.add_trial_ms(job.block, elapsed)?;
+                trials.update(|queue| queue.finish(job, outcome, now_ms()));
+                caches.push(cache);
+                log(logger, "trial_job", json!({"state_block": job.block,
+                    "protocol": job.key.0.as_str(), "borrower": job.key.1,
+                    "elapsed_ms": elapsed, "records": records.len()}), None);
+            }
+            _ = trials.changed.notified() => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Protocol;
+
+    fn job(id: u8, block: u64, debt: f64) -> Job {
+        Job {
+            key: (Protocol::Venus, Address::with_last_byte(id)),
+            block,
+            debt,
+            received: 1000,
+            price: 0,
+            position: 0,
+        }
+    }
+
+    #[test]
+    fn queue_is_bounded_prioritizes_newest_then_largest_and_runs_one_per_account() {
+        let mut queue = Queue::default();
+        for id in 1..=CAPACITY as u8 {
+            assert!(queue.offer(job(id, 40, 500.0), 1000));
+        }
+        assert!(queue.offer(job(51, 41, 4000.0), 1000));
+        assert!(queue.offer(job(52, 41, 3000.0), 1000));
+        assert_eq!(queue.pending.len(), CAPACITY);
+        let first = queue.take().unwrap().0;
+        assert_eq!(first.key, job(51, 41, 4000.0).key);
+        assert!(!queue.offer(job(51, 42, 4000.0), 1000));
+        assert_eq!(queue.take().unwrap().0.key, job(52, 41, 3000.0).key);
+        assert!(queue.take().is_none());
+        assert_eq!(queue.minimum_block(), 40);
+        assert_eq!(failed(first, 1000, "timeout".into()).state_block, 41);
+    }
+
+    #[test]
+    fn backoff_grows_and_new_accounts_skip_the_retry_queue() {
+        let mut queue = Queue::default();
+        let a = job(1, 1, 2000.0);
+        queue.finish(a, Outcome::Unprofitable, 1000);
+        assert!(!queue.offer(a, 3999));
+        assert!(queue.offer(a, 4000));
+        let new = job(2, 1, 600.0);
+        assert!(queue.offer(new, 4000));
+        assert_eq!(queue.take().unwrap().0.key, new.key);
+        queue.finish(new, Outcome::Profitable, 4000);
+        assert_eq!(queue.take().unwrap().0.key, a.key);
+        queue.finish(a, Outcome::Unprofitable, 4200);
+        assert!(!queue.offer(a, 10_199));
+        assert!(queue.offer(Job { price: 2, ..a }, 4201));
+        queue.take();
+        queue.finish(a, Outcome::Unprofitable, 4300);
+        assert!(queue.offer(Job { position: 2, ..a }, 4301));
+    }
+
+    #[test]
+    fn static_failures_wait_for_position_changes() {
+        let mut queue = Queue::default();
+        let a = job(1, 1, 600.0);
+        let position = [vec![(Address::ZERO, U256::from(1000))], vec![]];
+        let record = failed(a, 1000, "DebtNotOnAave (test)".into());
+        queue.finish(a, outcome(&[record], position.clone()), 1000);
+        assert!(!queue.offer(Job { price: 2, ..a }, 1001));
+        assert!(queue.offer(a, 11_000));
+        let cached = queue.take().unwrap().1.unwrap();
+        assert!(same_position(&cached, &position));
+        assert!(!same_position(&cached, &[vec![], vec![]]));
+        queue.finish(a, Outcome::Static(position), 11_000);
+        assert!(queue.offer(Job { position: 2, ..a }, 11_001));
+    }
+
+    #[tokio::test]
+    async fn trial_timeout_releases_work_and_records_the_pinned_state() {
+        let j = job(1, 42, 800.0);
+        let (outcome, records) =
+            with_timeout(j, 1000, Duration::from_millis(5), std::future::pending()).await;
+        assert!(matches!(outcome, Outcome::Unavailable));
+        assert_eq!(records[0].state_block, 42);
+        assert_eq!(records[0].error.as_deref(), Some("trial deadline elapsed"));
+    }
+
+    #[test]
+    fn no_pair_is_recorded_without_simulation() {
+        let j = job(1, 42, 800.0);
+        let mut position = Position::default();
+        assert_eq!(
+            no_pair(j, 1000, &position).unwrap().error.as_deref(),
+            Some("NoDebtCollateralPair")
+        );
+        position.debts.push((Address::ZERO, U256::ONE, 800.0));
+        position
+            .collaterals
+            .push((Address::with_last_byte(1), U256::ONE, 900.0));
+        assert!(no_pair(j, 1000, &position).is_none());
+    }
+
+    #[test]
+    fn matcher_watermark_includes_queued_and_in_flight_trials() {
+        let trials = Trials::default();
+        trials.judging(40);
+        assert_eq!(trials.active.load(Ordering::Acquire), 40);
+        trials.submit(vec![job(1, 40, 800.0)]);
+        let j = trials.update(Queue::take).unwrap().0;
+        trials.judging(42);
+        assert_eq!(trials.active.load(Ordering::Acquire), 40);
+        trials.submit(Vec::new());
+        assert_eq!(trials.active.load(Ordering::Acquire), 40);
+        trials.update(|queue| queue.finish(j, Outcome::Profitable, 1000));
+        assert_eq!(trials.active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn retries_leave_a_worker_slot_free_for_a_new_account() {
+        let mut queue = Queue::default();
+        let first = job(1, 40, 900.0);
+        let second = job(2, 40, 1000.0);
+        for j in [first, second] {
+            queue.finish(j, Outcome::Unprofitable, 1000);
+            assert!(queue.offer(j, 4000));
+        }
+        assert_eq!(queue.take().unwrap().0.key, second.key);
+        assert!(queue.take().is_none());
+        let new = job(3, 40, 500.0);
+        assert!(queue.offer(new, 4000));
+        assert_eq!(queue.take().unwrap().0.key, new.key);
+    }
+}

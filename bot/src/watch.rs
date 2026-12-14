@@ -1,3 +1,5 @@
+mod trials;
+
 use crate::{
     abi::Contracts,
     borrowers::{self, Health, Screen},
@@ -7,23 +9,23 @@ use crate::{
     matcher,
     rpc::{Head, Rpc, subscribe_observed},
     store::{Protocol, Store},
-    trial::{At, TrialCache, trial},
 };
 use alloy::primitives::{Address, U256};
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, future::join_all};
 use serde_json::json;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
-    sync::{Arc, atomic::{AtomicU64, Ordering}},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     sync::{broadcast, watch},
     time::{self, Instant},
 };
+use trials::{Job, Trials};
 
 const BLOCK_MS: u64 = 450;
 const STALL_MS: u64 = 5_000;
@@ -67,6 +69,7 @@ impl HeadTracker {
     }
 }
 
+#[cfg(test)]
 fn skipped(previous: u64, current: u64) -> Option<HeadEvent> {
     let count = current.saturating_sub(previous).saturating_sub(1);
     (count > 0).then_some(HeadEvent::Skipped(count))
@@ -87,6 +90,46 @@ fn log(logger: &Logger, action: &str, input: serde_json::Value, error: Option<&s
     logger.log("watch", action, input, error);
 }
 
+const FOLLOW_LAG: u64 = 32;
+const FOLLOW_OVERLAP: u64 = 3;
+
+#[derive(Clone, Copy)]
+struct ReadStats {
+    near: usize,
+    selected: usize,
+    failed: usize,
+    prices: usize,
+    price_failures: usize,
+}
+
+fn near_limit(count: usize, remaining: Duration) -> usize {
+    if remaining.is_zero() {
+        return 0;
+    }
+    let batches = if remaining >= Duration::from_millis(275) {
+        2
+    } else {
+        1
+    };
+    count.min(batches * BATCH)
+}
+
+fn price_deadline(now: Instant, deadline: Instant) -> Instant {
+    (now + Duration::from_millis(120)).min(deadline - Duration::from_millis(225))
+}
+
+fn usage_method(archive: bool, method: &str) -> String {
+    if archive {
+        format!("archive:{method}")
+    } else {
+        method.to_owned()
+    }
+}
+
+fn skipped_block(previous: u64, claimed: u64) -> bool {
+    previous > claimed
+}
+
 async fn receive_heads(
     runtime: &Runtime,
     latest: watch::Sender<Latest>,
@@ -95,7 +138,7 @@ async fn receive_heads(
     let store = &runtime.store;
     let logger = &runtime.logger;
     let mut tracker = HeadTracker::default();
-    let mut sequence = 0;
+    let mut sequence = 0u64;
     let mut backoff = Duration::from_secs(1);
     let mut outage = None;
     loop {
@@ -161,10 +204,20 @@ async fn receive_heads(
                     }),
                     None,
                 );
+                if sequence == 1 {
+                    runtime.start_head(&head)?;
+                } else if sequence.is_multiple_of(4) && !runtime.warmed.get() {
+                    runtime.extend_warmup(head.number, head.received_ms)?;
+                }
                 if let Some(blocks) = &blocks {
                     let _ = blocks.send(head.number);
                 }
-                latest.send_replace(Some((sequence, head)));
+                let received = head.received_ms;
+                if let Some((old_sequence, old)) = latest.send_replace(Some((sequence, head)))
+                    && skipped_block(old_sequence, runtime.claimed.get())
+                {
+                    runtime.record_skipped(&old, received)?;
+                }
             }
         };
         let detected = now_ms();
@@ -189,7 +242,10 @@ struct Schedule {
     by_asset: HashMap<Key, HashSet<Key>>,
     near: BTreeSet<(u64, Key)>,
     urgent: BTreeSet<(u64, Key)>,
-    urgent_near: BTreeSet<(u64, Key)>,
+    priority_urgent: BTreeSet<(u64, u64, Key)>,
+    screened_at: HashMap<Key, u64>,
+    priority: HashMap<Key, u64>,
+    versions: HashMap<Key, (u64, u64)>,
     dirty: HashMap<Key, (u64, u64)>,
     far: BTreeSet<(u64, Key)>,
     far_at: HashMap<Key, u64>,
@@ -199,24 +255,19 @@ impl Schedule {
     fn invalidate(&mut self, key: Key, block: u64, at: u64) {
         if let Some((required, _)) = self.dirty.get_mut(&key) {
             *required = (*required).max(block);
+            return;
+        }
+        if let Some(old) = self.far_at.remove(&key) {
+            self.far.remove(&(old, key));
+        }
+        self.dirty.insert(key, (block, at));
+        if let Some(&rank) = self.priority.get(&key) {
+            self.priority_urgent.insert((rank, at, key));
         } else {
-            if let Some(old) = self.far_at.remove(&key) {
-                self.far.remove(&(old, key));
-            }
-            self.dirty.insert(key, (block, at));
-            if self
-                .watch
-                .get(&key)
-                .is_some_and(|entry| entry.tier == Tier::Near)
-            {
-                self.urgent_near.insert((at, key));
-            } else {
-                self.urgent.insert((at, key));
-            }
-            if let Some(entry) = self.watch.get_mut(&key) {
-                self.near.remove(&(entry.last_checked_ms, key));
-                entry.unknown = true;
-            }
+            self.urgent.insert((at, key));
+        }
+        if let Some(entry) = self.watch.get_mut(&key) {
+            entry.unknown = true;
         }
     }
 
@@ -228,7 +279,10 @@ impl Schedule {
             .copied()
             .collect();
         for key in affected {
-            self.invalidate(key, block, at);
+            self.versions.entry(key).or_default().0 = block;
+            if !self.dirty.contains_key(&key) {
+                self.invalidate(key, block, at);
+            }
         }
     }
 
@@ -245,11 +299,11 @@ impl Schedule {
                 return;
             }
             self.dirty.remove(&key);
-            self.urgent.remove(&(queued, key));
-            self.urgent_near.remove(&(queued, key));
-        }
-        if screen.debt_usd == 0.0 {
-            screen.assets.clear();
+            if let Some(&rank) = self.priority.get(&key) {
+                self.priority_urgent.remove(&(rank, queued, key));
+            } else {
+                self.urgent.remove(&(queued, key));
+            }
         }
         let entry = self.watch.entry(key).or_insert(WatchEntry {
             tier: Tier::Ignored,
@@ -260,6 +314,9 @@ impl Schedule {
         self.near.remove(&(entry.last_checked_ms, key));
         if let Some(old) = self.far_at.remove(&key) {
             self.far.remove(&(old, key));
+        }
+        if screen.debt_usd < 400.0 {
+            screen.assets.clear();
         }
         if entry.assets != screen.assets {
             for asset in &entry.assets {
@@ -272,7 +329,17 @@ impl Schedule {
             }
             entry.assets = screen.assets;
         }
+        if screen.debt_usd >= 500.0 {
+            self.priority.insert(key, screen.health.max(0.0).to_bits());
+        } else {
+            self.priority.remove(&key);
+        }
         entry.record_health(at, Some((screen.health, screen.debt_usd)));
+        if key.0 == Protocol::Venus && entry.tier == Tier::Near {
+            self.screened_at.insert(key, at);
+        } else {
+            self.screened_at.remove(&key);
+        }
         match entry.tier {
             Tier::Near => {
                 self.debt.insert(key, screen.debt_usd);
@@ -289,54 +356,43 @@ impl Schedule {
     }
 
     fn background_batch(&self, at: u64, initial: &mut impl Iterator<Item = Key>) -> Vec<Key> {
-        let mut due = self
+        let due = self
             .far
             .iter()
             .take_while(|&&(due, _)| due <= at)
             .map(|&(_, key)| key);
-        let mut keys: Vec<_> = due.by_ref().take(BATCH / 2).collect();
+        let ready = |key: &Key| self.far_at.get(key).is_none_or(|due| *due <= at);
+        let mut priority = self
+            .priority_urgent
+            .iter()
+            .map(|&(_, _, key)| key)
+            .filter(ready);
+        let urgent = self.urgent.iter().map(|&(_, key)| key).filter(ready);
+        let mut keys: Vec<_> = priority.by_ref().take(BATCH / 3).collect();
+        keys.extend(urgent.take(BATCH / 2 - keys.len()));
+        keys.extend(priority.take(BATCH / 2 - keys.len()));
         keys.extend(
             initial
                 .take(BATCH - keys.len())
                 .filter(|key| !self.watch.contains_key(key) && !self.dirty.contains_key(key)),
         );
-        keys.extend(due.take(BATCH - keys.len()));
+        let remaining = BATCH - keys.len();
+        let seen: HashSet<_> = keys.iter().copied().collect();
+        keys.extend(due.filter(|key| !seen.contains(key)).take(remaining));
         keys
     }
 
-    fn hot(&self, at: u64) -> (Vec<Key>, Vec<Key>) {
-        let pending = WatchEntry {
-            tier: Tier::Ignored,
-            last_checked_ms: 0,
-            assets: Vec::new(),
-            unknown: true,
-        };
-        let selected = self
-            .near
-            .iter()
-            .take(3 * BATCH)
-            .chain(self.urgent_near.iter().take(BATCH))
-            .chain(self.urgent.iter().take(BATCH))
-            .map(|(_, key)| (key, self.watch.get(key).unwrap_or(&pending)));
-        judge::due(at, selected, &[])
-            .into_iter()
-            .partition(|key| !self.dirty.contains_key(key))
+    fn hot(&self, limit: usize) -> Vec<Key> {
+        self.near.iter().take(limit).map(|&(_, key)| key).collect()
     }
 
     fn rotate(&mut self, key: Key, at: u64) {
-        if let Some(dirty) = self.dirty.get_mut(&key) {
-            let queue = if self.urgent_near.remove(&(dirty.1, key)) {
-                &mut self.urgent_near
-            } else {
-                self.urgent.remove(&(dirty.1, key));
-                &mut self.urgent
-            };
-            queue.insert((at, key));
-            dirty.1 = at;
-        } else if let Some(entry) = self.watch.get_mut(&key) {
+        if let Some(entry) = self.watch.get_mut(&key) {
             self.near.remove(&(entry.last_checked_ms, key));
             entry.last_checked_ms = at;
-            self.near.insert((at, key));
+            if entry.tier == Tier::Near {
+                self.near.insert((at, key));
+            }
         }
     }
 }
@@ -380,6 +436,9 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
         let at = now_ms();
         let keys = schedule.borrow().background_batch(at, &mut initial);
         if keys.is_empty() {
+            if initial.len() == 0 && !runtime.warmed.get() {
+                runtime.warmup_gap(block, at)?;
+            }
             continue;
         }
         let results = borrowers::screen_accounts(
@@ -391,6 +450,7 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
         .await;
         let mut state = schedule.borrow_mut();
         let mut failures = 0;
+        let selected = keys.len();
         for (key, result) in keys.into_iter().zip(results) {
             if state
                 .dirty
@@ -409,6 +469,7 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
                         || screen.health >= 1.0
                     {
                         store.close_opportunity(key.0, key.1, block)?;
+                        runtime.trials.recovered(key);
                     }
                     state.record(key, at, block, screen);
                 }
@@ -418,12 +479,18 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
                 }
             }
         }
+        if failures > 0 {
+            store.record_gap(at, now_ms().max(at), block, block, "sweep_degraded")?;
+        }
         log(
             logger,
             "sweep",
-            json!({"block": block, "failures": failures}),
+            json!({"block": block, "selected": selected, "failed": failures}),
             (failures > 0).then_some("borrower screen failed"),
         );
+        if initial.len() == 0 && !runtime.warmed.get() {
+            runtime.warmup_gap(block, now_ms())?;
+        }
     }
 }
 async fn follow(
@@ -441,29 +508,39 @@ async fn follow(
     if cursor < startup
         && let Some(archive) = &runtime.background.archive
     {
-        loop {
-            let result = borrowers::catch_up_observed(
+        let result = retry_archive(Duration::from_secs(1), async || {
+            borrowers::catch_up_observed(
                 archive,
                 &runtime.store,
                 protocol,
                 startup - 1,
                 |through, keys| runtime.borrowed(protocol, through, keys),
             )
-            .await;
-            match result {
-                Ok(()) => break,
-                Err(error) => {
-                    log(
-                        &runtime.logger,
-                        "catch_up",
-                        json!({"protocol": protocol.as_str()}),
-                        Some(&error.to_string()),
-                    );
-                    time::sleep(Duration::from_secs(2)).await;
-                }
+            .await
+        })
+        .await;
+        if let Err(error) = result {
+            let at = now_ms();
+            let remaining = runtime.store.cursor(cursor_name)?.unwrap_or(cursor);
+            if remaining < startup {
+                runtime.store.record_gap(
+                    at,
+                    at,
+                    remaining + 1,
+                    startup,
+                    "borrow_archive_fallback",
+                )?;
             }
+            log(
+                &runtime.logger,
+                "catch_up",
+                json!({"protocol": protocol.as_str()}),
+                Some(&error.to_string()),
+            );
         }
     }
+    let mut seen = HashSet::new();
+    let mut last_lag = 0;
     loop {
         let block = latest.borrow_and_update().as_ref().unwrap().1.number;
         let cursor = runtime
@@ -474,7 +551,8 @@ async fn follow(
             latest.changed().await?;
             continue;
         }
-        let to = block.min(cursor + 20);
+        runtime.follower_gap(protocol, cursor, block, &mut last_lag)?;
+        let (from, to) = follow_range(cursor, block);
         let result = async {
             let assets = if protocol == Protocol::Venus {
                 borrowers::load_venus_markets(
@@ -491,15 +569,17 @@ async fn follow(
                 &runtime.store,
                 protocol,
                 &assets,
-                cursor + 1,
+                from,
                 to,
             )
             .await
         }
         .await;
         match result {
-            Ok(keys) => {
-                runtime.borrowed(protocol, to, &keys);
+            Ok(events) => {
+                for (block, borrower) in new_borrows(&mut seen, events, to) {
+                    runtime.borrowed(protocol, block, &[borrower]);
+                }
                 if to < block {
                     time::sleep(Duration::from_millis(100)).await;
                 }
@@ -509,7 +589,7 @@ async fn follow(
                     &runtime.logger,
                     "follow_borrows",
                     json!({
-                        "protocol": protocol.as_str(), "from": cursor + 1, "to": to,
+                        "protocol": protocol.as_str(), "from": from, "to": to,
                     }),
                     Some(&error.to_string()),
                 );
@@ -517,6 +597,43 @@ async fn follow(
             }
         }
     }
+}
+
+fn follow_range(cursor: u64, head: u64) -> (u64, u64) {
+    (
+        cursor.saturating_sub(FOLLOW_OVERLAP - 1),
+        head.min(cursor.saturating_add(20)),
+    )
+}
+
+fn new_borrows(
+    seen: &mut HashSet<(u64, Address)>,
+    events: Vec<(u64, Address)>,
+    through: u64,
+) -> Vec<(u64, Address)> {
+    let fresh = events
+        .into_iter()
+        .filter(|event| seen.insert(*event))
+        .collect();
+    seen.retain(|&(block, _)| block > through.saturating_sub(FOLLOW_OVERLAP));
+    fresh
+}
+
+async fn retry_archive(
+    delay: Duration,
+    mut catch_up: impl AsyncFnMut() -> Result<()>,
+) -> Result<()> {
+    for attempt in 0..3 {
+        let result = match time::timeout(Duration::from_secs(10), catch_up()).await {
+            Ok(result) => result,
+            Err(error) => Err(error.into()),
+        };
+        if result.is_ok() || attempt == 2 {
+            return result;
+        }
+        time::sleep(delay * (1 << attempt)).await;
+    }
+    unreachable!()
 }
 
 fn venus_reading(liquidity: U256, shortfall: U256, debt_usd: f64, assets: Vec<Address>) -> Screen {
@@ -584,7 +701,11 @@ struct Runtime {
     logger: Logger,
     schedule: RefCell<Schedule>,
     usage: RefCell<HashMap<String, u64>>,
-    active_trial_block: Arc<AtomicU64>,
+    trials: Arc<Trials>,
+    trial_rpc: Arc<Rpc>,
+    claimed: Cell<u64>,
+    first_head: RefCell<Option<Head>>,
+    warmed: Cell<bool>,
 }
 
 impl Runtime {
@@ -597,18 +718,128 @@ impl Runtime {
                 archive: archive_url.map(|url| Rpc::archive(url, logger.clone())),
             },
             store: Store::open(db)?,
+            trial_rpc: Arc::new(public()),
             logger,
             schedule: RefCell::default(),
             usage: RefCell::default(),
-            active_trial_block: Arc::default(),
+            trials: Arc::default(),
+            claimed: Cell::default(),
+            first_head: RefCell::default(),
+            warmed: Cell::default(),
         })
+    }
+
+    fn start_head(&self, head: &Head) -> Result<()> {
+        if let Some((block, recorded)) = self.store.last_block_timing()? {
+            if block + 1 < head.number {
+                self.store.record_gap(
+                    recorded,
+                    head.received_ms.max(recorded),
+                    block + 1,
+                    head.number - 1,
+                    "restart",
+                )?;
+            } else {
+                self.store.record_gap(
+                    recorded,
+                    head.received_ms.max(recorded),
+                    None,
+                    None,
+                    "restart",
+                )?;
+            }
+        }
+        self.store.close_all_opportunities(head.number)?;
+        self.store.record_gap(
+            head.received_ms,
+            head.received_ms,
+            head.number,
+            head.number,
+            "warmup",
+        )?;
+        *self.first_head.borrow_mut() = Some(head.clone());
+        Ok(())
+    }
+
+    fn extend_warmup(&self, block: u64, at: u64) -> Result<()> {
+        if let Some(first) = self.first_head.borrow().as_ref() {
+            self.store
+                .extend_warmup(first.received_ms, first.number, block, at)?;
+        }
+        Ok(())
+    }
+
+    fn warmup_gap(&self, block: u64, at: u64) -> Result<()> {
+        self.extend_warmup(block, at)?;
+        self.warmed.set(true);
+        Ok(())
+    }
+
+    fn record_skipped(&self, old: &Head, received: u64) -> Result<()> {
+        self.store.record_gap(
+            old.received_ms,
+            received.max(old.received_ms),
+            old.number,
+            old.number,
+            "skipped_heads",
+        )?;
+        log(
+            &self.logger,
+            "skipped_heads",
+            json!({"from": old.number, "to": old.number, "count": 1}),
+            None,
+        );
+        Ok(())
+    }
+
+    fn follower_gap(
+        &self,
+        protocol: Protocol,
+        cursor: u64,
+        block: u64,
+        last: &mut u64,
+    ) -> Result<()> {
+        if block.saturating_sub(cursor) < FOLLOW_LAG {
+            *last = 0;
+        } else if *last == 0 || block.saturating_sub(*last) >= FOLLOW_LAG {
+            let from = (cursor + 1).max(last.saturating_add(1));
+            let at = now_ms();
+            self.store
+                .record_gap(at, at, from, block, "borrow_follower_lag")?;
+            log(
+                &self.logger,
+                "borrow_follower_lag",
+                json!({
+                    "protocol": protocol.as_str(), "from": from, "to": block,
+                }),
+                None,
+            );
+            *last = block;
+        }
+        Ok(())
+    }
+
+    fn record_degraded(&self, head: &Head, stats: ReadStats) -> Result<()> {
+        if stats.failed > 0 || stats.selected < stats.near || stats.price_failures > 0 {
+            self.store.record_gap(
+                head.received_ms,
+                now_ms().max(head.received_ms),
+                head.number,
+                head.number,
+                "judge_degraded",
+            )?;
+        }
+        Ok(())
     }
 
     fn borrowed(&self, protocol: Protocol, through: u64, keys: &[Address]) {
         let at = now_ms();
         let mut state = self.schedule.borrow_mut();
         for &address in keys {
-            state.invalidate((protocol, address), through, at);
+            let key = (protocol, address);
+            let version = &mut state.versions.entry(key).or_default().1;
+            *version = version.saturating_add(1).max(through);
+            state.invalidate(key, through, at);
         }
         if !keys.is_empty() {
             log(
@@ -627,11 +858,14 @@ impl Runtime {
         let mut totals = HashMap::new();
         for rpc in std::iter::once(&self.rpc)
             .chain(std::iter::once(&self.background.public))
+            .chain(std::iter::once(self.trial_rpc.as_ref()))
             .chain(self.background.archive.as_ref())
             .chain(probes.iter().map(|(_, rpc)| rpc))
         {
             for (method, count) in rpc.usage() {
-                *totals.entry(method).or_insert(0) += count;
+                *totals
+                    .entry(usage_method(rpc.is_archive(), &method))
+                    .or_insert(0) += count;
             }
         }
         let mut usage = self.usage.borrow_mut();
@@ -645,7 +879,13 @@ impl Runtime {
         Ok(())
     }
 
-    async fn prices(&self, block: u64, deadline: Instant, prices: &mut PriceWatch) -> Vec<Key> {
+    async fn prices(
+        &self,
+        block: u64,
+        deadline: Instant,
+        prices: &mut PriceWatch,
+    ) -> (Vec<Key>, usize, usize) {
+        let mut failures = 0;
         let discovery = borrowers::load_market_assets(&self.rpc, block, deadline).await;
         for (protocol, (markets, result)) in PROTOCOLS
             .into_iter()
@@ -653,21 +893,26 @@ impl Runtime {
         {
             match result {
                 Ok(markets_at_block) => *markets = markets_at_block,
-                Err(error) => log(
-                    &self.logger,
-                    "market_discovery",
-                    json!({
-                        "block": block, "protocol": protocol.as_str(),
-                    }),
-                    Some(&error.to_string()),
-                ),
+                Err(error) => {
+                    failures += 1;
+                    log(
+                        &self.logger,
+                        "market_discovery",
+                        json!({
+                            "block": block, "protocol": protocol.as_str(),
+                        }),
+                        Some(&error.to_string()),
+                    );
+                }
             }
         }
         let assets = prices.assets();
         let results = borrowers::load_prices_until(&self.rpc, &assets, block, Some(deadline)).await;
-        prices.observe(assets.into_iter().zip(results).map(|(key, result)| {
+        let selected = assets.len();
+        let moved = prices.observe(assets.into_iter().zip(results).map(|(key, result)| {
             let price = result.ok().filter(|price| !price.is_zero());
             if price.is_none() {
+                failures += 1;
                 log(
                     &self.logger,
                     "price_read",
@@ -678,34 +923,33 @@ impl Runtime {
                 );
             }
             (key, price)
-        }))
+        }));
+        (moved, selected, failures)
     }
 
-    fn apply_screen(
-        &self,
-        key: Key,
-        screen: Screen,
-        head: &Head,
-        at: u64,
-        candidates: &mut Vec<Key>,
-    ) -> Result<()> {
-        let mut state = self.schedule.borrow_mut();
-        if state
-            .dirty
-            .get(&key)
-            .is_some_and(|&(required, _)| required > head.number)
-        {
-            return Ok(());
-        }
-        if screen.debt_usd >= 500.0 && screen.health < 1.0 {
-            self.store
-                .record_eligible(key.0, key.1, head.number, head.received_ms)?;
-            candidates.push(key);
-        } else {
+    fn candidate(&self, key: Key, screen: &Screen, head: &Head) -> Result<Option<Job>> {
+        if screen.debt_usd < 500.0 || screen.health >= 1.0 {
             self.store.close_opportunity(key.0, key.1, head.number)?;
+            self.trials.recovered(key);
+            return Ok(None);
         }
-        state.record(key, at, head.number, screen);
-        Ok(())
+        self.store
+            .record_eligible(key.0, key.1, head.number, head.received_ms)?;
+        let (price, position) = self
+            .schedule
+            .borrow()
+            .versions
+            .get(&key)
+            .copied()
+            .unwrap_or_default();
+        Ok(Some(Job {
+            key,
+            block: head.number,
+            received: head.received_ms,
+            debt: screen.debt_usd,
+            price,
+            position,
+        }))
     }
 
     async fn judge_block(
@@ -713,153 +957,83 @@ impl Runtime {
         head: &Head,
         deadline: Instant,
         prices: &mut PriceWatch,
-    ) -> Result<Vec<borrowers::Account>> {
-        let block = head.number;
+    ) -> Result<(Vec<Job>, ReadStats)> {
         let at = now_ms();
-        let price_deadline = deadline.min(Instant::now() + Duration::from_millis(200));
-        let moved = self.prices(block, price_deadline, prices).await;
-        let (near, unknown) = {
+        let block = head.number;
+        let (moved, prices, price_failures) = self
+            .prices(block, price_deadline(Instant::now(), deadline), prices)
+            .await;
+        let (near, count) = {
             let mut state = self.schedule.borrow_mut();
             state.invalidate_prices(&moved, block, at);
-            let selected = state.hot(at);
-            let queued = state.near.len() + state.urgent_near.len() + state.urgent.len();
-            let selected_count = selected.0.len() + selected.1.len();
-            if queued > selected_count {
-                log(
-                    &self.logger,
-                    "judge_backlog",
-                    json!({
-                        "block": block, "queued": queued, "selected": selected_count,
-                    }),
-                    None,
-                );
-            }
-            selected
+            let count = state.near.len();
+            (
+                state.hot(near_limit(
+                    count,
+                    deadline.saturating_duration_since(Instant::now()),
+                )),
+                count,
+            )
         };
-        let (health, screens) = tokio::join!(
-            borrowers::load_health(&self.rpc, &near, block, deadline),
-            borrowers::screen_accounts(&self.rpc, &unknown, block, deadline),
-        );
-        let mut refresh = Vec::new();
+        let mut stats = ReadStats {
+            near: count,
+            selected: near.len(),
+            failed: 0,
+            prices,
+            price_failures,
+        };
+        let readings = borrowers::load_health(&self.rpc, &near, block, deadline).await;
         let mut candidates = Vec::new();
-        for (key, result) in near.into_iter().zip(health) {
-            if self.schedule.borrow().dirty.contains_key(&key) {
-                refresh.push(key);
-                continue;
-            }
-            let (debt, assets) = {
+        for (key, reading) in near.into_iter().zip(readings) {
+            let (debt, assets, dirty) = {
                 let mut state = self.schedule.borrow_mut();
-                state.rotate(key, at);
-                (state.debt[&key], state.watch[&key].assets.clone())
+                state.rotate(key, now_ms());
+                let Some(entry) = state
+                    .watch
+                    .get(&key)
+                    .filter(|entry| entry.tier == Tier::Near)
+                else {
+                    continue;
+                };
+                let Some(&debt) = state.debt.get(&key) else {
+                    continue;
+                };
+                (debt, entry.assets.clone(), state.dirty.contains_key(&key))
             };
-            match result {
-                Ok(Health::Aave { health, debt_usd }) => {
-                    self.apply_screen(
-                        key,
-                        Screen {
-                            health,
-                            debt_usd,
-                            assets,
-                        },
-                        head,
-                        at,
-                        &mut candidates,
-                    )?;
-                }
+            let screen = match reading {
+                Ok(Health::Aave { health, debt_usd }) => Screen {
+                    health,
+                    debt_usd,
+                    assets,
+                },
                 Ok(Health::Venus {
                     liquidity,
                     shortfall,
-                }) => {
-                    let screen = venus_reading(liquidity, shortfall, debt, assets);
-                    if debt > 0.0 && (screen.health >= 1.10 || !shortfall.is_zero()) {
-                        refresh.push(key);
-                    } else {
-                        self.apply_screen(key, screen, head, at, &mut candidates)?;
-                    }
+                }) => venus_reading(liquidity, shortfall, debt, assets),
+                Err((_, error)) => {
+                    stats.failed += 1;
+                    self.failed_read(key, block, &error);
+                    continue;
                 }
-                Err((_, error)) => self.failed_read(key, block, &error),
+            };
+            if let Some(job) = self.candidate(key, &screen, head)? {
+                candidates.push(job);
             }
-        }
-        self.apply_screens(unknown, screens, head, at, &mut candidates)?;
-        let confirm_deadline = Instant::now() + Duration::from_secs(1);
-        let results =
-            borrowers::screen_accounts(&self.rpc, &refresh, block, confirm_deadline).await;
-        self.apply_screens(refresh, results, head, at, &mut candidates)?;
-
-        let position_deadline = Instant::now() + Duration::from_secs(1);
-        let groups = PROTOCOLS.map(|protocol| {
-            candidates
-                .iter()
-                .filter_map(|&(p, a)| (p == protocol).then_some(a))
-                .collect::<Vec<_>>()
-        });
-        let accounts = join_all(
-            PROTOCOLS
-                .into_iter()
-                .zip(&groups)
-                .map(|(protocol, addresses)| {
-                    borrowers::load_accounts_until(
-                        &self.rpc,
-                        protocol,
-                        addresses,
-                        block,
-                        Some(position_deadline),
-                    )
-                }),
-        )
-        .await;
-        let mut eligible = Vec::new();
-        for (protocol, results) in PROTOCOLS.into_iter().zip(accounts) {
-            for result in results {
-                match result {
-                    Ok(account) if account.debt_usd >= 500.0 && account.health < 1.0 => {
-                        eligible.push(account)
-                    }
-                    Ok(account) => {
-                        if account.debt_usd == 0.0 {
-                            self.schedule.borrow_mut().record(
-                                (protocol, account.borrower),
-                                at,
-                                block,
-                                Screen {
-                                    health: account.health,
-                                    debt_usd: 0.0,
-                                    assets: Vec::new(),
-                                },
-                            );
-                        }
-                        self.store
-                            .close_opportunity(protocol, account.borrower, block)?;
-                    }
-                    Err((address, error)) => self.failed_read((protocol, address), block, &error),
+            if !dirty {
+                let mut state = self.schedule.borrow_mut();
+                if key.0 == Protocol::Aave {
+                    state.record(key, now_ms(), block, screen);
+                } else if screen.health >= 1.10
+                    || state
+                        .screened_at
+                        .get(&key)
+                        .is_none_or(|checked| at.saturating_sub(*checked) >= 5_000)
+                {
+                    state.invalidate(key, block, now_ms());
                 }
             }
         }
-        Ok(eligible)
-    }
-
-    fn apply_screens(
-        &self,
-        keys: Vec<Key>,
-        results: Vec<Result<Screen>>,
-        head: &Head,
-        at: u64,
-        candidates: &mut Vec<Key>,
-    ) -> Result<()> {
-        for (key, result) in keys.into_iter().zip(results) {
-            match result {
-                Ok(screen) => self.apply_screen(key, screen, head, at, candidates)?,
-                Err(error) => {
-                    let mut state = self.schedule.borrow_mut();
-                    state.rotate(key, at);
-                    if state.dirty.contains_key(&key) && !state.far_at.contains_key(&key) {
-                        state.schedule_far(key, at + 500);
-                    }
-                    self.failed_read(key, head.number, &error.to_string());
-                }
-            }
-        }
-        Ok(())
+        Ok((candidates, stats))
     }
 
     fn failed_read(&self, key: Key, block: u64, error: &str) {
@@ -874,66 +1048,31 @@ impl Runtime {
     }
 }
 
-async fn process(
-    runtime: &Runtime,
-    mut latest: watch::Receiver<Latest>,
-    contracts: &Contracts,
-    probes: &[(&str, Rpc)],
-) -> Result<()> {
+async fn process(runtime: &Runtime, mut latest: watch::Receiver<Latest>) -> Result<()> {
     let mut prices = PriceWatch::default();
-    let mut cache = TrialCache::default();
-    let mut previous = 0;
-    let mut previous_received = None;
     loop {
         latest.changed().await?;
         let (sequence, head) = latest.borrow_and_update().clone().unwrap();
-        if let Some(HeadEvent::Skipped(count)) = skipped(previous, sequence) {
-            let from = previous_received.unwrap_or(head.received_ms);
-            runtime.store.record_gap(
-                from,
-                head.received_ms.max(from),
-                None,
-                None,
-                "skipped_heads",
-            )?;
-            log(
-                &runtime.logger,
-                "skipped_heads",
-                json!({"block": head.number, "count": count}),
-                None,
-            );
-        }
-        previous = sequence;
-        previous_received = Some(head.received_ms);
-
-        runtime.active_trial_block.store(head.number, Ordering::Release);
+        runtime.claimed.set(sequence);
+        runtime.trials.judging(head.number);
         let started = Instant::now();
-        let budget = BLOCK_MS.saturating_sub(now_ms().saturating_sub(head.received_ms));
-        let accounts = runtime
-            .judge_block(&head, started + Duration::from_millis(budget), &mut prices)
+        let (jobs, stats) = runtime
+            .judge_block(
+                &head,
+                started + Duration::from_millis(BLOCK_MS),
+                &mut prices,
+            )
             .await?;
         let judge_ms = elapsed_ms(started);
-        let trial_started = Instant::now();
-        for account in accounts {
-            let records = trial(
-                &runtime.rpc,
-                contracts,
-                &account,
-                At::LiveBlock(head.number),
-                None,
-                head.received_ms,
-                &mut cache,
-            )
-            .await;
-            runtime.store.insert_trial_batch(&records)?;
-        }
-        runtime.active_trial_block.store(0, Ordering::Release);
-        let trial_ms = elapsed_ms(trial_started);
+        let trial_ms = 0;
+        runtime.record_degraded(&head, stats)?;
         let recv_delay_ms =
             i64::try_from(i128::from(head.received_ms) - i128::from(head.block_time_ms))?;
         runtime
             .store
             .record_block_timing_signed(head.number, recv_delay_ms, judge_ms, trial_ms)?;
+        let trial_candidates = jobs.len();
+        let (trial_offered, trial_pending, trial_running) = runtime.trials.submit(jobs);
         let newer_received = latest
             .borrow()
             .as_ref()
@@ -943,11 +1082,22 @@ async fn process(
             "block",
             json!({
                 "block": head.number, "recv_delay_ms": recv_delay_ms,
-                "judge_ms": judge_ms, "trial_ms": trial_ms,
+                "judge_ms": judge_ms, "near": stats.near, "selected": stats.selected, "failed": stats.failed,
+                "prices": stats.prices, "price_failures": stats.price_failures,
+                "trial_candidates": trial_candidates, "trial_offered": trial_offered,
+                "trial_pending": trial_pending, "trial_running": trial_running,
                 "finished_ms": now_ms(), "newer_head_received_ms": newer_received,
             }),
             None,
         );
+    }
+}
+
+async fn persist_usage(runtime: &Runtime, probes: &[(&str, Rpc)]) -> Result<()> {
+    let mut timer = time::interval(Duration::from_secs(5));
+    timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    loop {
+        timer.tick().await;
         runtime.flush_usage(probes)?;
     }
 }
@@ -1021,7 +1171,7 @@ pub async fn run(cfg: Config) -> Result<()> {
 /// Optional feed of observed block numbers for the liquidation matcher. Consumers
 /// should fill gaps by number, including when a broadcast receiver reports lag.
 pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>) -> Result<()> {
-    let logger = Logger::new(&cfg.log_dir, cfg.archive_rpc_url.iter().cloned().collect());
+    let logger = Logger::background(&cfg.log_dir, cfg.archive_rpc_url.iter().cloned().collect())?;
     let db = cfg.state_dir.join("bot.sqlite");
     let runtime = Runtime::new(&db, logger, cfg.archive_rpc_url.clone())?;
     for protocol in PROTOCOLS {
@@ -1038,20 +1188,27 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let (send, latest) = watch::channel(None);
     let (stop_matcher, matcher_stop) = watch::channel(false);
     let mut ingestion = tokio::task::spawn_blocking({
-        let (db, logger, url, latest) = (db.clone(), runtime.logger.clone(), cfg.archive_rpc_url.clone(), latest.clone());
+        let (db, logger, url, latest) = (
+            db.clone(),
+            runtime.logger.clone(),
+            cfg.archive_rpc_url.clone(),
+            latest.clone(),
+        );
         let mut stop = matcher_stop.clone();
         let handle = tokio::runtime::Handle::current();
-        move || handle.block_on(async {
-            tokio::select! {
-                result = matcher::ingest(&db, logger, url, latest) => result,
-                _ = stop.changed() => Ok(()),
-            }
-        })
+        move || {
+            handle.block_on(async {
+                tokio::select! {
+                    result = matcher::ingest(&db, logger, url, latest) => result,
+                    _ = stop.changed() => Ok(()),
+                }
+            })
+        }
     });
     let mut resolver = cfg.archive_rpc_url.map(|url| tokio::task::spawn_blocking({
         let (db, logger, contracts) = (db.clone(), runtime.logger.clone(), contracts.clone());
         let mut stop = matcher_stop;
-        let active_trial_block = runtime.active_trial_block.clone();
+        let active_trial_block = runtime.trials.active.clone();
         let handle = tokio::runtime::Handle::current();
         move || handle.block_on(async {
             tokio::select! {
@@ -1060,16 +1217,38 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
             }
         })
     }));
+    let mut trial_worker = tokio::task::spawn_blocking({
+        let (db, logger, rpc, contracts, queue) = (
+            db.clone(),
+            runtime.logger.clone(),
+            runtime.trial_rpc.clone(),
+            contracts.clone(),
+            runtime.trials.clone(),
+        );
+        let mut stop = stop_matcher.subscribe();
+        let handle = tokio::runtime::Handle::current();
+        move || {
+            handle.block_on(async {
+                tokio::select! {
+                    result = trials::run(&db, &rpc, &logger, &contracts, &queue) => result,
+                    _ = stop.changed() => Ok(()),
+                }
+            })
+        }
+    });
+    let final_head = latest.clone();
     log(&runtime.logger, "start", json!({}), None);
     let outcome = tokio::select! {
         result = async { tokio::try_join!(
             receive_heads(&runtime, send, blocks),
-            process(&runtime, latest.clone(), &contracts, &probes),
+            process(&runtime, latest.clone()),
+            persist_usage(&runtime, &probes),
             follow(&runtime, Protocol::Venus, latest.clone()),
             follow(&runtime, Protocol::Aave, latest.clone()),
             sweep(&runtime, &db, latest),
             telemetry(&runtime, &probes),
         ) } => result.map(|_| ()),
+        result = &mut trial_worker => result.map_err(Into::into).and_then(|result| result),
         result = &mut ingestion => result.map_err(Into::into).and_then(|result| result),
         result = async {
             match resolver.as_mut() {
@@ -1080,6 +1259,11 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         result = tokio::signal::ctrl_c() => result.map_err(Into::into),
     };
     let _ = stop_matcher.send(true);
+    if !runtime.warmed.get()
+        && let Some((_, head)) = final_head.borrow().as_ref()
+    {
+        runtime.warmup_gap(head.number, now_ms())?;
+    }
     runtime.flush_usage(&probes)?;
     log(
         &runtime.logger,
@@ -1160,9 +1344,16 @@ mod tests {
             },
         );
         schedule.invalidate_prices(&[(Protocol::Aave, asset)], 11, 200);
-        assert!(schedule.hot(200).1.is_empty());
+        assert!(
+            schedule
+                .background_batch(200, &mut std::iter::empty())
+                .is_empty()
+        );
         schedule.invalidate_prices(&[(Protocol::Venus, asset)], 11, 200);
-        assert_eq!(schedule.hot(200).1, vec![borrower]);
+        assert_eq!(
+            schedule.background_batch(200, &mut std::iter::empty()),
+            vec![borrower]
+        );
 
         schedule.invalidate(borrower, 12, 201);
         schedule.record(
@@ -1175,7 +1366,10 @@ mod tests {
                 assets: vec![asset],
             },
         );
-        assert_eq!(schedule.hot(201).1, vec![borrower]);
+        assert_eq!(
+            schedule.background_batch(201, &mut std::iter::empty()),
+            vec![borrower]
+        );
         schedule.record(
             borrower,
             201,
@@ -1186,7 +1380,7 @@ mod tests {
                 assets: vec![asset],
             },
         );
-        assert_eq!(schedule.hot(201), (vec![borrower], Vec::new()));
+        assert_eq!(schedule.hot(1), vec![borrower]);
     }
 
     #[test]
@@ -1205,10 +1399,13 @@ mod tests {
         );
         let due = 301_000 + judge::far_jitter(borrower.1);
         assert_eq!(schedule.far.first(), Some(&(due, borrower)));
-        assert_eq!(schedule.hot(due), (Vec::new(), Vec::new()));
+        assert!(schedule.hot(1).is_empty());
         schedule.invalidate(borrower, 11, due);
         assert!(schedule.far.is_empty());
-        assert_eq!(schedule.hot(due).1, vec![borrower]);
+        assert_eq!(
+            schedule.background_batch(due, &mut std::iter::empty()),
+            vec![borrower]
+        );
     }
 
     #[test]
@@ -1239,7 +1436,7 @@ mod tests {
             schedule.background_batch(100, &mut [startup, near].into_iter()),
             vec![startup]
         );
-        assert_eq!(schedule.hot(100), (vec![near], Vec::new()));
+        assert_eq!(schedule.hot(1), vec![near]);
     }
 
     #[test]
@@ -1287,7 +1484,11 @@ mod tests {
             );
             assert!(schedule.watch[&key].assets.is_empty());
             schedule.invalidate_prices(&[(protocol, asset)], 3, 30);
-            assert!(schedule.hot(30).1.is_empty());
+            assert!(
+                schedule
+                    .background_batch(30, &mut std::iter::empty())
+                    .is_empty()
+            );
         }
     }
 
@@ -1355,7 +1556,190 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(accounts.is_empty());
+        assert!(accounts.0.is_empty());
         assert_eq!(runtime.rpc.usage(), vec![("eth_call".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn rotating_failed_near_reads_moves_them_back_without_leaking_far_entries() {
+        let mut schedule = Schedule::default();
+        let [first, second, far] =
+            [1, 2, 3].map(|id| (Protocol::Venus, Address::with_last_byte(id)));
+        for (key, health) in [(first, 1.0), (second, 1.0), (far, 1.3)] {
+            schedule.record(
+                key,
+                1,
+                1,
+                Screen {
+                    health,
+                    debt_usd: 700.0,
+                    assets: Vec::new(),
+                },
+            );
+        }
+        assert_eq!(schedule.hot(1), vec![first]);
+        schedule.rotate(first, 2);
+        schedule.rotate(far, 2);
+        assert_eq!(schedule.hot(2), vec![second, first]);
+        assert!(!schedule.debt.contains_key(&far));
+    }
+
+    #[test]
+    fn health_keeps_a_budget_and_selects_only_what_fits() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(450);
+        assert!(deadline - price_deadline(now, deadline) >= Duration::from_millis(225));
+        let aged = now + Duration::from_millis(250);
+        assert_eq!(
+            price_deadline(aged, deadline),
+            deadline - Duration::from_millis(225)
+        );
+        assert_eq!(near_limit(17, Duration::from_millis(330)), 17);
+        assert_eq!(near_limit(500, Duration::from_millis(330)), 300);
+        assert_eq!(near_limit(500, Duration::from_millis(225)), 150);
+        assert_eq!(near_limit(500, Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn price_moves_skip_dust_and_prioritize_unhealthy_eligible_accounts() {
+        let mut schedule = Schedule::default();
+        let asset = Address::with_last_byte(42);
+        let [dust, close, safer, urgent] =
+            [1, 2, 3, 4].map(|id| (Protocol::Aave, Address::with_last_byte(id)));
+        for (key, debt_usd, health) in [
+            (dust, 399.0, 0.8),
+            (close, 400.0, 0.7),
+            (safer, 600.0, 1.2),
+            (urgent, 500.0, 0.9),
+        ] {
+            schedule.record(
+                key,
+                1,
+                1,
+                Screen {
+                    health,
+                    debt_usd,
+                    assets: vec![asset],
+                },
+            );
+        }
+        schedule.invalidate_prices(&[(Protocol::Aave, asset)], 2, 2);
+        assert!(!schedule.dirty.contains_key(&dust));
+        assert_eq!(
+            schedule.background_batch(2, &mut std::iter::empty()),
+            vec![urgent, safer, close]
+        );
+        assert_eq!(schedule.hot(10), vec![urgent]);
+    }
+
+    #[test]
+    fn restart_warmup_skipped_degraded_and_follower_gaps_keep_exact_ranges() {
+        let dir = std::env::temp_dir().join(format!("task7-gaps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("bot.sqlite");
+        let runtime = Runtime::new(&db, Logger::new(&dir, vec![]), None).unwrap();
+        runtime.store.record_block_timing(9, 0, 0, 0).unwrap();
+        runtime
+            .store
+            .record_eligible(Protocol::Venus, Address::ZERO, 9, 100)
+            .unwrap();
+        let started = now_ms();
+        runtime.start_head(&head(12, started)).unwrap();
+        assert!(skipped_block(3, 2));
+        assert!(!skipped_block(3, 3));
+        runtime
+            .record_skipped(&head(13, started + 1), started + 2)
+            .unwrap();
+        runtime
+            .record_degraded(
+                &head(15, started + 3),
+                ReadStats {
+                    near: 20,
+                    selected: 10,
+                    failed: 8,
+                    prices: 2,
+                    price_failures: 0,
+                },
+            )
+            .unwrap();
+        runtime.warmup_gap(16, started + 4).unwrap();
+        let mut lag = 0;
+        runtime
+            .follower_gap(Protocol::Venus, 100, 131, &mut lag)
+            .unwrap();
+        runtime
+            .follower_gap(Protocol::Venus, 100, 132, &mut lag)
+            .unwrap();
+        runtime
+            .follower_gap(Protocol::Venus, 100, 133, &mut lag)
+            .unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let gaps: Vec<_> = conn
+            .prepare("SELECT reason, from_block, to_block FROM gaps ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            gaps,
+            [
+                ("restart".into(), 10, 11),
+                ("warmup".into(), 12, 16),
+                ("skipped_heads".into(), 13, 13),
+                ("judge_degraded".into(), 15, 15),
+                ("borrow_follower_lag".into(), 101, 132),
+            ]
+        );
+        let closed: i64 = conn
+            .query_row("SELECT closed_block FROM opportunities", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(closed, 12);
+        drop(conn);
+        drop(runtime);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_retries_end_and_overlap_finds_only_new_events() {
+        let mut attempts = 0;
+        assert!(
+            retry_archive(Duration::ZERO, async || {
+                attempts += 1;
+                anyhow::bail!("offline");
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(attempts, 3);
+        assert_eq!(follow_range(100, 110), (98, 110));
+        let borrower = Address::with_last_byte(1);
+        let mut seen = HashSet::new();
+        assert_eq!(
+            new_borrows(&mut seen, vec![(99, borrower)], 100),
+            vec![(99, borrower)]
+        );
+        assert_eq!(
+            new_borrows(
+                &mut seen,
+                vec![(99, borrower), (100, borrower), (101, borrower)],
+                101
+            ),
+            vec![(100, borrower), (101, borrower)]
+        );
+    }
+
+    #[test]
+    fn archive_usage_has_its_own_method_key() {
+        assert_eq!(usage_method(false, "eth_call"), "eth_call");
+        assert_eq!(usage_method(true, "eth_call"), "archive:eth_call");
     }
 }
