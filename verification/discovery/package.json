@@ -1,0 +1,17 @@
+{
+  "name": "discovery",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --import tsx --test test/*.test.ts",
+    "discover": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "viem": "^2.58.13"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  }
+}
