@@ -688,20 +688,23 @@ impl PriceWatch {
         assets
     }
 
-    fn note_failure(&mut self, key: Key, now: u64, permanent: bool) {
-        if permanent {
-            let (attempts, retry) = self.unavailable.entry(key).or_default();
-            *attempts = attempts.saturating_add(1);
-            if *attempts >= 3 {
-                *retry = now + 300_000;
+    fn note_failure(&mut self, key: Key, now: u64, permanent: bool) -> Option<u64> {
+        let (attempts, retry) = if permanent {
+            let state = self.unavailable.entry(key).or_default();
+            state.0 = state.0.saturating_add(1);
+            state
+        } else {
+            let state = self.unavailable.get_mut(&key)?;
+            if state.0 < 3 {
+                state.0 = 0;
             }
-        } else if let Some((attempts, retry)) = self.unavailable.get_mut(&key) {
-            if *attempts >= 3 {
-                *retry = now + 300_000;
-            } else {
-                *attempts = 0;
-            }
+            state
+        };
+        if *attempts >= 3 && now >= *retry {
+            *retry = now + 300_000;
+            return Some(*retry);
         }
+        None
     }
 
     fn observe(&mut self, readings: impl IntoIterator<Item = (Key, Option<U256>)>) -> Vec<Key> {
@@ -917,12 +920,33 @@ impl Runtime {
         Ok(())
     }
 
+    fn note_price_failure(
+        &self,
+        prices: &mut PriceWatch,
+        (protocol, asset): Key,
+        block: u64,
+        now: u64,
+        permanent: bool,
+    ) -> Result<()> {
+        if let Some(retry_ms) = prices.note_failure((protocol, asset), now, permanent) {
+            self.store.record_price_cooldown(protocol, asset, block, now, retry_ms)?;
+            log(
+                &self.logger,
+                "price_cooldown",
+                json!({"block": block, "protocol": protocol.as_str(), "asset": asset,
+                       "started_ms": now, "retry_ms": retry_ms}),
+                None,
+            );
+        }
+        Ok(())
+    }
+
     async fn prices(
         &self,
         block: u64,
         deadline: Instant,
         prices: &mut PriceWatch,
-    ) -> (Vec<Key>, usize, usize) {
+    ) -> Result<(Vec<Key>, usize, usize)> {
         let mut failures = 0;
         let discovery = borrowers::load_market_assets(&self.rpc, block, deadline).await;
         for (protocol, (markets, result)) in PROTOCOLS
@@ -966,7 +990,7 @@ impl Runtime {
                 let price = result.ok().filter(|price| !price.is_zero());
                 if price.is_none() {
                     failures += 1;
-                    prices.note_failure(key, now, permanent);
+                    self.note_price_failure(prices, key, block, now, permanent)?;
                     log(
                         &self.logger,
                         "price_read",
@@ -976,11 +1000,11 @@ impl Runtime {
                         Some("oracle price unavailable"),
                     );
                 }
-                (key, price)
+                Ok((key, price))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let moved = prices.observe(readings);
-        (moved, selected, failures)
+        Ok((moved, selected, failures))
     }
 
     fn candidate(&self, key: Key, screen: &Screen, head: &Head) -> Result<Option<Job>> {
@@ -1018,7 +1042,7 @@ impl Runtime {
         let block = head.number;
         let (moved, prices, price_failures) = self
             .prices(block, price_deadline(Instant::now(), deadline), prices)
-            .await;
+            .await?;
         let (near, count) = {
             let mut state = self.schedule.borrow_mut();
             state.invalidate_prices(&moved, block, at);
@@ -1804,6 +1828,31 @@ mod tests {
     fn archive_usage_has_its_own_method_key() {
         assert_eq!(usage_method(false, "eth_call"), "eth_call");
         assert_eq!(usage_method(true, "eth_call"), "archive:eth_call");
+    }
+
+    #[test]
+    fn entering_price_cooldown_is_logged_and_persisted() {
+        let dir = std::env::temp_dir().join(format!("task9-price-cooldown-{}", std::process::id()));
+        let runtime = Runtime::new(Path::new(":memory:"), Logger::new(&dir, Vec::new()), None).unwrap();
+        let key = (Protocol::Aave, Address::with_last_byte(15));
+        let mut prices = PriceWatch::default();
+        for now in 1..=3 {
+            runtime.note_price_failure(&mut prices, key, 12, now, true).unwrap();
+        }
+        let saved: (String, Vec<u8>, i64, i64, i64) = runtime.store.connection().query_row(
+            "SELECT protocol, asset, block, started_ms, retry_ms FROM price_cooldowns", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        ).unwrap();
+        assert_eq!(saved, ("Aave".into(), key.1.to_vec(), 12, 3, 300_003));
+        let logs: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .flat_map(|path| std::fs::read_to_string(path).unwrap().lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()).collect();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0]["action"], "price_cooldown");
+        assert_eq!(logs[0]["input"]["retry_ms"], 300_003);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

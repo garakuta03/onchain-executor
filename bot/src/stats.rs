@@ -62,6 +62,106 @@ pub struct Gap {
     pub from_block: Option<i64>,
     pub to_block: Option<i64>,
     pub reason: String,
+    pub ongoing: bool,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct GapCoverage {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub count_by_reason: BTreeMap<String, usize>,
+    pub ratio_by_reason: BTreeMap<String, f64>,
+    pub union_ratio: f64,
+}
+
+fn observed_timing(store: &Store, now: i64) -> Result<Option<(u64, i64)>> {
+    use rusqlite::OptionalExtension;
+    Ok(store.connection().query_row(
+        "SELECT block, recorded_ms FROM block_timings WHERE recorded_ms > 0 AND recorded_ms <= ?1
+         ORDER BY recorded_ms DESC, rowid DESC LIMIT 1",
+        [now], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)),
+    ).optional()?)
+}
+
+fn ongoing_gap(now: i64, last_recorded: Option<i64>) -> Option<Gap> {
+    last_recorded
+        .filter(|last| now - last > 30_000)
+        .map(|last| Gap {
+            from_ms: last,
+            to_ms: now,
+            from_block: None,
+            to_block: None,
+            reason: "downtime".into(),
+            ongoing: true,
+        })
+}
+
+fn read_gap(r: &Row<'_>) -> rusqlite::Result<Gap> {
+    Ok(Gap {
+        from_ms: r.get(0)?,
+        to_ms: r.get(1)?,
+        from_block: r.get(2)?,
+        to_block: r.get(3)?,
+        reason: r.get(4)?,
+        ongoing: false,
+    })
+}
+
+fn gap_coverage(
+    store: &Store,
+    start: i64,
+    end: i64,
+    now: i64,
+    ongoing: Option<Gap>,
+) -> Result<GapCoverage> {
+    let end = end.min(now).max(start);
+    let mut gaps = if end > start {
+        query(
+            store,
+            "SELECT from_ms, to_ms, from_block, to_block, reason FROM gaps
+             WHERE to_ms >= ?1 AND (to_ms > ?1 OR from_ms = ?1) AND from_ms < ?2",
+            params![start, end],
+            read_gap,
+        )?
+    } else {
+        Vec::new()
+    };
+    if let Some(gap) = ongoing
+        && gap.from_ms < end
+        && start < end
+    {
+        gaps.push(gap);
+    }
+    gaps.sort_by_key(|gap| (gap.from_ms, gap.to_ms));
+    let mut reasons = BTreeMap::new();
+    let mut union = (start, 0);
+    fn accumulate((until, total): &mut (i64, i64), from: i64, to: i64) {
+        *total += (to - from.max(*until)).max(0);
+        *until = (*until).max(to);
+    }
+    for gap in &gaps {
+        let (count, coverage) = reasons.entry(gap.reason.clone()).or_insert((0, (start, 0)));
+        *count += 1;
+        let to = gap.to_ms.min(end);
+        accumulate(coverage, gap.from_ms, to);
+        accumulate(&mut union, gap.from_ms, to);
+    }
+    let span = (end - start).max(1) as f64;
+    let count_by_reason = reasons
+        .iter()
+        .map(|(reason, (count, _))| (reason.clone(), *count))
+        .collect();
+    let ratio_by_reason = reasons
+        .into_iter()
+        .map(|(reason, (_, (_, duration)))| (reason, duration as f64 / span))
+        .collect();
+    Ok(GapCoverage {
+        from_ms: start,
+        to_ms: end,
+        count_by_reason,
+        ratio_by_reason,
+        union_ratio: union.1 as f64 / span,
+    })
 }
 
 #[derive(Serialize)]
@@ -72,6 +172,7 @@ pub struct Health {
     pub gaps: Vec<Gap>,
     pub gap_window_from_ms: u64,
     pub gap_window_to_ms: u64,
+    pub gap_count_by_reason: BTreeMap<String, usize>,
     pub gap_ratio_by_reason: BTreeMap<String, f64>,
     pub rpc_usage_utc_day: String,
     pub rpc_calls_by_method: BTreeMap<String, i64>,
@@ -84,44 +185,31 @@ pub fn health(store: &Store, now_ms: u64) -> Result<Health> {
     let from = now_ms.saturating_sub(HOUR_MS);
     let window_start = i64::try_from(from)?;
     let window_end = i64::try_from(now_ms)?;
-    let last = store.last_block_timing()?;
-    let running = store.connection().query_row(
-        "SELECT EXISTS(SELECT 1 FROM block_timings WHERE recorded_ms BETWEEN ?1 AND ?2 AND recorded_ms > 0)",
-        params![(window_end - 30_000).max(0), window_end], |row| row.get(0),
+    let observed = observed_timing(store, window_end)?;
+    let last = match observed {
+        Some((block, time)) => Some((block, time as u64)),
+        None => store.last_block_timing()?,
+    };
+    let running = observed.is_some_and(|(_, time)| window_end - time <= 30_000);
+    let last_recorded = observed.map(|(_, time)| time);
+    let coverage = gap_coverage(
+        store,
+        window_start,
+        window_end,
+        window_end,
+        ongoing_gap(window_end, last_recorded),
     )?;
-    let gaps = query(
+    let ongoing = ongoing_gap(window_end, last_recorded);
+    let mut gaps = query(
         store,
         "SELECT from_ms, to_ms, from_block, to_block, reason FROM gaps
-        WHERE from_ms <= ?2 AND to_ms >= ?1 ORDER BY reason, from_ms, to_ms",
-        params![window_start, window_end],
-        |r| {
-            Ok(Gap {
-                from_ms: r.get(0)?,
-                to_ms: r.get(1)?,
-                from_block: r.get(2)?,
-                to_block: r.get(3)?,
-                reason: r.get(4)?,
-            })
-        },
+         WHERE from_ms <= ?1 ORDER BY from_ms DESC, rowid DESC LIMIT ?2",
+        params![window_end, 20 - i64::from(ongoing.is_some())],
+        read_gap,
     )?;
-    let mut coverage = BTreeMap::new();
-    for gap in &gaps {
-        let (covered_until, duration) = coverage
-            .entry(gap.reason.clone())
-            .or_insert((window_start, 0i64));
-        let end = gap.to_ms.min(window_end);
-        *duration += (end - gap.from_ms.max(*covered_until)).max(0);
-        *covered_until = (*covered_until).max(end);
+    if let Some(gap) = ongoing {
+        gaps.insert(0, gap);
     }
-    let gap_ratio_by_reason = coverage
-        .into_iter()
-        .map(|(reason, (_, duration))| {
-            (
-                reason,
-                duration as f64 / now_ms.saturating_sub(from).max(1) as f64,
-            )
-        })
-        .collect();
     let rpc_usage_utc_day = utc_day(now_ms / DAY_MS);
     let rpc_calls_by_method: BTreeMap<String, i64> = query(
         store,
@@ -151,7 +239,8 @@ pub fn health(store: &Store, now_ms: u64) -> Result<Health> {
         gaps,
         gap_window_from_ms: from,
         gap_window_to_ms: now_ms,
-        gap_ratio_by_reason,
+        gap_count_by_reason: coverage.count_by_reason,
+        gap_ratio_by_reason: coverage.ratio_by_reason,
         rpc_usage_utc_day,
         rpc_calls_by_method,
         public_rpc_calls,
@@ -160,18 +249,62 @@ pub fn health(store: &Store, now_ms: u64) -> Result<Health> {
     })
 }
 
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ReplayCounts {
+    pub estimated: i64,
+    pub pending: i64,
+    pub completed_without_estimate: i64,
+}
+
+const REPLAY_CLASSES: &str = "class IN ('MidBlock', 'Missed', 'Late')";
+
+#[derive(Default)]
+struct Profits {
+    live: f64,
+    winner_gas: f64,
+    replay: f64,
+}
+
+fn matched_profits(
+    store: &Store,
+    (start, end): (i64, i64),
+    by_day: bool,
+) -> Result<Vec<(String, String, Profits)>> {
+    query(store,
+        "WITH events AS (
+            SELECT *, CASE WHEN ?3 THEN date(block_time_ms / 1000.0, 'unixepoch', '+9 hours') ELSE '' END AS day
+            FROM actual_liquidations WHERE block_time_ms >= ?1 AND block_time_ms < ?2
+         ), best AS (
+            SELECT day, protocol, max(live_net_usd) AS live, max(winner_net_usd) AS winner, 0 AS replay
+            FROM events WHERE live_net_usd > 0 OR winner_net_usd > 0
+            GROUP BY day, protocol, borrower, coalesce(json_extract(facts, '$.selected_state_block'), block - 1)
+            UNION ALL
+            SELECT day, protocol, 0, 0, max(estimate_net_usd)
+            FROM events WHERE estimate_net_usd > 0
+            GROUP BY day, protocol, borrower, coalesce(json_extract(estimate_detail, '$.state_block'),
+                CASE WHEN class = 'MidBlock' THEN block ELSE block - 1 END)
+         ) SELECT day, protocol, sum(max(coalesce(live, 0), 0)), sum(max(coalesce(winner, 0), 0)), sum(replay)
+           FROM best GROUP BY day, protocol",
+        params![start,end,by_day], |r| Ok((r.get(0)?, r.get(1)?, Profits {
+            live: r.get(2)?, winner_gas: r.get(3)?, replay: r.get(4)?,
+        })))
+}
+
 #[derive(Default, Serialize)]
 pub struct DailyRow {
     pub day: String,
     pub protocol: String,
     pub opportunities: i64,
+    pub opportunity_borrowers: i64,
     pub closed_without_liquidation: i64,
+    pub unknown_outcome: i64,
     pub classes: BTreeMap<String, i64>,
     pub received_classes: BTreeMap<String, i64>,
     pub expected_profit_usd: f64,
     pub live_matched_profit_usd: f64,
     pub live_winner_gas_profit_usd: f64,
     pub after_the_fact_profit_usd: f64,
+    pub replays: ReplayCounts,
     pub events: i64,
     pub borrowers: i64,
     pub transactions: i64,
@@ -179,41 +312,67 @@ pub struct DailyRow {
 
 // A watch episode's last observed state can be liquidated in the next block.
 const MATCHED_ACTUAL: &str = "a.protocol = o.protocol AND a.borrower = o.borrower
-    AND a.block BETWEEN o.first_block AND min(o.last_block + 1, coalesce(o.closed_block, o.last_block + 1))";
+    AND a.block BETWEEN o.first_block AND coalesce(o.closed_block, o.last_block + 1)";
 
 pub fn daily(store: &Store, from: &str, to: &str) -> Result<Vec<DailyRow>> {
     let range = bounds(store, from, to)?;
     let mut days = BTreeMap::new();
+    let has_restart_markers: bool = store.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'restart_closed_opportunities')",
+        [],
+        |r| r.get(0),
+    )?;
+    let restart_marker = if has_restart_markers {
+        "OR EXISTS (SELECT 1 FROM restart_closed_opportunities r
+            WHERE r.protocol = o.protocol AND r.borrower = o.borrower AND r.first_block = o.first_block)"
+    } else {
+        ""
+    };
     let opportunity_sql = format!(
         "WITH episodes AS (
-            SELECT date(o.opened_ms / 1000.0, 'unixepoch', '+9 hours') AS day, o.protocol,
+            SELECT date(o.opened_ms / 1000.0, 'unixepoch', '+9 hours') AS day, o.protocol, o.borrower,
                 o.closed_block IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM actual_liquidations a WHERE {MATCHED_ACTUAL}
-                ) AS closed_without_liquidation,
+                ) AS closed_without_event,
+                (EXISTS (
+                    SELECT 1 FROM gaps g
+                    WHERE g.to_block >= o.first_block AND g.from_block <= o.closed_block
+                ) OR EXISTS (
+                    SELECT 1 FROM gaps g
+                    WHERE g.from_block IS NULL AND g.to_ms >= o.opened_ms
+                      AND g.from_ms <= (SELECT recorded_ms FROM block_timings b
+                        WHERE b.block >= o.closed_block AND b.recorded_ms > 0
+                        ORDER BY b.block, b.recorded_ms LIMIT 1)
+                ) {restart_marker}) AS interrupted,
                 (SELECT max(t.net_usd) FROM trials t WHERE t.protocol = o.protocol
                  AND t.borrower = o.borrower AND t.state_block BETWEEN o.first_block AND o.last_block
                  AND t.error IS NULL AND t.net_usd > 0) AS best
             FROM opportunities o WHERE o.opened_ms >= ?1 AND o.opened_ms < ?2
-         ) SELECT day, protocol, count(*), sum(closed_without_liquidation), coalesce(sum(best), 0.0)
+         ) SELECT day, protocol, count(*), count(DISTINCT borrower),
+                  sum(closed_without_event AND NOT interrupted), sum(closed_without_event AND interrupted),
+                  coalesce(sum(best), 0.0)
            FROM episodes GROUP BY day, protocol");
     for row in query(store, &opportunity_sql, params![range.0, range.1], |r| {
         Ok(DailyRow {
             day: r.get(0)?,
             protocol: r.get(1)?,
             opportunities: r.get(2)?,
-            closed_without_liquidation: r.get(3)?,
-            expected_profit_usd: r.get(4)?,
+            opportunity_borrowers: r.get(3)?,
+            closed_without_liquidation: r.get(4)?,
+            unknown_outcome: r.get(5)?,
+            expected_profit_usd: r.get(6)?,
             ..DailyRow::default()
         })
     })? {
         days.insert((row.day.clone(), row.protocol.clone()), row);
     }
-    let actual_sql = "WITH events AS (
+    let actual_sql = format!("WITH events AS (
         SELECT *, date(block_time_ms / 1000.0, 'unixepoch', '+9 hours') AS day
         FROM actual_liquidations WHERE block_time_ms >= ?1 AND block_time_ms < ?2
     ) SELECT day, protocol, count(*), count(DISTINCT borrower), count(DISTINCT tx_hash),
-        sum(max(coalesce(live_net_usd, 0), 0)), sum(max(coalesce(winner_net_usd, 0), 0)),
-        sum(max(coalesce(estimate_net_usd, 0), 0)),
+        count(*) FILTER (WHERE estimate_net_usd IS NOT NULL),
+        count(*) FILTER (WHERE {REPLAY_CLASSES} AND estimate_net_usd IS NULL AND estimate_detail IS NULL),
+        count(*) FILTER (WHERE {REPLAY_CLASSES} AND estimate_net_usd IS NULL AND estimate_detail IS NOT NULL),
         (SELECT json_group_object(class, n) FROM (
             SELECT class, count(*) AS n FROM events e WHERE e.day = a.day AND e.protocol = a.protocol GROUP BY class
         )),
@@ -221,18 +380,20 @@ pub fn daily(store: &Store, from: &str, to: &str) -> Result<Vec<DailyRow>> {
             SELECT received_class, count(*) AS n FROM events e
             WHERE e.day = a.day AND e.protocol = a.protocol AND received_class IS NOT NULL GROUP BY received_class
         ))
-        FROM events a GROUP BY day, protocol";
-    for (day, protocol, events, borrowers, transactions, live, winner, replay, classes, received) in
-        query(store, actual_sql, params![range.0, range.1], |r| {
+        FROM events a GROUP BY day, protocol");
+    for (day, protocol, events, borrowers, transactions, replays, classes, received) in
+        query(store, &actual_sql, params![range.0, range.1], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get(2)?,
                 r.get(3)?,
                 r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
+                ReplayCounts {
+                    estimated: r.get(5)?,
+                    pending: r.get(6)?,
+                    completed_without_estimate: r.get(7)?,
+                },
                 r.get::<_, String>(8)?,
                 r.get::<_, String>(9)?,
             ))
@@ -248,13 +409,43 @@ pub fn daily(store: &Store, from: &str, to: &str) -> Result<Vec<DailyRow>> {
         row.events = events;
         row.borrowers = borrowers;
         row.transactions = transactions;
-        row.live_matched_profit_usd = live;
-        row.live_winner_gas_profit_usd = winner;
-        row.after_the_fact_profit_usd = replay;
+        row.replays = replays;
         row.classes = serde_json::from_str(&classes)?;
         row.received_classes = serde_json::from_str(&received)?;
     }
+    for (day, protocol, profit) in matched_profits(store, range, true)? {
+        if let Some(row) = days.get_mut(&(day, protocol)) {
+            row.live_matched_profit_usd = profit.live;
+            row.live_winner_gas_profit_usd = profit.winner_gas;
+            row.after_the_fact_profit_usd = profit.replay;
+        }
+    }
     Ok(days.into_values().collect())
+}
+
+#[derive(Serialize)]
+pub struct DailySummary {
+    pub rows: Vec<DailyRow>,
+    pub coverage: GapCoverage,
+}
+
+pub fn daily_summary(store: &Store, from: &str, to: &str) -> Result<DailySummary> {
+    daily_summary_at(store, from, to, now_ms())
+}
+
+fn daily_summary_at(store: &Store, from: &str, to: &str, now: u64) -> Result<DailySummary> {
+    let (start, end) = bounds(store, from, to)?;
+    let rows = daily(store, from, to)?;
+    Ok(DailySummary {
+        rows,
+        coverage: coverage_at(store, start, end, now)?,
+    })
+}
+
+fn coverage_at(store: &Store, start: i64, end: i64, now: u64) -> Result<GapCoverage> {
+    let now = i64::try_from(now)?;
+    let last = observed_timing(store, now)?.map(|(_, time)| time);
+    gap_coverage(store, start, end, now, ongoing_gap(now, last))
 }
 
 #[derive(Serialize)]
@@ -332,52 +523,98 @@ fn latency(mut values: Vec<f64>) -> Latency {
 pub struct MissSummary {
     pub reasons: BTreeMap<String, i64>,
     pub after_the_fact_profit_usd: f64,
+    pub replays: ReplayCounts,
+    pub coverage: GapCoverage,
     pub receive_delay_ms: Latency,
     pub judge_ms: Latency,
     pub trial_ms: Latency,
 }
 
-pub fn report(store: &Store, from: &str, to: &str) -> Result<(Vec<DailyRow>, MissSummary)> {
+pub fn report(store: &Store, from: &str, to: &str) -> Result<(DailySummary, MissSummary)> {
     let snapshot = store.connection().unchecked_transaction()?;
-    let result = (daily(store, from, to)?, misses(store, from, to)?);
+    let now = now_ms();
+    let result = (
+        daily_summary_at(store, from, to, now)?,
+        misses_at(store, from, to, now)?,
+    );
     snapshot.commit()?;
     Ok(result)
 }
 
 pub fn misses(store: &Store, from: &str, to: &str) -> Result<MissSummary> {
+    misses_at(store, from, to, now_ms())
+}
+
+fn misses_at(store: &Store, from: &str, to: &str, now: u64) -> Result<MissSummary> {
     let (start, end) = bounds(store, from, to)?;
-    let buckets = query(store,
-        "SELECT coalesce(reason, class) AS label, count(*), sum(max(coalesce(estimate_net_usd, 0), 0))
+    let sql = format!(
+        "SELECT class, coalesce(reason, class), count(*),
+                count(*) FILTER (WHERE estimate_net_usd IS NOT NULL),
+                count(*) FILTER (WHERE {REPLAY_CLASSES} AND estimate_net_usd IS NULL AND estimate_detail IS NULL),
+                count(*) FILTER (WHERE {REPLAY_CLASSES} AND estimate_net_usd IS NULL AND estimate_detail IS NOT NULL)
          FROM actual_liquidations WHERE block_time_ms >= ?1 AND block_time_ms < ?2
-         AND class IN ('MidBlock', 'Missed', 'Late', 'Unprofitable') GROUP BY label",
-        params![start, end], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, f64>(2)?)))?;
+         AND class IN ('MidBlock', 'Missed', 'Late', 'Unprofitable') GROUP BY class, reason");
+    let buckets = query(store, &sql, params![start, end], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            ReplayCounts {
+                estimated: r.get(3)?,
+                pending: r.get(4)?,
+                completed_without_estimate: r.get(5)?,
+            },
+        ))
+    })?;
     let mut reasons = BTreeMap::new();
-    let mut after_the_fact_profit_usd = 0.0;
-    for (reason, count, profit) in buckets {
-        reasons.insert(reason, count);
-        after_the_fact_profit_usd += profit;
+    let mut replays = ReplayCounts::default();
+    for (class, reason, count, counts) in buckets {
+        let label = if class == "Unprofitable" {
+            reason
+                .split(['(', ':'])
+                .next()
+                .unwrap_or(&reason)
+                .trim()
+                .to_owned()
+        } else {
+            reason
+        };
+        *reasons.entry(label).or_insert(0) += count;
+        replays.estimated += counts.estimated;
+        replays.pending += counts.pending;
+        replays.completed_without_estimate += counts.completed_without_estimate;
     }
+    let after_the_fact_profit_usd = matched_profits(store, (start, end), false)?
+        .into_iter()
+        .map(|(_, _, profit)| profit.replay)
+        .sum();
     let mut receive = Vec::new();
     let mut judge = Vec::new();
-    let mut trial = Vec::new();
     let mut stmt = store.connection().prepare(
-        "SELECT recv_delay_ms, judge_ms, trial_ms
+        "SELECT recv_delay_ms, judge_ms
         FROM block_timings WHERE recorded_ms >= ?1 AND recorded_ms < ?2 AND recorded_ms > 0",
     )?;
     let mut timings = stmt.query(params![start, end])?;
     while let Some(row) = timings.next()? {
         receive.push(row.get(0)?);
         judge.push(row.get(1)?);
-        trial.push(row.get(2)?);
     }
+    let trial = query(store,
+        "SELECT max(finished_ms - started_ms) FROM trials
+         WHERE finished_ms >= ?1 AND finished_ms < ?2 AND started_ms > 0 AND finished_ms >= started_ms
+         GROUP BY protocol, borrower, state_block",
+        params![start,end], |r| r.get(0))?;
     Ok(MissSummary {
         reasons,
         after_the_fact_profit_usd,
+        replays,
+        coverage: coverage_at(store, start, end, now)?,
         receive_delay_ms: latency(receive),
         judge_ms: latency(judge),
         trial_ms: latency(trial),
     })
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,6 +701,187 @@ mod tests {
         assert_eq!(latest[1].liquidation_block, Some(4));
         assert_eq!(latest[1].blocks_to_liquidation, Some(3));
         assert_eq!(latest[1].trial_count, 2);
+    }
+
+    #[test]
+    fn matched_profit_takes_max_per_borrower_and_state_block() {
+        let store = Store::open(":memory:").unwrap();
+        let conn = store.connection();
+        conn.execute_batch(
+            "INSERT INTO actual_liquidations
+              (protocol, tx_hash, log_index, block, tx_index, block_time_ms, received_ms, borrower,
+               liquidator, debt, collateral, repay, gas_price, class, facts, live_net_usd,
+               winner_net_usd, estimate_net_usd, estimate_detail)
+             VALUES
+               ('Venus', X'01', 0, 10, 0, 55000000, 0, X'01', X'00', X'00', X'00', '1', '1', 'InTime',
+                 json_object('selected_state_block', 8), 5, 7, NULL, NULL),
+               ('Venus', X'01', 1, 10, 0, 55000000, 0, X'01', X'00', X'00', X'00', '1', '1', 'InTime',
+                 json_object('selected_state_block', 8), 9, 6, NULL, NULL),
+               ('Venus', X'01', 2, 10, 0, 55000000, 0, X'01', X'00', X'00', X'00', '1', '1', 'InTime',
+                 json_object('selected_state_block', 9), 2, 1, NULL, NULL),
+               ('Venus', X'01', 3, 10, 0, 55000000, 0, X'01', X'00', X'00', X'00', '1', '1', 'Late',
+                 NULL, NULL, NULL, 15, json_object('state_block', 9)),
+               ('Venus', X'02', 0, 10, 1, 55000000, 0, X'01', X'00', X'00', X'00', '1', '1', 'Missed',
+                 NULL, NULL, NULL, 25, json_object('state_block', 9)),
+               ('Venus', X'02', 1, 10, 1, 55000000, 0, X'02', X'00', X'00', X'00', '1', '1', 'Missed',
+                 NULL, NULL, NULL, 3, json_object('state_block', 9)),
+               ('Venus', X'02', 2, 10, 1, 55000000, 0, X'02', X'00', X'00', X'00', '1', '1', 'Late',
+                 NULL, NULL, NULL, NULL, NULL),
+               ('Venus', X'02', 3, 10, 1, 55000000, 0, X'03', X'00', X'00', X'00', '1', '1', 'Late',
+                 NULL, NULL, NULL, NULL, json_object('state_block', 9));",
+        ).unwrap();
+        let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
+        let row = &rows[0];
+        assert_eq!(row.events, 8);
+        assert_eq!(row.live_matched_profit_usd, 11.0);
+        assert_eq!(row.live_winner_gas_profit_usd, 8.0);
+        assert_eq!(row.after_the_fact_profit_usd, 28.0);
+        assert_eq!(row.replays.estimated, 3);
+        assert_eq!(row.replays.pending, 1);
+        assert_eq!(row.replays.completed_without_estimate, 1);
+        let misses = misses(&store, "1970-01-02", "1970-01-02").unwrap();
+        assert_eq!(misses.after_the_fact_profit_usd, 28.0);
+        assert_eq!(misses.replays, row.replays);
+    }
+
+    #[test]
+    fn health_shows_latest_twenty_gaps_and_counts_all_coverage() {
+        let store = Store::open(":memory:").unwrap();
+        let now = 54_600_000;
+        store
+            .connection()
+            .execute(
+                "INSERT INTO block_timings VALUES (10, 0, 0, 0, ?1)",
+                [(now - 120_000) as i64],
+            )
+            .unwrap();
+        for start in 0..25 {
+            let from = 54_000_000 + start * 1_000;
+            store
+                .record_gap(from, from + 1_000, None, None, "warmup")
+                .unwrap();
+        }
+        store
+            .record_gap(now - 180_000, now - 60_000, None, None, "judge_degraded")
+            .unwrap();
+        let health = health(&store, now).unwrap();
+        assert!(!health.running);
+        assert_eq!(health.gaps.len(), 20);
+        assert_eq!(health.gap_count_by_reason["warmup"], 25);
+        assert_eq!(health.gap_count_by_reason["downtime"], 1);
+        assert_eq!(health.gaps[0].reason, "downtime");
+        assert!(health.gaps[0].ongoing);
+        assert_eq!(health.gaps[0].from_ms, 54_480_000);
+        assert_eq!(health.gaps[1].reason, "judge_degraded");
+        let later = super::health(&store, now + HOUR_MS).unwrap();
+        assert!(!later.gap_count_by_reason.contains_key("warmup"));
+        assert_eq!(later.gaps.len(), 20);
+        let daily = daily_summary_at(&store, "1970-01-02", "1970-01-02", now).unwrap();
+        let misses = misses_at(&store, "1970-01-02", "1970-01-02", now).unwrap();
+        assert_eq!(daily.coverage, misses.coverage);
+        assert_eq!(daily.coverage.ratio_by_reason["downtime"], 0.2);
+        assert_eq!(daily.coverage.ratio_by_reason["judge_degraded"], 0.2);
+        assert_eq!(daily.coverage.union_ratio, 205_000.0 / 600_000.0);
+    }
+
+    #[test]
+    fn trial_latency_is_per_job_and_groups_revert_details_by_name() {
+        let store = Store::open(":memory:").unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "INSERT INTO block_timings VALUES (1, 1, 2, 0, 55000000), (2, 1, 2, 999, 55000100);
+             INSERT INTO trials
+             (protocol, borrower, state_block, head_received_ms, started_ms, finished_ms,
+              debt, collateral, repay, gas_used, gas_estimated, gas_price)
+             VALUES ('Venus', X'01', 1, 55000000, 55000010, 55000020, X'00', X'00', '1', 1, 0, '1'),
+                    ('Venus', X'01', 1, 55000000, 55000010, 55000050, X'00', X'00', '1', 1, 0, '1'),
+                    ('Venus', X'02', 1, 55000000, 55000010, 55000030, X'00', X'00', '1', 1, 0, '1');
+             INSERT INTO actual_liquidations
+             (protocol, tx_hash, log_index, block, tx_index, block_time_ms, received_ms,
+              borrower, liquidator, debt, collateral, repay, gas_price, class, reason)
+             VALUES ('Venus', X'01', 0, 2, 0, 55000000, 0, X'01', X'00', X'00', X'00', '1', '1',
+                     'Unprofitable', 'VenusError (0x01)'),
+                    ('Venus', X'02', 0, 2, 0, 55000000, 0, X'02', X'00', X'00', X'00', '1', '1',
+                     'Unprofitable', 'VenusError (0x02)');",
+            )
+            .unwrap();
+        let summary = misses(&store, "1970-01-02", "1970-01-02").unwrap();
+        assert_eq!(summary.trial_ms.samples, 2);
+        assert_eq!(summary.trial_ms.median, Some(30.0));
+        assert_eq!(summary.trial_ms.p95, Some(40.0));
+        assert_eq!(summary.reasons, BTreeMap::from([("VenusError".into(), 2)]));
+    }
+
+    #[test]
+    fn closed_episodes_use_close_block_and_uncertain_episodes_stay_unknown() {
+        use crate::store::Protocol;
+        use alloy::primitives::Address;
+        let store = Store::open(":memory:").unwrap();
+        let protocol = Protocol::Venus;
+        let [matched, interrupted, restart, reliable] = [1, 2, 3, 4].map(Address::with_last_byte);
+        for borrower in [matched, interrupted, reliable] {
+            store
+                .record_eligible(protocol, borrower, 10, 55000000)
+                .unwrap();
+        }
+        store.close_opportunity(protocol, matched, 15).unwrap();
+        store.close_opportunity(protocol, interrupted, 13).unwrap();
+        store.close_opportunity(protocol, reliable, 10).unwrap();
+        store
+            .record_eligible(protocol, reliable, 22, 55000020)
+            .unwrap();
+        store.close_opportunity(protocol, reliable, 25).unwrap();
+        store
+            .record_eligible(protocol, restart, 27, 55000030)
+            .unwrap();
+        store.close_all_opportunities(30).unwrap();
+        store
+            .record_gap(55000001, 55000002, 12, 12, "skipped_heads")
+            .unwrap();
+        store.connection().execute_batch(
+            "INSERT INTO actual_liquidations
+             (protocol, tx_hash, log_index, block, tx_index, block_time_ms, received_ms, borrower,
+              liquidator, debt, collateral, repay, gas_price)
+             SELECT protocol, X'01', 0, 14, 0, 55000002, 0, borrower, X'00', X'00', X'00', '1', '1'
+             FROM opportunities WHERE protocol = 'Venus' AND first_block = 10 AND closed_block = 15;",
+        ).unwrap();
+        let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
+        let row = &rows[0];
+        assert_eq!(row.opportunities, 5);
+        assert_eq!(row.opportunity_borrowers, 4);
+        assert_eq!(row.closed_without_liquidation, 2);
+        assert_eq!(row.unknown_outcome, 2);
+        assert!(
+            recent(&store, 5)
+                .unwrap()
+                .iter()
+                .any(|row| row.liquidation_block == Some(14))
+        );
+    }
+
+    #[test]
+    fn store_indexes_reporting_ranges() {
+        let store = Store::open(":memory:").unwrap();
+        for (table, index) in [
+            ("block_timings", "block_timings_by_recorded_ms"),
+            ("trials", "trials_by_finished_ms"),
+            ("opportunities", "opportunities_by_opened_ms"),
+            ("actual_liquidations", "actual_by_block_time_ms"),
+            ("actual_liquidations", "actual_by_borrower_block"),
+            ("gaps", "gaps_by_to_ms"),
+            ("gaps", "gaps_by_from_ms"),
+        ] {
+            let present: bool = store
+                .connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1) WHERE name = ?2)",
+                    [table, index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(present, "missing {index}");
+        }
     }
 
     #[test]

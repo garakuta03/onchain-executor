@@ -105,33 +105,46 @@ fn owner_report(state: &Path, from: Option<String>, to: Option<String>) -> Resul
         let store = Store::open_readonly(state.join("bot.sqlite"))?;
         let (daily, misses) = stats::report(&store, from, &to)?;
         println!("Daily summary ({from} through {to}, JST)");
-        if daily.is_empty() {
+        if daily.rows.is_empty() {
             println!("  No opportunities or liquidation events.");
         }
-        for row in daily {
+        for row in daily.rows {
             println!(
-                "  {} {} | {} opportunities, {} closed without liquidation | {} events, {} borrowers, {} transactions",
+                "  {} {} | {} opportunities across {} borrowers, {} closed without liquidation, {} unknown outcomes | {} events, {} liquidated borrowers, {} transactions",
                 row.day,
                 row.protocol,
                 row.opportunities,
+                row.opportunity_borrowers,
                 row.closed_without_liquidation,
+                row.unknown_outcome,
                 row.events,
                 row.borrowers,
                 row.transactions
             );
             println!(
-                "    Expected live trial profit USD {:.2} | Matched live USD {:.2} | Winner gas USD {:.2} | After the fact USD {:.2}",
+                "    Expected live trial profit USD {:.2} | Matched live USD {:.2} | Winner gas USD {:.2}",
                 row.expected_profit_usd,
                 row.live_matched_profit_usd,
-                row.live_winner_gas_profit_usd,
-                row.after_the_fact_profit_usd
+                row.live_winner_gas_profit_usd
             );
+            print_replays("    ", row.after_the_fact_profit_usd, &row.replays);
             for (class, count) in row.classes {
                 println!("    {class} {count}");
             }
             for (class, count) in row.received_classes {
                 println!("    Receipt deadline {class} {count}");
             }
+        }
+        println!(
+            "  Gap coverage across all reasons {:.2}%",
+            daily.coverage.union_ratio * 100.0
+        );
+        for (reason, ratio) in &daily.coverage.ratio_by_reason {
+            println!(
+                "    {reason} {:.2}% ({} gaps)",
+                ratio * 100.0,
+                daily.coverage.count_by_reason[reason]
+            );
         }
         println!("Miss summary ({from} through {to}, JST)");
         if misses.reasons.is_empty() {
@@ -140,10 +153,7 @@ fn owner_report(state: &Path, from: Option<String>, to: Option<String>) -> Resul
         for (reason, count) in misses.reasons {
             println!("  {reason} {count}");
         }
-        println!(
-            "  After-the-fact profit USD {:.2}",
-            misses.after_the_fact_profit_usd
-        );
+        print_replays("  ", misses.after_the_fact_profit_usd, &misses.replays);
         for (label, latency) in [
             ("Receive", misses.receive_delay_ms),
             ("Judge", misses.judge_ms),
@@ -168,6 +178,18 @@ fn owner_report(state: &Path, from: Option<String>, to: Option<String>) -> Resul
         error.as_deref(),
     );
     result
+}
+
+fn print_replays(indent: &str, profit: f64, counts: &stats::ReplayCounts) {
+    let amount = if counts.estimated == 0 {
+        "unavailable".to_owned()
+    } else {
+        format!("USD {profit:.2}")
+    };
+    println!(
+        "{indent}After-the-fact profit {amount} ({} estimated, {} pending, {} completed without an estimate)",
+        counts.estimated, counts.pending, counts.completed_without_estimate
+    );
 }
 
 async fn backfill(config: &Config, logger: &Logger) -> Result<()> {

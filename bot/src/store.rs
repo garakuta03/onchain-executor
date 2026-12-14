@@ -497,10 +497,39 @@ impl Store {
     }
 
     pub fn close_all_opportunities(&self, block: u64) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let block = i64::try_from(block)?;
+        tx.execute(
+            "INSERT INTO restart_closed_opportunities (protocol, borrower, first_block)
+             SELECT protocol, borrower, first_block FROM opportunities
+             WHERE closed_block IS NULL AND last_block <= ?1
+             ON CONFLICT DO NOTHING",
+            [block],
+        )?;
+        tx.execute(
             "UPDATE opportunities SET closed_block = last_block + 1
              WHERE closed_block IS NULL AND last_block <= ?1",
-            [i64::try_from(block)?],
+            [block],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn record_price_cooldown(
+        &self,
+        protocol: Protocol,
+        asset: Address,
+        block: u64,
+        started_ms: u64,
+        retry_ms: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO price_cooldowns (protocol, asset, block, started_ms, retry_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                protocol.as_str(), asset.as_slice(), i64::try_from(block)?,
+                i64::try_from(started_ms)?, i64::try_from(retry_ms)?
+            ],
         )?;
         Ok(())
     }
@@ -900,6 +929,23 @@ CREATE TABLE IF NOT EXISTS block_timings (
     trial_ms INTEGER NOT NULL,
     recorded_ms INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000 AS INTEGER))
 );
+CREATE TABLE IF NOT EXISTS restart_closed_opportunities (
+    protocol TEXT NOT NULL, borrower BLOB NOT NULL, first_block INTEGER NOT NULL,
+    PRIMARY KEY (protocol, borrower, first_block)
+);
+CREATE TABLE IF NOT EXISTS price_cooldowns (
+    protocol TEXT NOT NULL, asset BLOB NOT NULL, block INTEGER NOT NULL,
+    started_ms INTEGER NOT NULL, retry_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS block_timings_by_recorded_ms ON block_timings (recorded_ms);
+CREATE INDEX IF NOT EXISTS block_timings_by_block ON block_timings (block);
+CREATE INDEX IF NOT EXISTS trials_by_finished_ms ON trials (finished_ms);
+CREATE INDEX IF NOT EXISTS opportunities_by_opened_ms ON opportunities (opened_ms);
+CREATE INDEX IF NOT EXISTS actual_by_block_time_ms ON actual_liquidations (block_time_ms);
+CREATE INDEX IF NOT EXISTS actual_by_borrower_block ON actual_liquidations (protocol, borrower, block);
+CREATE INDEX IF NOT EXISTS gaps_by_to_ms ON gaps (to_ms);
+CREATE INDEX IF NOT EXISTS gaps_by_from_ms ON gaps (from_ms);
+CREATE INDEX IF NOT EXISTS gaps_by_to_block ON gaps (to_block);
 CREATE TABLE IF NOT EXISTS borrowers (
     protocol TEXT NOT NULL, borrower BLOB NOT NULL, PRIMARY KEY (protocol, borrower)
 );

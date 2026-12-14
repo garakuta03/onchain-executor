@@ -117,7 +117,7 @@ impl Reports {
     ) -> Result<CallToolResult, ErrorData> {
         self.read("get_daily_summary", json!(dates), move |store| {
             let (from, to) = dates.range();
-            stats::daily(store, &from, &to)
+            stats::daily_summary(store, &from, &to)
         })
         .await
     }
