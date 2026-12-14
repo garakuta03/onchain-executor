@@ -202,6 +202,12 @@ struct State<'a> {
     at: At,
 }
 
+#[derive(Debug)]
+struct Quote {
+    path: Bytes,
+    complete: bool,
+}
+
 impl State<'_> {
     fn block_params(&self, tx: &Value, overrides: &Value) -> Value {
         let mut params = vec![tx.clone(), json!(format!("{:#x}", self.at.block()))];
@@ -255,6 +261,10 @@ impl State<'_> {
                     if let Some(bytes) = data.and_then(|data| parse_bytes(data).ok()) {
                         return Err(RpcError::Revert(bytes).into());
                     }
+                    if text.to_ascii_lowercase().contains("revert") {
+                        return Err(anyhow::Error::new(RpcError::Revert(Bytes::new()))
+                            .context(self.rpc.redact_error(text)));
+                    }
                     ensure!(
                         !text.is_empty(),
                         "eth_callMany returned a transaction error"
@@ -303,10 +313,11 @@ impl State<'_> {
         Ok(results)
     }
 
-    async fn quote(&self, collateral: Address, debt: Address, amount_in: U256) -> Result<Bytes> {
+    async fn quote(&self, collateral: Address, debt: Address, amount_in: U256) -> Result<Quote> {
         let paths = candidate_paths(collateral, debt);
         let mut groups = paths.chunks(10).collect::<Vec<_>>();
         let mut best = None;
+        let mut dropped = None;
         while !groups.is_empty() {
             let replies = join_all(groups.iter().map(|paths| {
                 self.aggregate(
@@ -330,27 +341,52 @@ impl State<'_> {
                 match reply {
                     Ok(results) => {
                         for (path, result) in paths.iter().zip(results) {
-                            if let Ok(out) = decode_subcall::<quoteExactInputCall>(&result)
-                                && best
-                                    .as_ref()
-                                    .is_none_or(|&(amount, _)| out.amountOut > amount)
-                            {
-                                best = Some((out.amountOut, path));
+                            if !result.success {
+                                continue;
+                            }
+                            match decode_subcall::<quoteExactInputCall>(&result) {
+                                Ok(out)
+                                    if best
+                                        .as_ref()
+                                        .is_none_or(|&(amount, _)| out.amountOut > amount) =>
+                                {
+                                    best = Some((out.amountOut, path));
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    dropped.get_or_insert(error);
+                                }
                             }
                         }
                     }
-                    Err(err) if lagging(&err) => return Err(err),
+                    Err(err)
+                        if matches!(
+                            err.downcast_ref::<RpcError>(),
+                            Some(RpcError::Lagging | RpcError::Rate)
+                        ) =>
+                    {
+                        return Err(err);
+                    }
                     Err(_) if paths.len() > 1 => {
                         let (first, second) = paths.split_at(paths.len() / 2);
                         retry.extend([first, second]);
                     }
-                    Err(_) => {}
+                    Err(error) => {
+                        dropped.get_or_insert(error);
+                    }
                 }
             }
             groups = retry;
         }
-        best.map(|(_, path)| path.clone())
-            .context("no candidate swap path quoted")
+        match best {
+            Some((_, path)) => Ok(Quote {
+                path: path.clone(),
+                complete: dropped.is_none(),
+            }),
+            None => {
+                Err(dropped.unwrap_or_else(|| anyhow::anyhow!("no candidate swap path quoted")))
+            }
+        }
     }
 }
 
@@ -479,7 +515,9 @@ impl Attempt<'_> {
     fn finish(&self, mut rec: TrialRecord, result: Result<()>) -> TrialRecord {
         if let Err(err) = result {
             rec.error = Some(match err.downcast_ref::<RpcError>() {
-                Some(RpcError::Revert(data)) => self.state.rpc.redact_error(&revert_reason(data)),
+                Some(RpcError::Revert(data)) if !data.is_empty() => {
+                    self.state.rpc.redact_error(&revert_reason(data))
+                }
                 _ => self.state.rpc.redact_error(&format!("{err:#}")),
             });
         }
@@ -913,6 +951,7 @@ impl Attempt<'_> {
             }
         }
         let mut quote_errors = HashMap::new();
+        let mut partial_paths = HashMap::new();
         let quotes = stream::iter(missing_paths)
             .map(|(key @ (collateral, debt, _), amount)| async move {
                 (key, state.quote(collateral, debt, amount).await)
@@ -922,8 +961,11 @@ impl Attempt<'_> {
             .await;
         for (key, result) in quotes {
             match result {
-                Ok(path) => {
-                    cache.paths.insert(key, path);
+                Ok(quote) if quote.complete => {
+                    cache.paths.insert(key, quote.path);
+                }
+                Ok(quote) => {
+                    partial_paths.insert(key, quote.path);
                 }
                 Err(error) => {
                     quote_errors.insert(key, error);
@@ -932,11 +974,12 @@ impl Attempt<'_> {
         }
         let paths = &cache.paths;
         let errors = &quote_errors;
+        let partial = &partial_paths;
         let mut computed = stream::iter(work.into_iter().enumerate())
             .map(|(index, (mut rec, pricing, key))| async move {
                 let result = match key {
                     None => self.simulate(&mut rec, Bytes::new(), Some(pricing)).await,
-                    Some(key) => match paths.get(&key) {
+                    Some(key) => match paths.get(&key).or_else(|| partial.get(&key)) {
                         Some(path) => self.simulate(&mut rec, path.clone(), Some(pricing)).await,
                         None if errors.get(&key).is_some_and(lagging) => {
                             Err(RpcError::Lagging.into())
@@ -945,13 +988,22 @@ impl Attempt<'_> {
                     },
                 };
                 rec.finished_ms = now_ms();
-                (index, (rec, result))
+                (index, key, rec, result)
             })
             .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await;
-        computed.sort_unstable_by_key(|(index, _)| *index);
-        records.extend(computed.into_iter().map(|(_, record)| record));
+        computed.sort_unstable_by_key(|(index, ..)| *index);
+        for (_, key, rec, result) in computed {
+            if let Some(key) = key
+                && result.as_ref().is_err_and(|error| {
+                    matches!(error.downcast_ref::<RpcError>(), Some(RpcError::Revert(_)))
+                })
+            {
+                cache.paths.remove(&key);
+            }
+            records.push((rec, result));
+        }
         Ok(records)
     }
 

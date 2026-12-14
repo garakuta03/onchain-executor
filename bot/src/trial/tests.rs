@@ -358,6 +358,10 @@ struct Trace {
     pricing_batches: usize,
     simulations: Vec<(U256, Bytes)>,
     mid_balance_reads: usize,
+    drop_quote: bool,
+    rate_quote: bool,
+    revert_subcall: bool,
+    revert_simulation: bool,
 }
 
 fn fixture_address(n: u8) -> Address {
@@ -424,12 +428,39 @@ fn automatic_rpc(trace: std::sync::Arc<std::sync::Mutex<Trace>>, late_lag: bool)
                     let calls = aggregate3Call::abi_decode(&data).unwrap().calls;
                     if calls[0].target == QUOTER {
                         let input = quoteExactInputCall::abi_decode(&calls[0].callData).unwrap();
-                        trace
-                            .lock()
-                            .unwrap()
-                            .quotes
-                            .push((calls.len(), input.amountIn));
-                        aggregate_reply(&data, quote_reply)
+                        let mut trace = trace.lock().unwrap();
+                        trace.quotes.push((calls.len(), input.amountIn));
+                        let first = candidate_paths(fixture_address(12), debt).remove(0);
+                        if input.path == first {
+                            if trace.rate_quote {
+                                return json!({"error":{"code":429,"message":"rate limited"}});
+                            }
+                            if trace.drop_quote {
+                                return json!({"unexpected":true});
+                            }
+                        }
+                        if trace.revert_subcall {
+                            let results = calls
+                                .into_iter()
+                                .map(|call| {
+                                    let success = quoteExactInputCall::abi_decode(&call.callData)
+                                        .unwrap()
+                                        .path
+                                        != first;
+                                    crate::borrowers::multicall::CallResult {
+                                        success,
+                                        returnData: if success {
+                                            quote_reply(call).into()
+                                        } else {
+                                            Bytes::new()
+                                        },
+                                    }
+                                })
+                                .collect();
+                            aggregate3Call::abi_encode_returns(&results)
+                        } else {
+                            aggregate_reply(&data, quote_reply)
+                        }
                     } else {
                         trace.lock().unwrap().pricing_batches += 1;
                         aggregate_reply(&data, |call| {
@@ -476,6 +507,15 @@ fn automatic_rpc(trace: std::sync::Arc<std::sync::Mutex<Trace>>, late_lag: bool)
                 }
                 AaveV3Liquidator::liquidateCall::SELECTOR => {
                     let call = AaveV3Liquidator::liquidateCall::abi_decode(&data).unwrap();
+                    if trace.lock().unwrap().revert_simulation
+                        && call.repayAmount == U256::from(if mid { 3000 } else { 4000 })
+                    {
+                        return if mid {
+                            json!({"result":[[{"error":"execution reverted"}]]})
+                        } else {
+                            json!({"error":{"code":3,"message":"execution reverted"}})
+                        };
+                    }
                     if late_lag && call.collateralAsset == fixture_address(13) {
                         return json!({"error":{"code":-32000,"message":"header not found"}});
                     }
@@ -718,8 +758,152 @@ async fn quote_split_keeps_other_chunks_and_propagates_lag() {
             assert!(lagging(&result.unwrap_err()));
             assert_eq!(split_requests.load(std::sync::atomic::Ordering::Relaxed), 0);
         } else {
-            assert_eq!(result.unwrap(), paths[2]);
+            let quote = result.unwrap();
+            assert!(quote.complete);
+            assert_eq!(quote.path, paths[2]);
             assert_eq!(split_requests.load(std::sync::atomic::Ordering::Relaxed), 2);
         }
     }
+}
+
+struct QuoteFixture {
+    rpc: Rpc,
+    contracts: Contracts,
+    account: Account,
+    cache: TrialCache,
+    trace: std::sync::Arc<std::sync::Mutex<Trace>>,
+}
+
+impl QuoteFixture {
+    fn new(trace: Trace) -> Self {
+        let trace = std::sync::Arc::new(std::sync::Mutex::new(trace));
+        Self {
+            rpc: automatic_rpc(trace.clone(), false),
+            contracts: Contracts {
+                venus_code: Bytes::new(),
+                aave_code: Bytes::new(),
+            },
+            account: automatic_account(Protocol::Aave),
+            cache: TrialCache::default(),
+            trace,
+        }
+    }
+
+    async fn trial(&mut self, block: u64) -> Vec<TrialRecord> {
+        trial(
+            &self.rpc,
+            &self.contracts,
+            &self.account,
+            At::Block(block),
+            None,
+            0,
+            &mut self.cache,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn dropped_rpc_path_allows_this_trial_but_does_not_cache_the_route() {
+    let mut fixture = QuoteFixture::new(Trace {
+        drop_quote: true,
+        ..Trace::default()
+    });
+    let records = fixture.trial(100).await;
+    assert_eq!(records.len(), 3);
+    assert!(records.iter().all(|r| r.error.is_none()));
+    assert!(fixture.cache.paths.is_empty());
+    {
+        let mut trace = fixture.trace.lock().unwrap();
+        assert!(trace.quotes.iter().any(|&(size, _)| size == 1));
+        trace.drop_quote = false;
+        trace.quotes.clear();
+    }
+    assert!(best(&fixture.trial(101).await).is_some());
+    assert_eq!(fixture.trace.lock().unwrap().quotes.len(), 4);
+    assert_eq!(fixture.cache.paths.len(), 1);
+}
+
+#[tokio::test]
+async fn quote_rate_limit_does_not_split_the_chunk() {
+    let mut fixture = QuoteFixture::new(Trace {
+        rate_quote: true,
+        ..Trace::default()
+    });
+    let records = fixture.trial(100).await;
+    assert_eq!(records.len(), 3);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.error.as_deref().is_some_and(|e| e.contains("rate limit")))
+    );
+    assert!(fixture.cache.paths.is_empty());
+    let trace = fixture.trace.lock().unwrap();
+    assert_eq!(trace.quotes.len(), 4);
+    assert!(trace.simulations.is_empty());
+}
+
+#[tokio::test]
+async fn quoter_subcall_revert_does_not_prevent_caching() {
+    let mut fixture = QuoteFixture::new(Trace {
+        revert_subcall: true,
+        ..Trace::default()
+    });
+    assert!(best(&fixture.trial(100).await).is_some());
+    assert_eq!(fixture.cache.paths.len(), 1);
+    assert!(best(&fixture.trial(101).await).is_some());
+    assert_eq!(fixture.trace.lock().unwrap().quotes.len(), 4);
+}
+
+#[tokio::test]
+async fn simulation_revert_evicts_the_cached_route() {
+    let mut fixture = QuoteFixture::new(Trace::default());
+    assert!(best(&fixture.trial(100).await).is_some());
+    assert_eq!(fixture.cache.paths.len(), 1);
+    fixture.trace.lock().unwrap().revert_simulation = true;
+    let records = fixture.trial(101).await;
+    assert_eq!(records.iter().filter(|r| r.error.is_some()).count(), 1);
+    assert_eq!(fixture.trace.lock().unwrap().quotes.len(), 4);
+    assert!(fixture.cache.paths.is_empty());
+    fixture.trace.lock().unwrap().revert_simulation = false;
+    assert!(best(&fixture.trial(102).await).is_some());
+    assert_eq!(fixture.trace.lock().unwrap().quotes.len(), 8);
+    assert_eq!(fixture.cache.paths.len(), 1);
+}
+
+#[tokio::test]
+async fn midblock_simulation_revert_without_data_evicts_the_route() {
+    let mut fixture = QuoteFixture::new(Trace::default());
+    assert!(best(&fixture.trial(99).await).is_some());
+    fixture.trace.lock().unwrap().revert_simulation = true;
+    let records = trial(
+        &fixture.rpc,
+        &fixture.contracts,
+        &fixture.account,
+        At::MidBlock {
+            block: 100,
+            tx_index: 14,
+        },
+        None,
+        0,
+        &mut fixture.cache,
+    )
+    .await;
+    assert!(records.iter().any(|r| {
+        r.error
+            .as_deref()
+            .is_some_and(|error| error.contains("execution reverted"))
+    }));
+    assert!(
+        !fixture
+            .cache
+            .paths
+            .contains_key(&(fixture_address(12), fixture_address(11), 4))
+    );
+    assert!(
+        fixture
+            .cache
+            .paths
+            .contains_key(&(fixture_address(12), fixture_address(11), 3))
+    );
 }
