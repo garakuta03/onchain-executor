@@ -4,10 +4,12 @@ use std::{fs, io, path::PathBuf};
 
 pub const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 pub const PUBLIC_RPC_URLS: [&str; 3] = [
-    "https://bsc-rpc.publicnode.com",
-    "https://rpc-bsc.48.club",
     "https://bsc.blockrazor.xyz",
+    "https://rpc-bsc.48.club",
+    "https://bsc-rpc.publicnode.com",
 ];
+pub const PUBLIC_RPC_NAMES: [&str; 3] = ["BlockRazor", "48 Club", "publicnode"];
+pub const WS_URL: &str = "wss://bsc-rpc.publicnode.com";
 pub const MCP_HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
 pub const DEFAULT_MCP_PORT: u16 = 8787;
 

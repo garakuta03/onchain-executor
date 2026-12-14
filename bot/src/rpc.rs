@@ -10,11 +10,17 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Error as WsError, Message, protocol::CloseFrame},
+};
+
+pub const LAG_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RpcError {
     Transport,
+    Lagging,
     Rate,
     Range,
     Revert(Bytes),
@@ -25,11 +31,25 @@ impl fmt::Display for RpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Transport => "RPC transport failure",
+            Self::Lagging => "RPC endpoint is lagging",
             Self::Rate => "RPC rate limit exceeded",
             Self::Range => "RPC range limit exceeded",
             Self::Revert(_) => "RPC execution reverted",
             Self::Other(message) => message,
         })
+    }
+}
+
+impl RpcError {
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Transport => "transport",
+            Self::Lagging => "lagging",
+            Self::Rate => "rate",
+            Self::Range => "range",
+            Self::Revert(_) => "revert",
+            Self::Other(_) => "other",
+        }
     }
 }
 
@@ -71,34 +91,64 @@ impl Rpc {
         method: &str,
         params: Value,
     ) -> Result<(Value, Duration), RpcError> {
-        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let mut last_error = RpcError::Transport;
         let mut elapsed = Duration::ZERO;
-        for (endpoint, url) in self.urls.iter().enumerate() {
-            *self
-                .usage
-                .lock()
-                .unwrap()
-                .entry(method.to_owned())
-                .or_default() += 1;
-            let start = Instant::now();
-            let result = self.attempt(url, &request).await;
-            elapsed += start.elapsed();
-            let error = result.as_ref().err().map(|error| match error {
-                RpcError::Transport => "transport",
-                RpcError::Rate => "rate limit",
-                RpcError::Range => "range limit",
-                RpcError::Revert(_) => "execution reverted",
-                RpcError::Other(message) => message.as_str(),
-            });
-            self.logger
-                .log("rpc", method, json!({"endpoint": endpoint}), error);
-            match result {
-                Err(error @ (RpcError::Transport | RpcError::Rate)) => last_error = error,
-                _ => return result.map(|value| (value, elapsed)),
-            }
+        let value = call_with_failover(self.urls.len(), async |endpoint| {
+            let (result, duration) = self
+                .logged_attempt(endpoint, method, &params, json!({"endpoint": endpoint}))
+                .await;
+            elapsed += duration;
+            result
+        })
+        .await?;
+        Ok((value, elapsed))
+    }
+
+    /// Record one HTTP request to the first endpoint, including any failure diagnostics.
+    pub async fn probe(
+        &self,
+        method: &str,
+        params: &Value,
+        input: Value,
+    ) -> (Result<(), RpcError>, Duration) {
+        let (result, duration) = self.logged_attempt(0, method, params, input).await;
+        (result.map(|_| ()), duration)
+    }
+
+    async fn logged_attempt(
+        &self,
+        endpoint: usize,
+        method: &str,
+        params: &Value,
+        mut input: Value,
+    ) -> (Result<Value, RpcError>, Duration) {
+        let Some(url) = self.urls.get(endpoint) else {
+            return (Err(RpcError::Transport), Duration::ZERO);
+        };
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        *self
+            .usage
+            .lock()
+            .unwrap()
+            .entry(method.to_owned())
+            .or_default() += 1;
+        let start = Instant::now();
+        let result = self.attempt(url, &request).await;
+        let elapsed = start.elapsed();
+        if let Err(failure) = &result {
+            input["http_status"] = json!(failure.http_status);
+            input["rpc_code"] = json!(failure.rpc_code);
+            input["category"] = json!(failure.error.category());
         }
-        Err(last_error)
+        self.logger.log(
+            "rpc",
+            method,
+            input,
+            result
+                .as_ref()
+                .err()
+                .map(|failure| failure.message.as_str()),
+        );
+        (result.map_err(|failure| failure.error), elapsed)
     }
 
     pub fn usage(&self) -> Vec<(String, u64)> {
@@ -110,37 +160,107 @@ impl Rpc {
             .collect()
     }
 
-    async fn attempt(&self, url: &str, request: &Value) -> Result<Value, RpcError> {
+    async fn attempt(&self, url: &str, request: &Value) -> Result<Value, HttpFailure> {
         let response = self
             .client
             .post(url)
             .json(request)
             .send()
             .await
-            .map_err(|_| RpcError::Transport)?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(RpcError::Rate);
-        }
-        let success = response.status().is_success();
-        let mut body = response
+            .map_err(|error| HttpFailure::transport(None, error, &self.urls))?;
+        let status = response.status().as_u16();
+        let body = response
             .json::<Value>()
             .await
-            .map_err(|_| RpcError::Transport)?;
-        if let Some(error) = body.get("error").filter(|error| error.is_object()) {
-            return match classify(error, &self.urls) {
-                RpcError::Other(_) if !success => Err(RpcError::Transport),
-                error => Err(error),
-            };
-        }
-        if success
-            && let Some(result) = body
-                .as_object_mut()
-                .and_then(|fields| fields.remove("result"))
-        {
-            return Ok(result);
-        }
-        Err(RpcError::Transport)
+            .map_err(|error| HttpFailure::transport(Some(status), error, &self.urls))?;
+        decode_response(status, body, &self.urls)
     }
+}
+
+async fn call_with_failover<T>(
+    endpoints: usize,
+    mut attempt: impl AsyncFnMut(usize) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
+    let mut last_error = RpcError::Transport;
+    for round in 0..=1 {
+        let mut saw_lag = false;
+        for endpoint in 0..endpoints {
+            match attempt(endpoint).await {
+                Err(error @ (RpcError::Transport | RpcError::Rate | RpcError::Lagging)) => {
+                    saw_lag |= error == RpcError::Lagging;
+                    last_error = error;
+                }
+                result => return result,
+            }
+        }
+        if round == 1 || !saw_lag {
+            break;
+        }
+        tokio::time::sleep(LAG_RETRY_DELAY).await;
+    }
+    Err(last_error)
+}
+
+#[derive(Debug)]
+struct HttpFailure {
+    error: RpcError,
+    http_status: Option<u16>,
+    rpc_code: Option<i64>,
+    message: String,
+}
+
+impl HttpFailure {
+    fn transport(status: Option<u16>, error: reqwest::Error, urls: &[String]) -> Self {
+        Self {
+            error: if status == Some(429) {
+                RpcError::Rate
+            } else {
+                RpcError::Transport
+            },
+            http_status: status,
+            rpc_code: None,
+            message: redact(&error.without_url().to_string(), urls),
+        }
+    }
+}
+
+fn decode_response(status: u16, mut body: Value, urls: &[String]) -> Result<Value, HttpFailure> {
+    let success = (200..300).contains(&status);
+    if let Some(error) = body.get("error").filter(|error| error.is_object()) {
+        let category = match classify(error, urls) {
+            _ if status == 429 => RpcError::Rate,
+            RpcError::Other(_) if !success => RpcError::Transport,
+            classified => classified,
+        };
+        return Err(HttpFailure {
+            error: category,
+            http_status: Some(status),
+            rpc_code: error["code"].as_i64(),
+            message: redact(
+                error["message"]
+                    .as_str()
+                    .unwrap_or("invalid JSON-RPC error"),
+                urls,
+            ),
+        });
+    }
+    if success
+        && let Some(result) = body
+            .as_object_mut()
+            .and_then(|fields| fields.remove("result"))
+    {
+        return Ok(result);
+    }
+    Err(HttpFailure {
+        error: if status == 429 {
+            RpcError::Rate
+        } else {
+            RpcError::Transport
+        },
+        http_status: Some(status),
+        rpc_code: None,
+        message: "invalid JSON-RPC response".into(),
+    })
 }
 
 fn classify(error: &Value, urls: &[String]) -> RpcError {
@@ -154,16 +274,18 @@ fn classify(error: &Value, urls: &[String]) -> RpcError {
             .as_str()
             .or_else(|| error["data"]["data"].as_str());
         RpcError::Revert(data.and_then(|data| data.parse().ok()).unwrap_or_default())
-    } else if code == Some(429)
+    } else if code == Some(4444)
         || [
-            "rate limit",
-            "too many requests",
-            "request limit",
-            "compute units",
+            "archive requests require a personal token",
+            "pruned history unavailable",
+            "header not found",
+            "block range extends beyond current head block",
         ]
         .iter()
         .any(|text| lower.contains(text))
     {
+        RpcError::Lagging
+    } else if code == Some(429) || rate_message(message) {
         RpcError::Rate
     } else if [
         "block range",
@@ -181,6 +303,18 @@ fn classify(error: &Value, urls: &[String]) -> RpcError {
     } else {
         RpcError::Other(redact(message, urls))
     }
+}
+
+fn rate_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "rate limit",
+        "too many requests",
+        "request limit",
+        "compute units",
+    ]
+    .iter()
+    .any(|text| lower.contains(text))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -234,7 +368,7 @@ pub fn subscribe(ws_url: &str, kind: impl Into<Value>) -> impl Stream<Item = Res
                 None => open_subscription(url, kind.context("missing subscription kind")?).await?,
             };
             loop {
-                let mut reply = ws_json(&mut ws).await?;
+                let mut reply = ws_json(&mut ws, url).await?;
                 if reply["method"] == "eth_subscription" && reply["params"]["subscription"] == id {
                     let result = reply["params"]
                         .as_object_mut()
@@ -253,20 +387,15 @@ async fn open_subscription(url: &str, kind: Value) -> Result<(Socket, Value)> {
         Value::Object(_) => json!(["logs", kind]),
         _ => bail!("expected newHeads or a logs filter"),
     };
-    let (mut ws, _) = connect_async(url).await.map_err(|error| match error {
-        tokio_tungstenite::tungstenite::Error::Http(response)
-            if response.status().as_u16() == 429 =>
-        {
-            RpcError::Rate
-        }
-        _ => RpcError::Transport,
-    })?;
+    let (mut ws, _) = connect_async(url)
+        .await
+        .map_err(|error| ws_error(error, url))?;
     let request = json!({"jsonrpc":"2.0", "id":1, "method":"eth_subscribe", "params":params});
     ws.send(Message::Text(request.to_string().into()))
         .await
-        .map_err(|_| RpcError::Transport)?;
+        .map_err(|error| ws_error(error, url))?;
     loop {
-        let reply = ws_json(&mut ws).await?;
+        let reply = ws_json(&mut ws, url).await?;
         if reply["id"] == 1 {
             return reply["result"]
                 .as_str()
@@ -277,26 +406,72 @@ async fn open_subscription(url: &str, kind: Value) -> Result<(Socket, Value)> {
     }
 }
 
-async fn ws_json(ws: &mut Socket) -> Result<Value> {
+async fn ws_json(ws: &mut Socket, url: &str) -> Result<Value> {
     while let Some(message) = ws.next().await {
-        match message.map_err(|_| RpcError::Transport)? {
+        match message.map_err(|error| ws_error(error, url))? {
             Message::Text(text) => {
                 let reply: Value = serde_json::from_str(&text).context("invalid WebSocket JSON")?;
-                if reply["error"].is_object() {
-                    let error = classify(&reply["error"], &[]);
-                    if matches!(error, RpcError::Rate | RpcError::Range) {
-                        return Err(error.into());
-                    }
-                    bail!("WebSocket JSON-RPC error");
+                if let Some(error) = reply.get("error").filter(|error| error.is_object()) {
+                    let secrets = [url.to_owned()];
+                    let code = error["code"].as_i64();
+                    let message = redact(
+                        error["message"]
+                            .as_str()
+                            .unwrap_or("invalid JSON-RPC error"),
+                        &secrets,
+                    );
+                    return Err(
+                        anyhow::Error::new(classify(error, &secrets)).context(format!(
+                            "WebSocket JSON-RPC error (code {code:?}) {message}"
+                        )),
+                    );
                 }
                 return Ok(reply);
             }
-            Message::Close(_) => break,
-            Message::Ping(_) => ws.flush().await.map_err(|_| RpcError::Transport)?,
+            Message::Close(frame) => return Err(ws_close(frame, url)),
+            Message::Ping(_) => ws.flush().await.map_err(|error| ws_error(error, url))?,
             _ => {}
         }
     }
-    bail!("WebSocket closed")
+    Err(anyhow::Error::new(RpcError::Transport).context("WebSocket ended without a close frame"))
+}
+
+fn ws_close(frame: Option<CloseFrame>, url: &str) -> anyhow::Error {
+    let Some(frame) = frame else {
+        return anyhow::Error::new(RpcError::Transport)
+            .context("WebSocket closed without a code or reason");
+    };
+    let code = u16::from(frame.code);
+    let reason = redact(&frame.reason, &[url.to_owned()]);
+    let category = if matches!(code, 1013 | 4429) || rate_message(&frame.reason) {
+        RpcError::Rate
+    } else {
+        RpcError::Transport
+    };
+    anyhow::Error::new(category).context(format!("WebSocket closed (code {code}) {reason}"))
+}
+
+fn ws_error(error: WsError, url: &str) -> anyhow::Error {
+    let secrets = [url.to_owned()];
+    let (category, message) = if let WsError::Http(response) = error {
+        let status = response.status();
+        let body = String::from_utf8_lossy(response.body().as_deref().unwrap_or_default());
+        let category = if status.as_u16() == 429 || rate_message(&body) {
+            RpcError::Rate
+        } else {
+            RpcError::Transport
+        };
+        (
+            category,
+            format!(
+                "WebSocket handshake failed (HTTP {status}) {}",
+                redact(&body, &secrets)
+            ),
+        )
+    } else {
+        (RpcError::Transport, redact(&error.to_string(), &secrets))
+    };
+    anyhow::Error::new(category).context(message)
 }
 
 #[cfg(test)]
@@ -534,5 +709,111 @@ mod subscription_tests {
             .await
             .unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::{Error as WsError, http, protocol::CloseFrame};
+
+    #[test]
+    fn lag_failures_preserve_redacted_http_and_rpc_diagnostics() {
+        let url = "https://example.invalid/v1/test-token";
+        for (status, code, message) in [
+            (
+                403,
+                -32602,
+                "Archive requests require a personal token test-token",
+            ),
+            (200, 4444, "pruned history unavailable"),
+            (200, -32000, "header not found"),
+            (200, -32602, "block range extends beyond current head block"),
+        ] {
+            let body = json!({"error": {"code": code, "message": message}});
+            let failure = decode_response(status, body, &[url.into()]).unwrap_err();
+            assert_eq!(failure.error, RpcError::Lagging);
+            assert_eq!(failure.http_status, Some(status));
+            assert_eq!(failure.rpc_code, Some(code));
+            assert_eq!(failure.message, message.replace("test-token", "[redacted]"));
+        }
+        let body = json!({"error": {"code": -32602, "message": "block range too large"}});
+        assert_eq!(
+            decode_response(200, body, &[]).unwrap_err().error,
+            RpcError::Range
+        );
+    }
+
+    #[tokio::test]
+    async fn lag_tries_each_endpoint_then_retries_once_after_delay() {
+        let mut calls = Vec::new();
+        let start = tokio::time::Instant::now();
+        let result = call_with_failover(2, |endpoint| {
+            calls.push((endpoint, start.elapsed()));
+            std::future::ready(if calls.len() == 3 {
+                Ok(json!("ready"))
+            } else {
+                Err(RpcError::Lagging)
+            })
+        })
+        .await;
+        assert_eq!(result, Ok(json!("ready")));
+        assert_eq!(
+            calls
+                .iter()
+                .map(|&(endpoint, _)| endpoint)
+                .collect::<Vec<_>>(),
+            [0, 1, 0]
+        );
+        assert!(calls[2].1 - calls[1].1 >= Duration::from_millis(200));
+
+        let mut calls = 0;
+        assert_eq!(
+            call_with_failover(2, |_| {
+                calls += 1;
+                std::future::ready(Err::<(), _>(RpcError::Lagging))
+            })
+            .await,
+            Err(RpcError::Lagging)
+        );
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn websocket_errors_preserve_diagnostics_and_classify_rate_limits() {
+        let url = "wss://example.invalid/v1/test-token";
+        let close = ws_close(
+            Some(CloseFrame {
+                code: 1013.into(),
+                reason: "retry test-token".into(),
+            }),
+            url,
+        );
+        assert_eq!(close.downcast_ref::<RpcError>(), Some(&RpcError::Rate));
+        let message = format!("{close:#}");
+        assert!(message.contains("1013") && message.contains("retry [redacted]"));
+        let close = ws_close(
+            Some(CloseFrame {
+                code: 1000.into(),
+                reason: "finished".into(),
+            }),
+            url,
+        );
+        assert_eq!(close.downcast_ref::<RpcError>(), Some(&RpcError::Transport));
+        assert!(close.to_string().contains("1000") && close.to_string().contains("finished"));
+
+        let response = http::Response::builder()
+            .status(429)
+            .body(Some(b"too many requests, token test-token".to_vec()))
+            .unwrap();
+        let error = ws_error(WsError::Http(Box::new(response)), url);
+        assert_eq!(error.downcast_ref::<RpcError>(), Some(&RpcError::Rate));
+        let message = format!("{error:#}");
+        assert!(message.contains("429") && message.contains("token [redacted]"));
+        let error = ws_error(
+            WsError::Io(std::io::Error::other("connection reset test-token")),
+            url,
+        );
+        assert!(error.to_string().contains("connection reset [redacted]"));
     }
 }

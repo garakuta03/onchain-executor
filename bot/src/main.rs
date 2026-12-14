@@ -1,21 +1,18 @@
 use anyhow::{Context, Result, ensure};
 use bot::{
     abi::Contracts,
-    config::{Config, PUBLIC_RPC_URLS},
+    config::{Config, PUBLIC_RPC_NAMES, PUBLIC_RPC_URLS, WS_URL},
     log::Logger,
-    rpc::{Head, Rpc, RpcError, subscribe},
+    rpc::{Head, Rpc, subscribe},
 };
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::{
-    cell::RefCell,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::{self, Instant};
 
-const WS_URL: &str = "wss://bsc-rpc.publicnode.com";
-const PUBLIC_NAMES: [&str; 3] = ["publicnode", "48 Club", "BlockRazor"];
+mod soak;
+
 const WS_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
@@ -44,15 +41,14 @@ async fn main() -> Result<()> {
         &config.log_dir,
         config.archive_rpc_url.iter().cloned().collect(),
     );
-    let public = PUBLIC_NAMES
+    let public = PUBLIC_RPC_NAMES
         .into_iter()
-        .zip(PUBLIC_RPC_URLS.map(|url| Rpc::public(vec![url.to_owned()], logger.clone())));
+        .zip(PUBLIC_RPC_URLS.map(|url| Rpc::public(vec![url.to_owned()], logger.clone())))
+        .collect::<Vec<_>>();
     if run_soak {
-        let rpc = public.into_iter().next().unwrap().1;
-        soak(&rpc, &logger).await;
+        soak::run(&public, &logger).await;
         return Ok(());
     }
-    let public: Vec<_> = public.collect();
     doctor(&config, &logger, &public).await
 }
 
@@ -183,99 +179,4 @@ async fn ntp() -> Result<String> {
         "NTP is unsynchronized"
     );
     Ok("synchronized".into())
-}
-
-#[derive(Default)]
-struct SoakCounts {
-    disconnects: u64,
-    missing_blocks: u64,
-    limits: u64,
-    log_errors: u64,
-    invalid_headers: u64,
-}
-
-async fn soak(rpc: &Rpc, logger: &Logger) {
-    let counts = RefCell::new(SoakCounts::default());
-    let hour = Duration::from_secs(3600);
-    let summary = async {
-        let mut hourly = time::interval_at(Instant::now() + hour, hour);
-        loop {
-            hourly.tick().await;
-            let counts = counts.take();
-            let input = json!({
-                "disconnects": counts.disconnects,
-                "missing_blocks": counts.missing_blocks,
-                "limits": counts.limits,
-                "get_logs_errors": counts.log_errors,
-                "invalid_headers": counts.invalid_headers,
-            });
-            println!("soak hourly summary {input}");
-            logger.log("doctor", "soak_hourly", input, None);
-        }
-    };
-    logger.log("doctor", "soak_start", json!({}), None);
-    tokio::join!(summary, monitor(rpc, logger, &counts));
-}
-
-async fn monitor(rpc: &Rpc, logger: &Logger, counts: &RefCell<SoakCounts>) {
-    let mut backoff = Duration::from_secs(1);
-    let mut last = None::<u64>;
-    loop {
-        let disconnect = {
-            let heads = subscribe(WS_URL, "newHeads");
-            tokio::pin!(heads);
-            loop {
-                let value = match time::timeout(WS_TIMEOUT, heads.next()).await {
-                    Ok(Some(Ok(value))) => value,
-                    Ok(Some(Err(error))) => break error,
-                    Ok(None) => break anyhow::anyhow!("subscription ended"),
-                    Err(_) => break anyhow::anyhow!("subscription idle for 10 seconds"),
-                };
-                let head = match parse_head(&value) {
-                    Ok(head) => head,
-                    Err(error) => {
-                        counts.borrow_mut().invalid_headers += 1;
-                        logger.log("doctor", "soak_head", json!({}), Some(&error.to_string()));
-                        continue;
-                    }
-                };
-                backoff = Duration::from_secs(1);
-                if let Some(previous) = last {
-                    counts.borrow_mut().missing_blocks +=
-                        head.number.saturating_sub(previous.saturating_add(1));
-                }
-                last = Some(last.map_or(head.number, |previous| previous.max(head.number)));
-                let input = json!({"blockHash": head.hash});
-                let result = rpc.call("eth_getLogs", json!([input])).await;
-                let error = result.err();
-                if let Some(error) = &error {
-                    let mut counts = counts.borrow_mut();
-                    counts.log_errors += 1;
-                    counts.limits += u64::from(matches!(error, RpcError::Rate | RpcError::Range));
-                }
-                logger.log(
-                    "doctor",
-                    "soak_get_logs",
-                    input,
-                    error.as_ref().map(ToString::to_string).as_deref(),
-                );
-            }
-        };
-        {
-            let mut counts = counts.borrow_mut();
-            counts.disconnects += 1;
-            counts.limits += u64::from(matches!(
-                disconnect.downcast_ref::<RpcError>(),
-                Some(RpcError::Rate | RpcError::Range)
-            ));
-        }
-        logger.log(
-            "doctor",
-            "soak_disconnect",
-            json!({"retry_seconds": backoff.as_secs()}),
-            Some(&disconnect.to_string()),
-        );
-        time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
-    }
 }
