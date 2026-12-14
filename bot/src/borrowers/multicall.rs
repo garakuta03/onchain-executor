@@ -1,5 +1,5 @@
 use crate::{
-    abi::{AavePool, VenusComptroller, read_raw},
+    abi::{AaveDataProvider, AavePool, VToken, VenusComptroller, read_raw},
     rpc::Rpc,
 };
 use alloy::{
@@ -167,7 +167,9 @@ where
         }
         let (heavy, light): (Vec<_>, Vec<_>) = entries.into_iter().partition(|((_, data), _)| {
             matches!(data.get(..4), Some(selector) if selector == VenusComptroller::getAccountLiquidityCall::SELECTOR
-                || selector == AavePool::getUserAccountDataCall::SELECTOR)
+                || selector == AavePool::getUserAccountDataCall::SELECTOR
+                || (deadline.is_some() && (selector == VToken::getAccountSnapshotCall::SELECTOR
+                    || selector == AaveDataProvider::getUserReserveDataCall::SELECTOR)))
         });
         let batches = batches(heavy, HEAVY_LIMIT)
             .into_iter()

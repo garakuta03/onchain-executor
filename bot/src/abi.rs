@@ -150,6 +150,7 @@ sol! {
     }
     interface VToken {
         event Borrow(address borrower, uint256 borrowAmount, uint256 accountBorrows, uint256 totalBorrows);
+        function borrowBalanceStored(address borrower) external view returns (uint256);
         function getAccountSnapshot(address borrower) external view returns (uint256 error, uint256 balance, uint256 debt, uint256 exchangeRate);
     }
     interface VaiController {

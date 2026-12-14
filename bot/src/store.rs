@@ -8,7 +8,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 use serde_json::Value;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Protocol {
     Venus,
     Aave,
@@ -158,16 +158,26 @@ impl Store {
     }
 
     pub fn open_or_extend_opportunity(&self, trial: &TrialRecord) -> Result<()> {
+        self.record_eligible(trial.protocol, trial.borrower, trial.state_block, trial.head_received_ms)
+    }
+
+    pub(crate) fn record_eligible(
+        &self,
+        protocol: Protocol,
+        borrower: Address,
+        block: u64,
+        opened_ms: u64,
+    ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO opportunities (protocol, borrower, first_block, last_block, opened_ms)
              VALUES (?1, ?2, ?3, ?3, ?4)
              ON CONFLICT (protocol, borrower) WHERE closed_block IS NULL
              DO UPDATE SET last_block = max(last_block, excluded.last_block)",
             params![
-                trial.protocol.as_str(),
-                trial.borrower.as_slice(),
-                i64::try_from(trial.state_block)?,
-                i64::try_from(trial.head_received_ms)?,
+                protocol.as_str(),
+                borrower.as_slice(),
+                i64::try_from(block)?,
+                i64::try_from(opened_ms)?,
             ],
         )?;
         Ok(())
@@ -349,12 +359,22 @@ impl Store {
         judge_ms: u64,
         trial_ms: u64,
     ) -> Result<()> {
+        self.record_block_timing_signed(block, i64::try_from(recv_delay_ms)?, judge_ms, trial_ms)
+    }
+
+    pub(crate) fn record_block_timing_signed(
+        &self,
+        block: u64,
+        recv_delay_ms: i64,
+        judge_ms: u64,
+        trial_ms: u64,
+    ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO block_timings (block, recv_delay_ms, judge_ms, trial_ms)
              VALUES (?1, ?2, ?3, ?4)",
             params![
                 i64::try_from(block)?,
-                i64::try_from(recv_delay_ms)?,
+                recv_delay_ms,
                 i64::try_from(judge_ms)?,
                 i64::try_from(trial_ms)?
             ],

@@ -15,6 +15,7 @@ use std::{future::Future, time::Duration};
 
 mod accounts;
 pub(crate) mod multicall;
+pub(crate) use accounts::{Screen, load_accounts_until, load_market_assets, load_venus_markets, screen_accounts};
 pub use accounts::{Account, Health, Position, load_accounts, load_health, load_prices};
 
 #[cfg(test)]
@@ -58,7 +59,7 @@ pub fn decode_borrow(protocol: Protocol, log: &Log) -> Option<Address> {
     }
 }
 
-fn cursor_name(protocol: Protocol) -> &'static str {
+pub(crate) fn cursor_name(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::Venus => "borrowers:venus",
         Protocol::Aave => "borrowers:aave",
@@ -267,9 +268,23 @@ impl<'a> Scan<'a> {
         from: u64,
         to: u64,
         progress: bool,
-        mut size: ChunkSize,
+        size: ChunkSize,
         fetch: impl Fn(u64, u64) -> F,
     ) -> Result<()> {
+        self.scan_observed(store, from..=to, progress, size, fetch, |_, _| {})
+            .await
+    }
+
+    async fn scan_observed<F: Future<Output = Result<BorrowChunk>>>(
+        &self,
+        store: &Store,
+        range: std::ops::RangeInclusive<u64>,
+        progress: bool,
+        mut size: ChunkSize,
+        fetch: impl Fn(u64, u64) -> F,
+        mut observe: impl FnMut(u64, &[Address]),
+    ) -> Result<()> {
+        let (from, to) = (*range.start(), *range.end());
         let mut next = (from <= to).then_some(from);
         let mut pending = FuturesOrdered::new();
         loop {
@@ -287,6 +302,7 @@ impl<'a> Scan<'a> {
             };
             let chunk = result?;
             self.save(store, from, through, &chunk.borrowers, progress)?;
+            observe(through, &chunk.borrowers);
             size.observe(through - from + 1, &chunk);
         }
     }
@@ -395,15 +411,51 @@ pub async fn backfill(archive: &Rpc, store: &Store, protocol: Protocol) -> Resul
 }
 
 pub async fn catch_up(rpc: &Rpc, store: &Store, protocol: Protocol, head: u64) -> Result<()> {
+    catch_up_observed(rpc, store, protocol, head, |_, _| {}).await
+}
+
+pub(crate) async fn catch_up_observed(
+    rpc: &Rpc,
+    store: &Store,
+    protocol: Protocol,
+    head: u64,
+    observe: impl FnMut(u64, &[Address]),
+) -> Result<()> {
     let through = store
         .cursor(cursor_name(protocol))?
         .context("borrowers need an archive backfill first")?;
     if through <= head {
         let from = through.saturating_sub(CATCH_UP_OVERLAP - 1);
-        Scan::new(rpc, protocol, head)
-            .await?
-            .scan(store, from, head, false, ChunkSize::default())
-            .await?;
+        let scan = Scan::new(rpc, protocol, head).await?;
+        scan.scan_observed(
+            store, from..=head, false, ChunkSize::default(),
+            |from, to| scan.borrow_logs(from, to), observe,
+        ).await?;
     }
     Ok(())
+}
+
+// Advance a contiguous live cursor and return every borrower in the logs,
+// including borrowers already present in the backfill.
+pub(crate) async fn follow_borrows(
+    rpc: &Rpc,
+    store: &Store,
+    protocol: Protocol,
+    assets: &[Address],
+    from: u64,
+    to: u64,
+) -> Result<Vec<Address>> {
+    let scan = Scan {
+        rpc,
+        protocol,
+        addresses: if protocol == Protocol::Venus { assets.to_vec() } else { vec![abi::AAVE_POOL] },
+        topic: match protocol {
+            Protocol::Venus => VToken::Borrow::SIGNATURE_HASH,
+            Protocol::Aave => AavePool::Borrow::SIGNATURE_HASH,
+        },
+    };
+    ensure!(!scan.addresses.is_empty(), "no Borrow log markets");
+    let chunk = scan.borrow_logs(from, to).await?;
+    scan.save(store, from, to, &chunk.borrowers, false)?;
+    Ok(chunk.borrowers)
 }

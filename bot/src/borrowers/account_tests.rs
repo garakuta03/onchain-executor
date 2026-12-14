@@ -418,3 +418,48 @@ async fn initial_account_chunks_finish_in_order_and_light_batches_stop_at_500() 
     }
     assert_eq!(observed.load(SeqCst), 501);
 }
+
+#[tokio::test]
+async fn screening_reads_debt_and_assets_without_loading_positions() {
+    let low_debt = Address::with_last_byte(10);
+    let rpc = fake_with("screening", move |request, calls| async move {
+        let results = calls.into_iter().map(|call| {
+            let selector = &call.callData[..4];
+            assert_ne!(selector, VToken::getAccountSnapshotCall::SELECTOR);
+            assert_ne!(selector, AaveDataProvider::getUserReserveDataCall::SELECTOR);
+            if selector == Venus::getAccountLiquidityCall::SELECTOR {
+                let call = Venus::getAccountLiquidityCall::abi_decode(&call.callData).unwrap();
+                assert_ne!(call.borrower, low_debt);
+            }
+            if selector == VToken::borrowBalanceStoredCall::SELECTOR {
+                let call = VToken::borrowBalanceStoredCall::abi_decode(&call.callData).unwrap();
+                let amount = if call.borrower == low_debt { 0u64 } else { 250_000_000 };
+                return TestResult {
+                    success: true,
+                    returnData: U256::from(amount).abi_encode().into(),
+                };
+            }
+            reply(call)
+        }).collect();
+        response(&request, results)
+    });
+    let borrower = Address::with_last_byte(9);
+    let readings = screen_accounts(
+        &rpc, &[
+            (Protocol::Venus, borrower),
+            (Protocol::Aave, borrower),
+            (Protocol::Venus, low_debt),
+        ], 42, deadline(),
+    ).await;
+    let venus = readings[0].as_ref().unwrap();
+    let aave = readings[1].as_ref().unwrap();
+    assert_eq!(venus.assets, vec![ASSET]);
+    assert!((venus.debt_usd - 600.0).abs() < 0.001);
+    assert!((venus.health - 0.9).abs() < 0.001);
+    assert_eq!(aave.assets, vec![ASSET]);
+    assert_eq!(aave.debt_usd, 500.0);
+    let ignored = readings[2].as_ref().unwrap();
+    assert_eq!(ignored.debt_usd, 100.0);
+    assert_eq!(ignored.health, f64::INFINITY);
+    assert_eq!(ignored.assets, vec![ASSET]);
+}

@@ -34,9 +34,19 @@ pub async fn load_accounts(
     borrowers: &[Address],
     block: u64,
 ) -> Vec<Result<Account, (Address, String)>> {
+    load_accounts_until(rpc, protocol, borrowers, block, None).await
+}
+
+pub(crate) async fn load_accounts_until(
+    rpc: &Rpc,
+    protocol: Protocol,
+    borrowers: &[Address],
+    block: u64,
+    deadline: Option<Instant>,
+) -> Vec<Result<Account, (Address, String)>> {
     let mut results = Vec::with_capacity(borrowers.len());
     for borrowers in borrowers.chunks(INITIAL_ACCOUNT_CHUNK) {
-        let chunk = run(rpc, block, None, |calls| async move {
+        let chunk = run(rpc, block, deadline, |calls| async move {
             let market = match Market::load(&calls, protocol).await {
                 Ok(market) => market,
                 Err(error) => {
@@ -376,6 +386,116 @@ async fn aave_account(
         f64::from(account.totalDebtBase) / 1e8,
         position,
     ))
+}
+
+/// Eligibility and oracle dependencies without reading collateral amounts or
+/// constructing positions.
+pub(crate) struct Screen {
+    pub health: f64,
+    pub debt_usd: f64,
+    pub assets: Vec<Address>,
+}
+
+pub(crate) async fn load_venus_markets(
+    rpc: &Rpc,
+    block: u64,
+    deadline: Instant,
+) -> Result<Vec<Address>> {
+    run(rpc, block, Some(deadline), |calls| async move {
+        metadata(&calls, COMPTROLLER, Venus::getAllMarketsCall {}).await
+    }).await
+}
+
+pub(crate) async fn load_market_assets(
+    rpc: &Rpc,
+    block: u64,
+    deadline: Instant,
+) -> Result<[Vec<Address>; 2]> {
+    run(rpc, block, Some(deadline), |calls| async move {
+        let (venus, aave) = tokio::try_join!(
+            metadata(&calls, COMPTROLLER, Venus::getAllMarketsCall {}),
+            metadata(&calls, AAVE_POOL, Pool::getReservesListCall {}),
+        )?;
+        Ok([venus, aave])
+    })
+    .await
+}
+
+pub(crate) async fn screen_accounts(
+    rpc: &Rpc,
+    borrowers: &[(Protocol, Address)],
+    block: u64,
+    deadline: Instant,
+) -> Vec<Result<Screen>> {
+    run(rpc, block, Some(deadline), |calls| async move {
+        gather(borrowers.iter().map(|&(protocol, borrower)| {
+            let calls = &calls;
+            async move {
+                match protocol {
+                    Protocol::Venus => screen_venus(calls, borrower).await,
+                    Protocol::Aave => screen_aave(calls, borrower).await,
+                }
+            }
+        }))
+        .await
+    })
+    .await
+}
+
+async fn screen_venus(calls: &Calls<'_>, borrower: Address) -> Result<Screen> {
+    let (assets, vai, oracle) = tokio::try_join!(
+        read(calls, COMPTROLLER, Venus::getAssetsInCall { borrower }),
+        read(calls, COMPTROLLER, Venus::mintedVAIsCall { borrower }),
+        read_oracle(calls, Protocol::Venus),
+    )?;
+    let debts = gather(assets.iter().map(|&asset| async move {
+        let (debt, price) = tokio::join!(
+            read(calls, asset, VToken::borrowBalanceStoredCall { borrower }),
+            read_price(calls, Protocol::Venus, oracle, asset),
+        );
+        let debt = debt?;
+        if debt.is_zero() {
+            return Ok(0.0);
+        }
+        let price = price?;
+        ensure!(!price.is_zero(), "missing Venus price for {asset}");
+        Ok::<_, anyhow::Error>(f64::from(debt) * f64::from(price) / 1e36)
+    }))
+    .await;
+    let debt_usd = f64::from(vai) / 1e18 + debts.into_iter().sum::<Result<f64>>()?;
+    let health = if debt_usd >= 500.0 {
+        let liquidity = venus_liquidity(calls, borrower).await?;
+        venus_health_with_debt(liquidity.liquidity, liquidity.shortfall, debt_usd * 1e18)
+    } else {
+        f64::INFINITY
+    };
+    Ok(Screen {
+        health,
+        debt_usd,
+        assets: if debt_usd > 0.0 { assets } else { Vec::new() },
+    })
+}
+
+async fn screen_aave(calls: &Calls<'_>, borrower: Address) -> Result<Screen> {
+    let account = read(calls, AAVE_POOL, Pool::getUserAccountDataCall { user: borrower }).await?;
+    let mut assets = Vec::new();
+    if !account.totalDebtBase.is_zero() {
+        let configuration =
+            read(calls, AAVE_POOL, Pool::getUserConfigurationCall { user: borrower }).await?;
+        let reserves = gather((0..128u16).filter_map(|id| {
+            let bit = usize::from(id) * 2;
+            (configuration.bit(bit) || configuration.bit(bit + 1)).then(|| {
+                metadata(calls, AAVE_POOL, Pool::getReserveAddressByIdCall { id })
+            })
+        }))
+        .await;
+        assets = reserves.into_iter().collect::<Result<_>>()?;
+    }
+    Ok(Screen {
+        health: aave_health(account.healthFactor),
+        debt_usd: f64::from(account.totalDebtBase) / 1e8,
+        assets,
+    })
 }
 
 #[cfg(test)]

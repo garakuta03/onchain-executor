@@ -223,12 +223,7 @@ impl Rpc {
             return (Err(RpcError::Transport), Duration::ZERO);
         };
         let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        *self
-            .usage
-            .lock()
-            .unwrap()
-            .entry(method.to_owned())
-            .or_default() += 1;
+        self.count_request(method);
         let start = Instant::now();
         let result = self.attempt(url, method, &request).await;
         let elapsed = start.elapsed();
@@ -247,6 +242,15 @@ impl Rpc {
                 .map(|failure| failure.message.as_str()),
         );
         (result.map_err(|failure| failure.error), elapsed)
+    }
+
+    pub(crate) fn count_request(&self, method: &str) {
+        *self
+            .usage
+            .lock()
+            .unwrap()
+            .entry(method.to_owned())
+            .or_default() += 1;
     }
 
     pub fn usage(&self) -> Vec<(String, u64)> {
@@ -469,7 +473,7 @@ fn rate_message(message: &str) -> bool {
     .any(|text| lower.contains(text))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Head {
     pub number: u64,
     pub hash: B256,
@@ -512,12 +516,20 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Subscribe to `"newHeads"` or to logs using a JSON filter object.
 pub fn subscribe(ws_url: &str, kind: impl Into<Value>) -> impl Stream<Item = Result<Value>> {
+    subscribe_observed(ws_url, kind, || {})
+}
+
+pub(crate) fn subscribe_observed(
+    ws_url: &str,
+    kind: impl Into<Value>,
+    on_request: impl Fn() + Copy,
+) -> impl Stream<Item = Result<Value>> {
     stream::try_unfold(
         (ws_url, Some(kind.into()), None),
-        |(url, kind, connection)| async move {
+        move |(url, kind, connection)| async move {
             let (mut ws, id) = match connection {
                 Some(connection) => connection,
-                None => open_subscription(url, kind.context("missing subscription kind")?).await?,
+                None => open_subscription(url, kind.context("missing subscription kind")?, on_request).await?,
             };
             loop {
                 let mut reply = ws_json(&mut ws, url).await?;
@@ -533,7 +545,11 @@ pub fn subscribe(ws_url: &str, kind: impl Into<Value>) -> impl Stream<Item = Res
     )
 }
 
-async fn open_subscription(url: &str, kind: Value) -> Result<(Socket, Value)> {
+async fn open_subscription(
+    url: &str,
+    kind: Value,
+    on_request: impl FnOnce(),
+) -> Result<(Socket, Value)> {
     let params = match kind {
         Value::String(ref name) if name == "newHeads" => json!(["newHeads"]),
         Value::Object(_) => json!(["logs", kind]),
@@ -543,6 +559,7 @@ async fn open_subscription(url: &str, kind: Value) -> Result<(Socket, Value)> {
         .await
         .map_err(|error| ws_error(error, url))?;
     let request = json!({"jsonrpc":"2.0", "id":1, "method":"eth_subscribe", "params":params});
+    on_request();
     ws.send(Message::Text(request.to_string().into()))
         .await
         .map_err(|error| ws_error(error, url))?;

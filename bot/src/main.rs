@@ -27,6 +27,8 @@ struct Cli {
 enum Command {
     /// Build or resume the Venus and Aave borrower lists.
     Backfill,
+    /// Watch new BSC blocks and simulate liquidations.
+    Run,
     /// Check the environment for BSC dry-run monitoring.
     Doctor {
         /// Monitor block subscriptions and log queries continuously.
@@ -44,6 +46,7 @@ async fn main() -> Result<()> {
         config.archive_rpc_url.iter().cloned().collect(),
     );
     let run_soak = match command {
+        Command::Run => return bot::watch::run(config).await,
         Command::Backfill => return backfill(&config, &logger).await,
         Command::Doctor { soak } => soak,
     };

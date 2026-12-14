@@ -92,7 +92,7 @@ pub fn update_price_baseline(
     moved
 }
 
-fn far_jitter(address: Address) -> u64 {
+pub(crate) fn far_jitter(address: Address) -> u64 {
     let mut hash = DefaultHasher::new();
     hash.write(address.as_slice());
     hash.finish() % 30_000
@@ -100,7 +100,11 @@ fn far_jitter(address: Address) -> u64 {
 
 /// Retain Ignored entries and their assets so price moves can re-evaluate
 /// them. A new Borrow event should mark its borrower unknown for a refresh.
-pub fn due(now_ms: u64, watch: &WatchList, moved: &[Address]) -> Vec<(Protocol, Address)> {
+pub fn due<'a>(
+    now_ms: u64,
+    watch: impl IntoIterator<Item = (&'a (Protocol, Address), &'a WatchEntry)>,
+    moved: &[Address],
+) -> Vec<(Protocol, Address)> {
     let moved: HashSet<_> = moved.iter().copied().collect();
     let mut urgent = Vec::new();
     let mut other = Vec::new();

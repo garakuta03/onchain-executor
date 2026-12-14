@@ -290,7 +290,7 @@ fn private_file(path: &Path, append: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn utc_day(days: u64) -> String {
+pub(crate) fn utc_day(days: u64) -> String {
     // Shift the Gregorian epoch to March so leap days end each year.
     let shifted = days + 719_468;
     let era = shifted / 146_097;

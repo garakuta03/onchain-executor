@@ -160,13 +160,15 @@ fn profit_usd(profit: U256, debt_price_usd: f64, debt_decimals: u8) -> f64 {
 #[derive(Clone, Copy, Debug)]
 pub enum At {
     Block(u64),
+    /// Live trials keep their state pinned to the triggering head.
+    LiveBlock(u64),
     MidBlock { block: u64, tx_index: u64 },
 }
 
 impl At {
     fn block(self) -> u64 {
         match self {
-            Self::Block(block) | Self::MidBlock { block, .. } => block,
+            Self::Block(block) | Self::LiveBlock(block) | Self::MidBlock { block, .. } => block,
         }
     }
 }
@@ -219,7 +221,7 @@ impl State<'_> {
 
     async fn call(&self, mut tx: Value, overrides: &Value) -> Result<Bytes> {
         let value = match self.at {
-            At::Block(_) => {
+            At::Block(_) | At::LiveBlock(_) => {
                 self.rpc
                     .call("eth_call", self.block_params(&tx, overrides))
                     .await?
@@ -567,7 +569,7 @@ impl Attempt<'_> {
         let tx = json!({"from":DUMMY_OWNER,"to":SIM_ADDRESS,"data":Bytes::from(data)});
         let overrides = json!({(SIM_ADDRESS.to_string()):{"code":code}});
         let estimate = async {
-            if matches!(self.state.at, At::Block(_)) {
+            if matches!(self.state.at, At::Block(_) | At::LiveBlock(_)) {
                 let value = self
                     .state
                     .rpc
