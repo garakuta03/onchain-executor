@@ -277,6 +277,40 @@ impl Reports {
         .await
     }
 
+    #[tool(
+        description = "Read borrowers close to liquidation (health factor under 1.10, debt of at least 500 USD), lowest first, with accounts already under 1 listed after those still above it. stale means the watcher stopped updating the list; drop_percent is a rough guide to the price move left.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_near_liquidations(
+        &self,
+        Parameters(recent): Parameters<Recent>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let limit = recent.limit.unwrap_or(20);
+        if limit > 1000 {
+            return Err(ErrorData::invalid_params(
+                "limit must be at most 1000",
+                None,
+            ));
+        }
+        self.read(
+            "list_near_liquidations",
+            json!({"limit":limit}),
+            move |store| stats::near(store, stats::now_ms(), limit),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Read how often accounts became liquidatable while watched (those already eligible at startup are excluded), were liquidated within scope, and simulated a profit: per-day averages over up to the last seven days of uptime. Not a probability.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_liquidation_outlook(&self) -> Result<CallToolResult, ErrorData> {
+        self.read("get_liquidation_outlook", json!({}), |store| {
+            stats::outlook(store, stats::now_ms())
+        })
+        .await
+    }
+
     async fn read<T: Serialize>(
         &self,
         action: &'static str,
@@ -379,7 +413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_lists_exactly_six_tools_and_cannot_write() {
+    async fn mcp_lists_exactly_eight_tools_and_cannot_write() {
         let dir = TestDir::new();
         Store::open(dir.db()).unwrap();
         let service = service(dir.db(), 8787, None);
@@ -406,7 +440,9 @@ mod tests {
                 "export_sends_summary",
                 "get_bot_health",
                 "get_daily_summary",
+                "get_liquidation_outlook",
                 "get_miss_summary",
+                "list_near_liquidations",
                 "list_recent_opportunities",
                 "list_recent_sends"
             ]

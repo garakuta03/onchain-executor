@@ -186,8 +186,13 @@ where
                     || selector == AaveDataProvider::getUserReserveDataCall::SELECTOR)))
         });
         let batches = batches(heavy, HEAVY_LIMIT)
-            .into_iter().map(|batch| (batch, true))
-            .chain(batches(light, LIGHT_LIMIT).into_iter().map(|batch| (batch, false)));
+            .into_iter()
+            .map(|batch| (batch, true))
+            .chain(
+                batches(light, LIGHT_LIMIT)
+                    .into_iter()
+                    .map(|batch| (batch, false)),
+            );
         stream::iter(batches)
             .for_each_concurrent(MAX_CONCURRENT, |(batch, heavy)| async move {
                 dispatch(rpc, at, deadline, batch, true, heavy).await;
@@ -293,7 +298,12 @@ async fn dispatch(
         Err(error) if can_split(&error) => {
             let mut selectors = std::collections::BTreeMap::<String, usize>::new();
             for (call, _) in &batch {
-                let selector = call.callData.iter().take(4).map(|b| format!("{b:02x}")).collect();
+                let selector = call
+                    .callData
+                    .iter()
+                    .take(4)
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
                 *selectors.entry(selector).or_default() += 1;
             }
             rpc.record_multicall_split(at.block(), heavy, selectors, &format!("{error:#}"));
@@ -324,9 +334,15 @@ fn can_split(error: &anyhow::Error) -> bool {
         Some(RpcError::Range | RpcError::Revert(_)) => true,
         Some(RpcError::Other(message)) => {
             let message = message.to_ascii_lowercase();
-            ["out of gas", "gas required exceeds allowance", "exceeds block gas limit",
-                "exceeds gas cap", "gas limit exceeded"]
-                .iter().any(|reason| message.contains(reason))
+            [
+                "out of gas",
+                "gas required exceeds allowance",
+                "exceeds block gas limit",
+                "exceeds gas cap",
+                "gas limit exceeded",
+            ]
+            .iter()
+            .any(|reason| message.contains(reason))
         }
         _ => false,
     }

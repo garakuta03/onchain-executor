@@ -65,11 +65,11 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
   section,article,.banner {padding:16px}
   .banner {gap:4px 12px}
   th,td {padding:10px 3px}
-  :is(#recent,#send-history) table,:is(#recent,#send-history) tbody,:is(#recent,#send-history) tr {display:block}
-  :is(#recent,#send-history) thead {display:none}
-  :is(#recent,#send-history) tr {border-top:1px solid var(--line); padding:10px 0}
-  :is(#recent,#send-history) td {display:flex; justify-content:space-between; gap:12px; padding:4px 0; border:0; text-align:right}
-  :is(#recent,#send-history) td::before {content:attr(data-label); color:var(--muted); flex:none}
+  :is(#recent,#send-history,#near) table,:is(#recent,#send-history,#near) tbody,:is(#recent,#send-history,#near) tr {display:block}
+  :is(#recent,#send-history,#near) thead {display:none}
+  :is(#recent,#send-history,#near) tr {border-top:1px solid var(--line); padding:10px 0}
+  :is(#recent,#send-history,#near) td {display:flex; justify-content:space-between; gap:12px; padding:4px 0; border:0; text-align:right}
+  :is(#recent,#send-history,#near) td::before {content:attr(data-label); color:var(--muted); flex:none}
   :is(#recent,#send-history) tr:nth-child(n+6) {display:none}
 }
 </style>
@@ -79,6 +79,16 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
   <div id="status" class="banner" role="status">読み込み中です</div>
   <div id="content" hidden>
     <div class="cards" id="cards"></div>
+    <section id="near">
+      <div class="heading"><h2>清算に近い口座</h2><p id="near-note"></p></div>
+      <div id="near-list"></div>
+      <p>HF が 1 を下回ると清算できます。清算ラインの手前の口座を先に、清算可能な口座を後に並べます。下落率は目安で、担保と借入の組み合わせで変わります。</p>
+    </section>
+    <section>
+      <div class="heading"><h2>発火見込み（1日あたりの平均）</h2><p id="outlook-note"></p></div>
+      <div id="outlook"></div>
+      <p>過去の実績です。起動の時点で清算可能だった口座は数えません。清算は相場が動くと固まって起きるため、この通りに起きるとは限りません。</p>
+    </section>
     <section>
       <div class="heading"><h2>450ミリ秒以内に判定できた割合</h2><p>直近24時間 ・ 破線は目標の90%</p></div>
       <div id="chart"></div>
@@ -194,6 +204,27 @@ function sending(s) {
     </ul><p>上限は初期設定の値です。ガス代は日本時間の午前9時にリセットされます。</p></div>`;
 }
 
+function near(list) {
+  if (!list.available) {
+    byId("near-note").textContent = "";
+    byId("near-list").innerHTML = empty(none);
+    return;
+  }
+  const notes = [`${number(list.total)}口座のうち近い順に${number(list.accounts.length)}件`, `${time(list.updated_ms)} 時点`];
+  if (list.warming) notes.push("起動直後のため一部のみ");
+  byId("near-note").innerHTML = (list.stale ? `<strong class="bad">更新が止まっています</strong>　` : "") + notes.join(" ・ ");
+  byId("near-list").innerHTML = table(["プロトコル","借り手","HF","借入額","資産","下落の目安","確認"],
+    list.accounts.map(a => [a.protocol, a.borrower, a.health.toFixed(4), money(a.debt_usd),
+      a.assets.join(" / ") || unavailable, a.health < 1 ? "清算可能" : a.drop_percent.toFixed(1)+"%", time(a.checked_ms)]), [2,3,5]);
+}
+
+function outlook(data) {
+  const rate = r => r.per_day == null ? none : r.per_day.toFixed(1)+"件（計"+number(r.count)+"）";
+  byId("outlook-note").textContent = `直近7日のうち記録できた ${data.observed_days.toFixed(1)} 日分`;
+  byId("outlook").innerHTML = table(["プロトコル","清算可能になった口座","対象内の実清算","利益が出た口座"],
+    data.protocols.map(p => [p.protocol, rate(p.eligible), rate(p.liquidated), rate(p.profitable)]), [1,2,3]);
+}
+
 let last = null;
 function render(data) {
   const banner = byId("status");
@@ -212,6 +243,8 @@ function render(data) {
   byId("sending").innerHTML = sending(data.send);
   byId("history").innerHTML = table(["時刻","プロトコル","借り手","想定純利益","結果"], data.recent.map(row =>
     [time(row.opened_ms),row.protocol,row.borrower,money(row.best_net_usd),row.result]), [3]);
+  near(data.near);
+  outlook(data.outlook);
   byId("content").hidden = false;
   chart(data.hours);
   byId("updated").textContent = `最終更新 ${time(data.now_ms)}（日本時間） ・ 5秒ごとに更新`;

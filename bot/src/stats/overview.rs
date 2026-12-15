@@ -182,14 +182,17 @@ struct Opportunity {
     result: &'static str,
 }
 
+fn short(address: &str) -> String {
+    if address.len() == 42 {
+        format!("{}…{}", &address[..6], &address[38..])
+    } else {
+        UNKNOWN.into()
+    }
+}
+
 impl From<OpportunityRow> for Opportunity {
     fn from(row: OpportunityRow) -> Self {
-        let address = row.borrower;
-        let borrower = if address.len() == 42 {
-            format!("{}…{}", &address[..6], &address[38..])
-        } else {
-            UNKNOWN.into()
-        };
+        let borrower = short(&row.borrower);
         let result = match row.liquidation_class {
             Some(class) => label(&class),
             None if row.closed_block.is_some() => "終了（清算の記録なし）",
@@ -313,6 +316,8 @@ pub struct Overview {
     nodereal: Option<crate::nodereal::Usage>,
     send: Sending,
     recent: Vec<Opportunity>,
+    near: NearList,
+    outlook: Outlook,
 }
 
 pub fn overview(store: &Store, now_ms: u64) -> Result<Overview> {
@@ -347,6 +352,10 @@ pub fn overview(store: &Store, now_ms: u64) -> Result<Overview> {
         })
         .filter(|row| row.name != label("Pending") || row.count > 0)
         .collect();
+    let mut near = near(store, now_ms, 20)?;
+    for account in &mut near.accounts {
+        account.borrower = short(&account.borrower);
+    }
     let data = Overview {
         now_ms,
         status: status(&h, hour.ratio),
@@ -361,6 +370,8 @@ pub fn overview(store: &Store, now_ms: u64) -> Result<Overview> {
             .into_iter()
             .map(Opportunity::from)
             .collect(),
+        near,
+        outlook: outlook(store, now_ms)?,
     };
     snapshot.commit()?;
     Ok(data)

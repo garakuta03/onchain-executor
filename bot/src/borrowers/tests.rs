@@ -487,22 +487,37 @@ async fn empty_canary_stops_at_five_million_or_head_without_checkpointing() {
 async fn venus_follow_uses_topic_only_and_keeps_only_core_markets() {
     let market = Address::with_last_byte(9);
     let event = abi::VToken::Borrow {
-        borrower: USER, borrowAmount: U256::ONE, accountBorrows: U256::ONE, totalBorrows: U256::ONE,
+        borrower: USER,
+        borrowAmount: U256::ONE,
+        accountBorrows: U256::ONE,
+        totalBorrows: U256::ONE,
     };
     let logs = [market, Address::with_last_byte(10)].map(|address| Log {
-        inner: alloy::primitives::Log { address, data: event.encode_log_data() },
-        block_number: Some(42), ..Default::default()
+        inner: alloy::primitives::Log {
+            address,
+            data: event.encode_log_data(),
+        },
+        block_number: Some(42),
+        ..Default::default()
     });
     let logger = crate::log::Logger::new(&std::env::temp_dir().join("task7-follow-topic"), vec![]);
     let rpc = Rpc::fake(logger, move |request| {
         assert_eq!(request["method"], "eth_getLogs");
         let filter = &request["params"][0];
         assert!(filter.get("address").is_none());
-        assert_eq!(filter["topics"][0], json!(abi::VToken::Borrow::SIGNATURE_HASH));
+        assert_eq!(
+            filter["topics"][0],
+            json!(abi::VToken::Borrow::SIGNATURE_HASH)
+        );
         json!({"id": 1, "result": logs})
     });
     let store = Store::open(":memory:").unwrap();
-    let events = follow_borrows(&rpc, &store, Protocol::Venus, &[market], 40, 42).await.unwrap();
+    let events = follow_borrows(&rpc, &store, Protocol::Venus, &[market], 40, 42)
+        .await
+        .unwrap();
     assert_eq!(events, vec![(42, USER)]);
-    assert_eq!(store.cursor(cursor_name(Protocol::Venus)).unwrap(), Some(42));
+    assert_eq!(
+        store.cursor(cursor_name(Protocol::Venus)).unwrap(),
+        Some(42)
+    );
 }

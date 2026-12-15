@@ -15,8 +15,11 @@ use std::{future::Future, time::Duration};
 
 mod accounts;
 pub(crate) mod multicall;
-pub(crate) use accounts::{Screen, load_accounts_at, load_accounts_until, load_market_assets, load_prices_until, load_venus_markets, screen_accounts};
 pub use accounts::{Account, Health, Position, load_accounts, load_health, load_prices};
+pub(crate) use accounts::{
+    Screen, load_accounts_at, load_accounts_until, load_market_assets, load_prices_until,
+    load_venus_markets, screen_accounts,
+};
 
 #[cfg(test)]
 mod tests;
@@ -187,7 +190,8 @@ impl<'a> Scan<'a> {
                 filter["address"] = json!(self.addresses);
             }
             self.rpc.call("eth_getLogs", json!([filter])).await
-        }).await
+        })
+        .await
     }
 
     async fn borrow_logs_with(
@@ -239,9 +243,12 @@ impl<'a> Scan<'a> {
                 if !self.addresses.contains(&log.address()) || log.removed {
                     continue;
                 }
-                let block = log.block_number.filter(|block| (from..=to).contains(block))
+                let block = log
+                    .block_number
+                    .filter(|block| (from..=to).contains(block))
                     .context("Borrow log outside requested range")?;
-                let borrower = decode_borrow(self.protocol, &log).context("invalid Borrow event")?;
+                let borrower =
+                    decode_borrow(self.protocol, &log).context("invalid Borrow event")?;
                 chunk.borrowers.push(borrower);
                 chunk.events.push((block, borrower));
             }
@@ -429,9 +436,14 @@ pub(crate) async fn catch_up_observed(
         let from = through.saturating_sub(CATCH_UP_OVERLAP - 1);
         let scan = Scan::new(rpc, protocol, head).await?;
         scan.scan_observed(
-            store, from..=head, false, ChunkSize::default(),
-            |from, to| scan.borrow_logs(from, to), observe,
-        ).await?;
+            store,
+            from..=head,
+            false,
+            ChunkSize::default(),
+            |from, to| scan.borrow_logs(from, to),
+            observe,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -449,7 +461,11 @@ pub(crate) async fn follow_borrows(
     let scan = Scan {
         rpc,
         protocol,
-        addresses: if protocol == Protocol::Venus { assets.to_vec() } else { vec![abi::AAVE_POOL] },
+        addresses: if protocol == Protocol::Venus {
+            assets.to_vec()
+        } else {
+            vec![abi::AAVE_POOL]
+        },
         topic: match protocol {
             Protocol::Venus => VToken::Borrow::SIGNATURE_HASH,
             Protocol::Aave => AavePool::Borrow::SIGNATURE_HASH,

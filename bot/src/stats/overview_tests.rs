@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     send::{SendMode, Skip},
-    store::Class,
+    store::{Class, Protocol},
 };
 
 #[test]
@@ -153,4 +153,26 @@ fn send_history_limits_after_filtering_and_abbreviates_hashes() -> Result<()> {
     );
     assert_eq!(serde_json::to_value(data.send.month)?["success"], 12);
     Ok(())
+}
+
+#[test]
+fn near_accounts_reach_the_browser_without_full_addresses() {
+    let db = Store::open(":memory:").unwrap();
+    let rows: Vec<_> = (1..=25)
+        .map(|n| crate::store::NearRow {
+            protocol: Protocol::Venus,
+            borrower: alloy::primitives::Address::repeat_byte(n),
+            health: 1.0 + f64::from(n) / 1000.0,
+            debt_usd: 900.0,
+            assets: Vec::new(),
+            checked_ms: 1,
+        })
+        .collect();
+    db.replace_near(&rows, 90_000_000, false).unwrap();
+    let data = serde_json::to_value(overview(&db, 90_000_100).unwrap()).unwrap();
+    assert_eq!(data["near"]["total"], 25);
+    assert_eq!(data["near"]["accounts"].as_array().unwrap().len(), 20);
+    assert_eq!(data["near"]["accounts"][0]["borrower"], "0x0101…0101");
+    assert_eq!(data["outlook"]["protocols"][0]["protocol"], "Venus");
+    assert!(!data.to_string().contains(&"01".repeat(20)));
 }

@@ -353,7 +353,10 @@ async fn resolve_actual(
         classify(&facts).0
     });
     let key = (actual.tx_hash, actual.log_index);
-    ensure!(archive.matcher_budget_denials() == denials, RpcError::ArchiveBudget);
+    ensure!(
+        archive.matcher_budget_denials() == denials,
+        RpcError::ArchiveBudget
+    );
     store.set_live_estimate(key, received_class, same_pair, live_net, winner_net)?;
     store.set_class(key, class, &reason, json!({
         "asset_supported": facts.asset_supported, "is_vai": facts.is_vai, "forced": facts.forced,
@@ -405,14 +408,21 @@ async fn resolve_estimate(
         .iter()
         .filter_map(|record| record.error.as_deref())
         .collect::<Vec<_>>();
-    if let Some(error) = errors.iter().find(|error| [
-        "RPC transport failure",
-        "RPC endpoint is lagging",
-        "RPC rate limit exceeded",
-    ].iter().any(|message| error.contains(message))) {
+    if let Some(error) = errors.iter().find(|error| {
+        [
+            "RPC transport failure",
+            "RPC endpoint is lagging",
+            "RPC rate limit exceeded",
+        ]
+        .iter()
+        .any(|message| error.contains(message))
+    }) {
         anyhow::bail!("archive replay temporarily unavailable: {error}");
     }
-    ensure!(archive.matcher_budget_denials() == denials, RpcError::ArchiveBudget);
+    ensure!(
+        archive.matcher_budget_denials() == denials,
+        RpcError::ArchiveBudget
+    );
     let replay_winner_net = reprice(archive, estimate, actual.gas_price, |_| at).await?;
     store.set_estimate(key, estimate.and_then(|record| record.net_usd), json!({
             "state_block": at.block(), "tx_index": (class == Class::MidBlock).then_some(actual.tx_index),
@@ -426,7 +436,11 @@ const UTC_DAY_MS: u64 = 86_400_000;
 fn retry_delay_ms(prior_failures: u32) -> u64 {
     const DELAYS_SECS: [u64; 7] = [5, 60, 900, 3_600, 10_800, 21_600, 43_200];
     // A failure after the last scheduled retry is terminal.
-    DELAYS_SECS.get(prior_failures as usize).copied().unwrap_or(0) * 1_000
+    DELAYS_SECS
+        .get(prior_failures as usize)
+        .copied()
+        .unwrap_or(0)
+        * 1_000
 }
 
 fn archive_resume(store: &Store, now: u64) -> Result<Option<u64>> {
@@ -496,7 +510,9 @@ async fn resolve_ready(
         if matches!(result, Ok(true)) {
             resolved += usize::from(class == Class::Pending);
         } else {
-            let error = result.err().map_or_else(|| "missing archive facts".into(), |err| format!("{err:#}"));
+            let error = result
+                .err()
+                .map_or_else(|| "missing archive facts".into(), |err| format!("{err:#}"));
             let retry_at = now + retry_delay_ms(attempts);
             store.fail_match((actual.tx_hash, actual.log_index), retry_at, &error)?;
             archive.log_match(
@@ -590,7 +606,9 @@ async fn collect_range(
                 match logs(archive, from, end).await {
                     Ok(logs) => return Ok((logs, end, true)),
                     Err(RpcError::Range) if end > from => end = from + (end - from) / 2,
-                    Err(RpcError::ArchiveBudget) if historical => return Err(ArchiveRangeBudget.into()),
+                    Err(RpcError::ArchiveBudget) if historical => {
+                        return Err(ArchiveRangeBudget.into());
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -1083,7 +1101,8 @@ mod tests {
         assert!(
             !store
                 .archive_resume_ms(&crate::log::utc_day(now_ms() / UTC_DAY_MS + 1))
-                .unwrap().is_some()
+                .unwrap()
+                .is_some()
         );
     }
 
@@ -1092,20 +1111,29 @@ mod tests {
         let (mut store, mut actual, contracts, logger) = pending_fixture();
         actual.debt = Address::with_last_byte(2);
         store.insert_actual(&actual).unwrap();
-        let rpc = Rpc::fake(logger, |_| {
-            json!({"error": {"code": -32000, "message": "permanent archive failure"}})
-        });
+        let rpc = Rpc::fake(
+            logger,
+            |_| json!({"error": {"code": -32000, "message": "permanent archive failure"}}),
+        );
         for _ in 0..8 {
-            store.connection().execute("UPDATE actual_liquidations SET match_retry_ms = 0", []).unwrap();
-            resolve_pending(&rpc, &rpc, &mut store, &contracts).await.unwrap();
+            store
+                .connection()
+                .execute("UPDATE actual_liquidations SET match_retry_ms = 0", [])
+                .unwrap();
+            resolve_pending(&rpc, &rpc, &mut store, &contracts)
+                .await
+                .unwrap();
         }
         assert!(store.ready_matches(i64::MAX as u64, 0).unwrap().is_empty());
         assert!(store.pending_actuals().unwrap().is_empty());
         let rows = crate::stats::daily(&store, "1970-01-01", "1970-01-01").unwrap();
         assert_eq!(rows[0].classes["Unresolved"], 1);
-        let reason: String = store.connection().query_row(
-            "SELECT reason FROM actual_liquidations", [], |row| row.get(0)
-        ).unwrap();
+        let reason: String = store
+            .connection()
+            .query_row("SELECT reason FROM actual_liquidations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
         assert!(reason.contains("permanent archive failure"), "{reason}");
     }
 
@@ -1115,49 +1143,89 @@ mod tests {
         actual.protocol = Protocol::Aave;
         store.insert_actual(&actual).unwrap();
         let key = (actual.tx_hash, actual.log_index);
-        store.set_class(key, Class::Missed, "missed", json!({})).unwrap();
+        store
+            .set_class(key, Class::Missed, "missed", json!({}))
+            .unwrap();
         for _ in 0..7 {
             store.fail_match(key, 0, "previous failure").unwrap();
         }
         let budget = Store::open(":memory:").unwrap();
         let day = crate::log::utc_day(now_ms() / UTC_DAY_MS);
-        budget.add_rpc_usage(&day, "matcher_archive", 19_999).unwrap();
-        let rpc = Rpc::fake(logger.clone(), |_| json!({"error": {"code": 3, "message": "multicall reverted"}})).with_matcher_budget(budget);
-        resolve_pending(&rpc, &rpc, &mut store, &contracts).await.unwrap();
+        budget
+            .add_rpc_usage(&day, "matcher_archive", 19_999)
+            .unwrap();
+        let rpc = Rpc::fake(
+            logger.clone(),
+            |_| json!({"error": {"code": 3, "message": "multicall reverted"}}),
+        )
+        .with_matcher_budget(budget);
+        resolve_pending(&rpc, &rpc, &mut store, &contracts)
+            .await
+            .unwrap();
         assert!(rpc.matcher_budget_denials() > 0);
         assert_eq!(store.ready_matches(now_ms(), 0).unwrap()[0].2, 7);
         let rows = crate::stats::daily(&store, "1970-01-01", "1970-01-01").unwrap();
         assert_eq!(rows[0].replays.pending, 1);
         assert_eq!(rows[0].replays.estimated, 0);
 
-        store.set_live_estimate(key, Some(Class::InTime), None, Some(2.0), Some(3.0)).unwrap();
-        let failing = Rpc::fake(logger, |_| json!({"error": {"code": -32000, "message": "replay failed"}}));
-        resolve_pending(&failing, &failing, &mut store, &contracts).await.unwrap();
+        store
+            .set_live_estimate(key, Some(Class::InTime), None, Some(2.0), Some(3.0))
+            .unwrap();
+        let failing = Rpc::fake(
+            logger,
+            |_| json!({"error": {"code": -32000, "message": "replay failed"}}),
+        );
+        resolve_pending(&failing, &failing, &mut store, &contracts)
+            .await
+            .unwrap();
         let rows = crate::stats::daily(&store, "1970-01-01", "1970-01-01").unwrap();
         assert_eq!(rows[0].classes["Missed"], 1);
         assert_eq!(rows[0].received_classes["InTime"], 1);
         assert_eq!(rows[0].replays.completed_without_estimate, 1);
         assert_eq!(rows[0].replays.pending, 0);
         assert!(store.ready_matches(i64::MAX as u64, 0).unwrap().is_empty());
-        let saved: bool = store.connection().query_row(
-            "SELECT reason = 'missed' AND live_net_usd = 2 AND winner_net_usd = 3
+        let saved: bool = store
+            .connection()
+            .query_row(
+                "SELECT reason = 'missed' AND live_net_usd = 2 AND winner_net_usd = 3
              AND json_extract(estimate_detail, '$.error') LIKE '%replay failed%'
-             FROM actual_liquidations", [], |row| row.get(0)
-        ).unwrap();
+             FROM actual_liquidations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert!(saved);
-
     }
 
     #[test]
     fn archive_month_cap_includes_other_archive_methods_and_resets_in_january() {
         let (store, _, _, _) = pending_fixture();
-        store.add_rpc_usage("2026-11-30", "matcher_archive", 220_000).unwrap();
-        store.add_rpc_usage("2026-12-01", "archive:eth_call", 219_999).unwrap();
+        store
+            .add_rpc_usage("2026-11-30", "matcher_archive", 220_000)
+            .unwrap();
+        store
+            .add_rpc_usage("2026-12-01", "archive:eth_call", 219_999)
+            .unwrap();
         store.add_rpc_usage("2026-12-12", "eth_call", 500).unwrap();
-        assert!(store.reserve_archive_call("2026-12-12", "matcher_archive", 20_000).unwrap());
-        assert!(!store.reserve_archive_call("2026-12-12", "matcher_archive", 20_000).unwrap());
-        assert_eq!(store.archive_resume_ms("2026-12-12").unwrap(), Some(1_798_761_600_000));
-        assert!(store.reserve_archive_call("2027-01-01", "matcher_archive", 20_000).unwrap());
+        assert!(
+            store
+                .reserve_archive_call("2026-12-12", "matcher_archive", 20_000)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .reserve_archive_call("2026-12-12", "matcher_archive", 20_000)
+                .unwrap()
+        );
+        assert_eq!(
+            store.archive_resume_ms("2026-12-12").unwrap(),
+            Some(1_798_761_600_000)
+        );
+        assert!(
+            store
+                .reserve_archive_call("2027-01-01", "matcher_archive", 20_000)
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -1372,9 +1440,21 @@ mod tests {
     #[test]
     fn archive_budget_is_daily_and_trial_query_is_strict() {
         let (store, _, _, _) = pending_fixture();
-        assert!(store.reserve_archive_call("2026-12-15", "matcher_archive", 1).unwrap());
-        assert!(!store.reserve_archive_call("2026-12-15", "matcher_archive", 1).unwrap());
-        assert!(store.reserve_archive_call("2026-12-16", "matcher_archive", 1).unwrap());
+        assert!(
+            store
+                .reserve_archive_call("2026-12-15", "matcher_archive", 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .reserve_archive_call("2026-12-15", "matcher_archive", 1)
+                .unwrap()
+        );
+        assert!(
+            store
+                .reserve_archive_call("2026-12-16", "matcher_archive", 1)
+                .unwrap()
+        );
         let prior = record(10, 20, 1.0);
         let target = record(11, 20, 2.0);
         store.insert_trial_batch(&[prior.clone(), target]).unwrap();
@@ -1401,7 +1481,9 @@ mod review_tests {
     async fn intake_budget_denial_only_delays_history() {
         let (store, _, _, logger) = super::tests::pending_fixture();
         let day = crate::log::utc_day(now_ms() / UTC_DAY_MS);
-        store.add_rpc_usage(&day, "matcher_archive", 20_000).unwrap();
+        store
+            .add_rpc_usage(&day, "matcher_archive", 20_000)
+            .unwrap();
         let archive = Rpc::matcher_archive("invalid".into(), logger.clone(), store);
         let public = Rpc::fake(logger, |request| {
             let from = request["params"][0]["fromBlock"].as_str().unwrap();
@@ -1411,8 +1493,12 @@ mod review_tests {
                 json!({"error": {"code": 429, "message": "rate limited"}})
             }
         });
-        let recent = collect_range(&public, Some(&archive), 42, 42).await.unwrap_err();
-        let historical = collect_range(&public, Some(&archive), 1, 60_000).await.unwrap_err();
+        let recent = collect_range(&public, Some(&archive), 42, 42)
+            .await
+            .unwrap_err();
+        let historical = collect_range(&public, Some(&archive), 1, 60_000)
+            .await
+            .unwrap_err();
         assert!(recent.downcast_ref::<ArchiveRangeBudget>().is_none());
         assert!(historical.downcast_ref::<ArchiveRangeBudget>().is_some());
     }

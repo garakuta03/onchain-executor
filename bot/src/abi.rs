@@ -187,6 +187,7 @@ sol! {
     }
     interface TokenMetadata {
         function decimals() external view returns (uint8);
+        function symbol() external view returns (string);
     }
 }
 

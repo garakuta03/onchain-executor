@@ -6,8 +6,8 @@ use crate::abi::{
     AAVE_POOL, AaveAddressesProvider as Provider, AaveDataProvider, AaveOracle, AavePool as Pool,
     COMPTROLLER, TokenMetadata, VToken, VaiController, VenusComptroller as Venus, VenusOracle,
 };
-use crate::trial::At;
 use crate::judge::{aave_health, venus_health_with_debt};
+use crate::trial::At;
 use anyhow::{Context, Result, ensure};
 use tokio::time::Instant;
 
@@ -423,7 +423,8 @@ pub(crate) async fn load_venus_markets(
 ) -> Result<Vec<Address>> {
     run(rpc, block, Some(deadline), |calls| async move {
         metadata(&calls, COMPTROLLER, Venus::getAllMarketsCall {}).await
-    }).await
+    })
+    .await
 }
 
 pub(crate) async fn load_market_assets(
@@ -497,16 +498,24 @@ async fn screen_venus(calls: &Calls<'_>, borrower: Address) -> Result<Screen> {
 }
 
 async fn screen_aave(calls: &Calls<'_>, borrower: Address) -> Result<Screen> {
-    let account = read(calls, AAVE_POOL, Pool::getUserAccountDataCall { user: borrower }).await?;
+    let account = read(
+        calls,
+        AAVE_POOL,
+        Pool::getUserAccountDataCall { user: borrower },
+    )
+    .await?;
     let mut assets = Vec::new();
     if !account.totalDebtBase.is_zero() {
-        let configuration =
-            read(calls, AAVE_POOL, Pool::getUserConfigurationCall { user: borrower }).await?;
+        let configuration = read(
+            calls,
+            AAVE_POOL,
+            Pool::getUserConfigurationCall { user: borrower },
+        )
+        .await?;
         let reserves = gather((0..128u16).filter_map(|id| {
             let bit = usize::from(id) * 2;
-            (configuration.bit(bit) || configuration.bit(bit + 1)).then(|| {
-                metadata(calls, AAVE_POOL, Pool::getReserveAddressByIdCall { id })
-            })
+            (configuration.bit(bit) || configuration.bit(bit + 1))
+                .then(|| metadata(calls, AAVE_POOL, Pool::getReserveAddressByIdCall { id }))
         }))
         .await;
         assets = reserves.into_iter().collect::<Result<_>>()?;
