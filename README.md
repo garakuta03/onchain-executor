@@ -91,7 +91,7 @@ bot/target/release/bot backfill
 
 ### 送信判断の記録
 
-`bot run` の `SEND_MODE` は既定で `off` です。`.env` で `shadow` にすると、借り手ごとに差引利益が最大の黒字試行を判定し、送る場合は `Shadow`、見送る場合は `Skipped` と理由を記録します。どちらのモードも署名や送信は行いません。`fork` や `live` などの未対応値では起動しません。
+`bot run` の `SEND_MODE` は既定で `off` です。`.env` で `shadow` にすると、借り手ごとに差引利益が最大の黒字試行を判定し、送る場合は `Shadow`、見送る場合は `Skipped` と理由を記録します。`off` と `shadow` は署名も送信も行いません。`fork` は試験専用で `bot run` では受け付けません。`live` は下の「本番送信（live）」の条件をすべて満たしたときだけ起動します。
 
 | 設定 | 既定値 | 意味 |
 |---|---:|---|
@@ -99,6 +99,23 @@ bot/target/release/bot backfill
 | `SEND_MAX_GAS_PERCENT` | 10 | 粗利益に対するガス代の上限（%） |
 | `SEND_DAILY_LOSS_USD` | 5 | 当日（UTC）の失敗ガス代と今回の最大ガス代の合計上限（ドル） |
 | `SEND_MAX_FAILURES` | 3 | 連続 revert による停止回数 |
+
+### 本番送信（live）
+
+`SEND_MODE=live` は少額の本番送信用です。次の項目が1つでも欠けるか照合に失敗すると、起動しません（手順は `docs/live-checklist.md`）。
+
+| 設定 | 意味 |
+|---|---|
+| `SEND_RPC_URL` | 送信・再シミュレーション・nonce 確認に使う HTTP エンドポイント1本（秘密。ログに出ません） |
+| `SEND_KEY_FILE` | 署名鍵のファイル。リポジトリ外・所有者が実行ユーザー・権限 0600 以下・16進64桁1行 |
+| `SEND_VENUS_LIQUIDATOR` / `SEND_AAVE_LIQUIDATOR` | デプロイ済みコントラクトのアドレス |
+| `SEND_VENUS_CODEHASH` / `SEND_AAVE_CODEHASH` | 期待する `eth_getCode` の keccak256 |
+| `SEND_PROFIT_RECEIVER` | コントラクトに設定した利益の回収先 |
+| `SEND_MAX_REPAY_USD` | 1回の返済額の上限（既定 2000 ドル） |
+| `SEND_MAX_GAS_GWEI` | ガス価格の上限（既定 3 Gwei） |
+| `WEBHOOK_URL` | 任意。Discord の Webhook（送信結果・停止・異常・毎朝のまとめ） |
+
+送るのは `bot send-arm --hours N`（1〜72）で武装している間だけです。武装していない・期限切れ・`bot send-disarm` 後は、`Shadow` と同じく記録だけです。`state/STOP` は常に最優先です。送信前に `eth_call` で再シミュレーションし、失敗したら送りません。起動時に保存済みの nonce とチェーンの nonce が食い違う、または未確定の送信が残っているときは、再起動するまで送りません。
 
 `state/STOP` があるとき、未確定の送信があるとき、試行から 2 ブロック以上進んだとき、同じ借り手への送信判断から 60 秒未満のとき、必要な価格やガス見積もりがないときも見送ります。MCP の `get_bot_health` の `send` で状態を、`list_recent_sends` で直近の記録とその範囲の理由別件数を確認できます（既定 20 件、最大 1,000 件）。同じ借り手・同じ理由の見送りは 60 秒間に 1 行まで記録します。
 
