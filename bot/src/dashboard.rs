@@ -1,11 +1,15 @@
 //! Loopback-only, read-only dashboard. No bot configuration or RPC client.
-use crate::{stats, store::Store};
+use crate::{
+    config, stats,
+    store::Store,
+    web::{Access, Listener},
+};
 use anyhow::Result;
 use axum::{
     Router,
     body::Bytes,
     extract::{Request, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{Method, StatusCode, header},
     response::{Html, IntoResponse, Response},
 };
 use std::{
@@ -21,16 +25,27 @@ fn bind_addr(port: u16) -> SocketAddrV4 {
 }
 
 pub async fn serve(path: PathBuf, port: u16) -> Result<()> {
+    let tailnet = config::tailnet_host(&config::env_file()?)?;
     let listener = TcpListener::bind(bind_addr(port)).await?;
     let port = listener.local_addr()?.port();
-    axum::serve(listener, router(path, port)).await?;
+    axum::serve(
+        listener,
+        router(
+            path,
+            Access {
+                listener: Listener::Dashboard(port),
+                tailnet,
+            },
+        ),
+    )
+    .await?;
     Ok(())
 }
 
-fn router(path: PathBuf, port: u16) -> Router {
+fn router(path: PathBuf, access: Access) -> Router {
     Router::new()
         .fallback(handle)
-        .with_state((path, port, OverviewCache::default()))
+        .with_state((path, access, OverviewCache::default()))
 }
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
@@ -68,32 +83,11 @@ impl OverviewCache {
     }
 }
 
-fn local(headers: &HeaderMap, port: u16) -> bool {
-    let mut hosts = headers.get_all(header::HOST).iter();
-    let Some(host) = hosts.next() else {
-        return false;
-    };
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    let origin = origins.next();
-    let allowed = ["localhost", "127.0.0.1"];
-    hosts.next().is_none()
-        && origins.next().is_none()
-        && allowed
-            .iter()
-            .any(|name| host == *name || host == &format!("{name}:{port}"))
-        && origin.is_none_or(|value| {
-            allowed.iter().any(|name| {
-                value == &format!("http://{name}:{port}")
-                    || (port == 80 && value == &format!("http://{name}"))
-            })
-        })
-}
-
 async fn handle(
-    State((path, port, cache)): State<(PathBuf, u16, OverviewCache)>,
+    State((path, access, cache)): State<(PathBuf, Access, OverviewCache)>,
     request: Request,
 ) -> Response {
-    if !local(request.headers(), port) {
+    if !access.local(request.headers()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if request.method() != Method::GET {

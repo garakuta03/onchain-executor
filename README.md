@@ -143,6 +143,22 @@ MCP の `get_daily_summary` は、JST 日・プロトコル・借り手ごとに
 
 `get_bot_health` と `bot report` は清算ログの観測ヘッドからの遅れ、`Pending` の件数と最古のイベントの経過時間、UTC 月初からのアーカイブ RPC 呼び出し数を表示します。アーカイブ RPC の上限は UTC 日あたり 20,000 回、UTC 月あたり 220,000 回です。`bot backfill` もこの日次・月次上限を共有します。
 
+### Tailscale Serve でダッシュボードと MCP を使う
+
+`bot dashboard` は `127.0.0.1:8788`、`bot mcp` は `127.0.0.1:8787` で待ち受けます。どちらも待ち受け先は変えず、同じマシンの Tailscale Serve から tailnet 内だけに公開します。インターネットに公開する `tailscale funnel` は使いません。
+
+リポジトリ直下の `.env` または環境変数に次の項目を設定し、両方のプロセスを起動し直します。環境変数を優先します。使わない項目は行ごと省略します。
+
+- `TAILNET_HOST` にマシンの DNS 名（例 `v133-18-154-115-vir.tail3beada.ts.net`）を小文字で指定します。スキーム、ポート、パスは含めません。未設定時は `localhost` と `127.0.0.1` のみ許可します。
+- `MCP_TOKEN` には 32 文字以上のランダムな秘密値を指定します。未設定時は認証がないため、tailnet で使う場合は設定を推奨します。設定するとローカルや SSH 経由でも MCP の全リクエストに認証が必要です。ダッシュボードにはトークン認証がないため、Tailscale のアクセス制御で接続元を制限してください。
+
+```sh
+tailscale serve --bg --https=443 http://127.0.0.1:8788
+tailscale serve --bg --https=8443 http://127.0.0.1:8787
+```
+
+`<name>` を `TAILNET_HOST` の値に置き換え、ブラウザーで `https://<name>/` を開きます。MCP クライアントには `https://<name>:8443/mcp` を登録し、`Authorization: Bearer <token>` の `<token>` に `MCP_TOKEN` の値を指定します。
+
 ### 実際の清算イベントの分類
 
 清算が入ったブロックを N とし、締め切りは N の作成時刻から送信先への推定片道時間を引いた時刻とします。上から順に最初に合った分類を採用します。

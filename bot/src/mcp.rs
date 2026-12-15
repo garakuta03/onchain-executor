@@ -1,8 +1,23 @@
 //! Loopback-only, read-only MCP over Streamable HTTP.
 
-use crate::{config::MCP_HOST, log::Logger, stats, store::Store};
+use crate::{
+    config::{self, MCP_HOST},
+    log::Logger,
+    stats,
+    store::Store,
+    web::{Access, Listener},
+};
+use alloy::{
+    primitives::{B256, keccak256_uncached},
+    signers::k256::elliptic_curve::subtle::ConstantTimeEq,
+};
 use anyhow::Result;
-use axum::Router;
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::{StatusCode, header},
+    middleware,
+};
 use rmcp::{
     ErrorData, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -25,16 +40,16 @@ pub fn bind_addr(port: u16) -> SocketAddr {
 }
 
 pub async fn serve(store_path: impl AsRef<Path>, port: u16) -> Result<()> {
+    let contents = config::env_file()?;
+    let tailnet = config::tailnet_host(&contents)?;
+    let token = config::mcp_token(&contents)?.map(keccak256_uncached);
+    drop(contents);
     let path = store_path.as_ref();
     drop(Store::open_readonly(path)?);
     let listener = tokio::net::TcpListener::bind(bind_addr(port)).await?;
     let addr = listener.local_addr()?;
     logger(path).log("mcp", "listen", json!({"port": addr.port()}), None);
-    axum::serve(
-        listener,
-        Router::new().route_service("/mcp", service(path.into(), addr.port())),
-    )
-    .await?;
+    axum::serve(listener, router(path.into(), addr.port(), tailnet, token)).await?;
     Ok(())
 }
 
@@ -42,15 +57,65 @@ fn logger(path: &Path) -> Logger {
     Logger::new(&path.with_file_name("logs"), Vec::new())
 }
 
-fn service(path: PathBuf, port: u16) -> StreamableHttpService<Reports, LocalSessionManager> {
+fn router(path: PathBuf, port: u16, tailnet: Option<String>, token: Option<B256>) -> Router {
+    let service = service(path, port, tailnet.as_deref());
+    let access = Access {
+        listener: Listener::Mcp(port),
+        tailnet,
+    };
+    Router::new()
+        .route_service("/mcp", service)
+        .route_layer(middleware::map_request_with_state(
+            (access, token),
+            authorize,
+        ))
+}
+
+async fn authorize(
+    State((access, token)): State<(Access, Option<B256>)>,
+    mut request: Request,
+) -> Result<Request, StatusCode> {
+    if !access.local(request.headers()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(expected) = token {
+        let mut values = request.headers().get_all(header::AUTHORIZATION).iter();
+        let supplied = values
+            .next()
+            .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        // Compare fixed-size digests without revealing the configured token length.
+        if values.next().is_some()
+            || !bool::from(
+                expected
+                    .as_slice()
+                    .ct_eq(keccak256_uncached(supplied).as_slice()),
+            )
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        request.headers_mut().remove(header::AUTHORIZATION);
+    }
+    Ok(request)
+}
+
+fn service(
+    path: PathBuf,
+    port: u16,
+    tailnet: Option<&str>,
+) -> StreamableHttpService<Reports, LocalSessionManager> {
+    let hosts = ["localhost", "127.0.0.1"].into_iter().chain(tailnet);
+    let origins = [
+        format!("http://localhost:{port}"),
+        format!("http://127.0.0.1:{port}"),
+    ]
+    .into_iter()
+    .chain(tailnet.map(|name| format!("https://{name}:*")));
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
-        .with_allowed_hosts(["localhost", "127.0.0.1"])
-        .with_allowed_origins([
-            format!("http://localhost:{port}"),
-            format!("http://127.0.0.1:{port}"),
-        ]);
+        .with_allowed_hosts(hosts)
+        .with_allowed_origins(origins);
     let server = Reports {
         logger: logger(&path),
         path,
@@ -292,7 +357,7 @@ mod tests {
     async fn mcp_lists_exactly_five_tools_and_cannot_write() {
         let dir = TestDir::new();
         Store::open(dir.db()).unwrap();
-        let service = service(dir.db(), 8787);
+        let service = service(dir.db(), 8787, None);
         let init = post(&service, initialize()).await;
         assert!(init["result"]["capabilities"]["tools"].is_object());
         let list = post(
@@ -350,7 +415,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_rejects_foreign_host_or_origin() {
         let dir = TestDir::new();
-        let service = service(dir.db(), 8787);
+        let service = service(dir.db(), 8787, None);
         let body = initialize();
         for (host, origin) in [
             ("foreign.invalid", "http://localhost:8787"),
@@ -380,12 +445,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_tailnet_and_bearer() {
+        use axum::response::IntoResponse;
+        let dir = TestDir::new();
+        let name = "box.tail.ts.net";
+        let access = Access {
+            listener: Listener::Mcp(8787),
+            tailnet: Some(name.into()),
+        };
+        let service = service(dir.db(), 8787, Some(name));
+        let token = "x".repeat(32);
+        let state = State((access.clone(), Some(keccak256_uncached(&token))));
+        let auth = format!("Bearer {token}");
+        let local = || Request::get("/mcp").header("Host", "localhost");
+        for builder in [
+            local(),
+            local().header("Authorization", format!("Bearer {}", "y".repeat(32))),
+            local()
+                .header("Authorization", &auth)
+                .header("Authorization", &auth),
+            Request::delete("/mcp").header("Host", "localhost"),
+        ] {
+            let result = authorize(state.clone(), builder.body(Body::empty()).unwrap()).await;
+            let reply = result.err().unwrap().into_response();
+            assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+            assert!(to_bytes(reply.into_body(), 0).await.unwrap().is_empty());
+        }
+        assert!(
+            authorize(State((access, None)), local().body(Body::empty()).unwrap())
+                .await
+                .is_ok()
+        );
+        let body = initialize();
+        for (host, origin, expected) in [
+            ("box.tail.ts.net", "https://box.tail.ts.net", StatusCode::OK),
+            (
+                "box.tail.ts.net:8443",
+                "https://box.tail.ts.net:8443",
+                StatusCode::OK,
+            ),
+            (
+                "box.tail.ts.net",
+                "http://box.tail.ts.net",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "foreign.invalid",
+                "https://box.tail.ts.net",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let req = request(&body)
+                .header("Host", host)
+                .header("Origin", origin)
+                .header("Authorization", &auth)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let status = match authorize(state.clone(), req).await {
+                Ok(req) => {
+                    assert!(!req.headers().contains_key(header::AUTHORIZATION));
+                    service.handle(req).await.status()
+                }
+                Err(status) => status,
+            };
+            assert_eq!(status, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn mcp_streamable_http_over_loopback() {
         let dir = TestDir::new();
         Store::open(dir.db()).unwrap();
         let listener = tokio::net::TcpListener::bind(bind_addr(0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = Router::new().route_service("/mcp", service(dir.db(), addr.port()));
+        let app = router(dir.db(), addr.port(), None, None);
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let client = reqwest::Client::builder()
             .no_proxy()

@@ -13,3 +13,4 @@ pub mod stats;
 pub mod store;
 pub mod trial;
 pub mod watch;
+mod web;

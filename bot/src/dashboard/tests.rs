@@ -5,7 +5,14 @@ use axum::http::Request;
 async fn request(path: &std::path::Path, builder: axum::http::request::Builder) -> Response {
     let request = builder.body(Body::empty()).unwrap();
     handle(
-        State((path.to_owned(), 8788, OverviewCache::default())),
+        State((
+            path.to_owned(),
+            Access {
+                listener: Listener::Dashboard(8788),
+                tailnet: None,
+            },
+            OverviewCache::default(),
+        )),
         request,
     )
     .await

@@ -26,11 +26,7 @@ pub struct Config {
 impl Config {
     pub fn load() -> io::Result<Self> {
         let root = PathBuf::from(REPO_ROOT);
-        let contents = match fs::read_to_string(root.join(".env")) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error),
-        };
+        let contents = env_file()?;
         let state_dir = root.join("state");
         Ok(Self {
             send: send_settings(&contents)?,
@@ -43,7 +39,101 @@ impl Config {
     }
 }
 
+pub(crate) fn env_file() -> io::Result<String> {
+    match fs::read_to_string(PathBuf::from(REPO_ROOT).join(".env")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
+// The read-only servers do not need RPC or send settings.
+fn server_setting(contents: &str, name: &str) -> io::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(raw_setting(contents, name)?.map(str::to_owned)),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid {name}"),
+        )),
+    }
+}
+
+pub(crate) fn tailnet_host(contents: &str) -> io::Result<Option<String>> {
+    server_setting(contents, "TAILNET_HOST")?
+        .map(validate_host)
+        .transpose()
+}
+
+fn validate_host(name: String) -> io::Result<String> {
+    if name.len() <= 253
+        && name.contains('.')
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    {
+        Ok(name)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TAILNET_HOST must be a bare lowercase DNS name with at least one dot",
+        ))
+    }
+}
+
+pub(crate) fn mcp_token(contents: &str) -> io::Result<Option<String>> {
+    server_setting(contents, "MCP_TOKEN")?
+        .map(validate_token)
+        .transpose()
+}
+
+fn validate_token(token: String) -> io::Result<String> {
+    if token.chars().count() < 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MCP_TOKEN must contain at least 32 characters",
+        ));
+    }
+    Ok(token)
+}
+
+#[test]
+fn server_settings_are_strict() {
+    assert!(validate_host("v133-18-154-115-vir.tail3beada.ts.net".into()).is_ok());
+    for name in [
+        "",
+        "localhost",
+        "A.test",
+        "https://a.test",
+        "a.test:443",
+        "a.test/",
+        "a b.test",
+        "a_b.test",
+        ".test",
+        "a..test",
+        "a.test.",
+        "-a.test",
+        "a-.test",
+        &format!("{}.test", "a".repeat(64)),
+    ] {
+        assert!(validate_host(name.into()).is_err());
+    }
+    assert!(validate_token("a".repeat(32)).is_ok());
+    for short in [String::new(), "a".repeat(31), "あ".repeat(12)] {
+        let error = validate_token(short.clone()).unwrap_err();
+        assert!(short.is_empty() || !error.to_string().contains(&short));
+    }
+}
+
 fn setting<'a>(contents: &'a str, name: &str) -> io::Result<Option<&'a str>> {
+    Ok(raw_setting(contents, name)?.filter(|value| !value.is_empty()))
+}
+
+fn raw_setting<'a>(contents: &'a str, name: &str) -> io::Result<Option<&'a str>> {
     let Some(value) = contents.lines().rev().find_map(|line| {
         let line = line.trim();
         let (key, value) = line
@@ -63,7 +153,6 @@ fn setting<'a>(contents: &'a str, name: &str) -> io::Result<Option<&'a str>> {
         ),
     };
     match value {
-        Some("") => Ok(None),
         Some(value) => Ok(Some(value)),
         None => Err(io::Error::new(
             io::ErrorKind::InvalidData,
