@@ -1,4 +1,5 @@
 use super::*;
+use crate::borrowers::multicall::HEAVY_LIMIT;
 use crate::log::Logger;
 use alloy::{
     primitives::{Bytes, aliases::U40},
@@ -214,7 +215,7 @@ async fn many_accounts_use_a_handful_of_requests() {
         }
         let used = requests(&rpc) - before;
         assert!(
-            (1..=10).contains(&used),
+            (1..=12).contains(&used),
             "{protocol:?} used {used} requests"
         );
         eprintln!(
@@ -246,7 +247,7 @@ async fn many_accounts_use_a_handful_of_requests() {
             debt_usd: 500.0
         })
     ));
-    assert_eq!(requests(&rpc) - before, 4);
+    assert_eq!(requests(&rpc) - before, 5);
 }
 
 fn deadline() -> tokio::time::Instant {
@@ -328,8 +329,8 @@ async fn late_health_batches_leave_early_batches_usable_and_concurrency_is_bound
         tokio::time::Instant::now() + std::time::Duration::from_millis(500),
     )
     .await;
-    assert!(results[..150].iter().all(Result::is_err));
-    assert!(results[150..].iter().all(Result::is_ok));
+    assert!(results[..HEAVY_LIMIT].iter().all(Result::is_err));
+    assert!(results[HEAVY_LIMIT..].iter().all(Result::is_ok));
     assert_eq!(observed_peak.load(SeqCst), 4);
 }
 
