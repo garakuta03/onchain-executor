@@ -1,14 +1,14 @@
 mod trials;
 
 use crate::{
-    abi::Contracts,
+    abi::{Contracts, TokenMetadata, read},
     borrowers::{self, Health, Screen},
     config::{Config, PUBLIC_RPC_NAMES, PUBLIC_RPC_URLS, WS_URL},
     judge::{self, Tier, WatchEntry, WatchList},
     log::{Logger, utc_day},
     matcher,
     rpc::{Head, Rpc, subscribe_observed},
-    store::{Protocol, Store},
+    store::{NearRow, Protocol, Store},
 };
 use alloy::primitives::{Address, U256};
 use anyhow::{Context, Result};
@@ -242,6 +242,9 @@ struct Schedule {
     dirty: HashMap<Key, (u64, u64)>,
     far: BTreeSet<(u64, Key)>,
     far_at: HashMap<Key, u64>,
+    readings: HashMap<Key, (f64, f64, u64)>,
+    /// Time and number of the last judged block.
+    judged: Option<(u64, u64)>,
 }
 
 impl Schedule {
@@ -298,6 +301,7 @@ impl Schedule {
                 self.urgent.remove(&(queued, key));
             }
         }
+        self.observe(key, &screen, at);
         let entry = self.watch.entry(key).or_insert(WatchEntry {
             tier: Tier::Ignored,
             last_checked_ms: 0,
@@ -373,6 +377,31 @@ impl Schedule {
         let seen: HashSet<_> = keys.iter().copied().collect();
         keys.extend(due.filter(|key| !seen.contains(key)).take(remaining));
         keys
+    }
+
+    fn observe(&mut self, key: Key, screen: &Screen, at: u64) {
+        self.readings
+            .insert(key, (screen.health, screen.debt_usd, at));
+    }
+
+    fn near_rows(&self) -> Vec<NearRow> {
+        self.watch
+            .iter()
+            .filter(|(_, entry)| entry.tier == Tier::Near)
+            .filter_map(|(&key, entry)| {
+                let &(health, debt_usd, checked_ms) = self.readings.get(&key)?;
+                (judge::tier(health, debt_usd) == Tier::Near && health.is_finite()).then(|| {
+                    NearRow {
+                        protocol: key.0,
+                        borrower: key.1,
+                        health,
+                        debt_usd,
+                        assets: entry.assets.clone(),
+                        checked_ms,
+                    }
+                })
+            })
+            .collect()
     }
 
     fn hot(&self, limit: usize) -> Vec<Key> {
@@ -914,6 +943,56 @@ impl Runtime {
         Ok(())
     }
 
+    /// The list is for reading only, so a failure here must not stop the watcher.
+    async fn publish_near(&self, failed: &mut HashMap<Key, u8>) {
+        if let Err(error) = self.try_publish_near(failed).await {
+            log(
+                &self.logger,
+                "near_list",
+                json!({}),
+                Some(&format!("{error:#}")),
+            );
+        }
+    }
+
+    async fn try_publish_near(&self, failed: &mut HashMap<Key, u8>) -> Result<()> {
+        let (rows, judged) = {
+            let state = self.schedule.borrow();
+            (state.near_rows(), state.judged)
+        };
+        let Some((updated_ms, block)) = judged else {
+            return Ok(());
+        };
+        self.store
+            .replace_near(&rows, updated_ms, !self.warmed.get())?;
+        let mut wanted = Vec::new();
+        let mut seen = HashSet::new();
+        for key in rows
+            .iter()
+            .flat_map(|row| row.assets.iter().map(|&asset| (row.protocol, asset)))
+        {
+            if seen.insert(key)
+                && failed.get(&key).is_none_or(|&count| count < 3)
+                && !self.store.has_symbol(key.0, key.1)?
+            {
+                wanted.push(key);
+            }
+        }
+        for key in wanted.into_iter().take(10) {
+            let call = TokenMetadata::symbolCall {};
+            match time::timeout(
+                Duration::from_secs(1),
+                read(&self.background.public, key.1, block, call),
+            )
+            .await
+            {
+                Ok(Ok(symbol)) => self.store.save_symbol(key.0, key.1, &symbol)?,
+                _ => *failed.entry(key).or_default() += 1,
+            }
+        }
+        Ok(())
+    }
+
     fn note_price_failure(
         &self,
         prices: &mut PriceWatch,
@@ -1093,6 +1172,7 @@ impl Runtime {
                     continue;
                 }
             };
+            self.schedule.borrow_mut().observe(key, &screen, at);
             if let Some(job) = self.candidate(key, &screen, head)? {
                 candidates.push(job);
             }
@@ -1114,6 +1194,7 @@ impl Runtime {
                 }
             }
         }
+        self.schedule.borrow_mut().judged = Some((now_ms(), block));
         Ok((candidates, stats))
     }
 
@@ -1178,8 +1259,10 @@ async fn process(runtime: &Runtime, mut latest: watch::Receiver<Latest>) -> Resu
 async fn persist_usage(runtime: &Runtime, probes: &[(&str, Rpc)]) -> Result<()> {
     let mut timer = time::interval(Duration::from_secs(5));
     timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    let mut failed_symbols = HashMap::new();
     loop {
         timer.tick().await;
+        runtime.publish_near(&mut failed_symbols).await;
         runtime.flush_usage(probes)?;
     }
 }
@@ -1464,6 +1547,33 @@ mod tests {
         tracker.on_head(&head(100, t0));
         assert!(!tracker.stalled(t0 + 4_999));
         assert!(tracker.stalled(t0 + 5_000));
+    }
+
+    #[test]
+    fn near_rows_follow_the_latest_reading_of_near_accounts() {
+        let mut schedule = Schedule::default();
+        let key = (Protocol::Venus, Address::with_last_byte(1));
+        let screen = |health, debt_usd| Screen {
+            health,
+            debt_usd,
+            assets: vec![Address::with_last_byte(2)],
+        };
+        schedule.record(key, 100, 10, screen(1.05, 900.0));
+        schedule.observe(key, &screen(1.02, 900.0), 200);
+        let rows = schedule.near_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].health, rows[0].checked_ms), (1.02, 200));
+        assert_eq!(rows[0].assets, vec![Address::with_last_byte(2)]);
+        for hidden in [
+            screen(f64::NAN, 900.0),
+            screen(1.2, 900.0),
+            screen(1.02, 499.0),
+        ] {
+            schedule.observe(key, &hidden, 300);
+            assert!(schedule.near_rows().is_empty());
+        }
+        schedule.record(key, 400, 11, screen(1.3, 900.0));
+        assert!(schedule.near_rows().is_empty());
     }
 
     #[test]
