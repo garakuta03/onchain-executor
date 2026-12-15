@@ -290,7 +290,15 @@ async fn dispatch(
             }
             (failed, "multicall subcall failed".to_owned())
         }
-        Err(error) if can_split(&error) => (batch, format!("{error:#}")),
+        Err(error) if can_split(&error) => {
+            let mut selectors = std::collections::BTreeMap::<String, usize>::new();
+            for (call, _) in &batch {
+                let selector = call.callData.iter().take(4).map(|b| format!("{b:02x}")).collect();
+                *selectors.entry(selector).or_default() += 1;
+            }
+            rpc.record_multicall_split(at.block(), heavy, selectors, &format!("{error:#}"));
+            (batch, format!("{error:#}"))
+        }
         Err(error) => {
             let message = format!("{error:#}");
             for (_, replies) in batch {

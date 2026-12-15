@@ -187,6 +187,21 @@ impl Rpc {
         );
     }
 
+    pub(crate) fn record_multicall_split(
+        &self,
+        block: u64,
+        heavy: bool,
+        selectors: BTreeMap<String, usize>,
+        error: &str,
+    ) {
+        self.logger.log(
+            "borrowers",
+            "multicall_split",
+            json!({"block": block, "heavy": heavy, "selectors": selectors}),
+            Some(&redact(error, &self.urls)),
+        );
+    }
+
     pub(crate) fn record_empty_log_chunk(&self, protocol: &str, from: u64, to: u64) {
         self.empty_log_chunks.fetch_add(1, Ordering::Relaxed);
         self.logger.log(
