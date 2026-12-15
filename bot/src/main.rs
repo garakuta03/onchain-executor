@@ -30,6 +30,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Snapshot the running SQLite database.
+    Backup,
+    /// Refuse deployments with an unresolved send.
+    CheckSends,
+    /// Print the latest block timing row ID for deployment health checks.
+    BlockRow,
     /// Export send decisions for a JST calendar year as CSV.
     ExportSends {
         #[arg(long)]
@@ -99,6 +105,25 @@ async fn main() -> Result<()> {
     let state = Path::new(REPO_ROOT).join("state");
     use stats::export::{Report, export};
     let command = match command {
+        Command::Backup => {
+            println!("{}", bot::backup::backup(&state)?.display());
+            return Ok(());
+        }
+        Command::CheckSends => {
+            let store = Store::open_readonly(state.join("bot.sqlite"))?;
+            ensure!(
+                store.unresolved_send()?.is_none(),
+                "pending or unknown send"
+            );
+            return Ok(());
+        }
+        Command::BlockRow => {
+            println!(
+                "{}",
+                Store::open_readonly(state.join("bot.sqlite"))?.block_row()?
+            );
+            return Ok(());
+        }
         Command::ExportSends {
             year,
             out,

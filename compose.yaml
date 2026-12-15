@@ -1,0 +1,41 @@
+x-service: &service
+  image: onchain-executor:${BOT_TAG:-local}
+  pull_policy: never
+  network_mode: host
+  user: "${BOT_UID:-1000}:${BOT_GID:-1000}"
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 60s
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:mode=1777,nosuid,nodev,noexec
+  volumes:
+    # Read-only SQLite connections still need WAL shared memory.
+    - type: bind
+      source: ${BOT_STATE_DIR:-./state}
+      target: /app/state
+      bind: {create_host_path: false}
+    - type: bind
+      source: ${BOT_ENV_FILE:-./.env}
+      target: /app/.env
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./out
+      target: /app/out
+      read_only: true
+      bind: {create_host_path: false}
+
+services:
+  bot:
+    <<: *service
+    build: .
+    command: ["run"]
+  mcp:
+    <<: *service
+    command: ["mcp", "--port", "8787"]
+  dashboard:
+    <<: *service
+    command: ["dashboard", "--port", "8788"]

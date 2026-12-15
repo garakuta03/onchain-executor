@@ -52,6 +52,7 @@ pub(crate) enum Kind {
     Startup,
     Silence,
     Summary,
+    Backup,
 }
 
 type Message = (Kind, String);

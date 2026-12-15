@@ -140,6 +140,29 @@ bot export-monthly --year 2026 --out monthly.csv
 
 USD 金額は送信判断時の価格に基づく推定値で、会計上の確定額ではありません。円換算・取得価額の算定・勘定科目の判断は会計ツール／税理士側で行ってください。Cryptact カスタムファイルは Action の値が未確認のため、出力未実装です。
 
+### Docker Compose で常駐・更新
+
+Linux のホスト上で、上の手順で `.env` と `forge build` 済みの `out/` を用意します。systemd 版との二重起動は避けてください。リポジトリ直下で実行します。
+
+```bash
+export COMPOSE_DISABLE_ENV_FILE=1
+export BOT_UID="$(id -u)" BOT_GID="$(id -g)" BOT_TAG="$(git rev-parse --short HEAD)"
+mkdir -p state
+docker compose build bot
+docker compose run --rm bot backfill  # 初回のみ
+docker compose run --rm bot send-disarm
+docker compose up -d --no-build
+docker compose logs -f bot
+```
+
+`BOT_STATE_DIR`（既定 `./state`）と `BOT_ENV_FILE`（既定 `./.env`）でマウント元を変更できます。UID/GID の既定はともに 1000 です。実行ユーザーに state の書き込み権限を与えます。MCP とダッシュボードはホストの 127.0.0.1 のみで待ち受けます。
+
+本番送信時だけ、上の操作と更新の前に `export COMPOSE_FILE=compose.yaml:compose.live.yaml` を実行し、`SEND_KEY_HOST_FILE` にリポジトリ外の鍵の絶対パスを export します。鍵は実行 UID が所有する 0600 以下、ハードリンクなしの通常ファイルにします。bot だけが `/run/secrets/send` に読み取り専用でマウントします。ほかの live 設定は「本番送信（live）」を参照してください。
+
+更新は変更をコミットした状態で `scripts/deploy.sh` を実行します。送信を解除し、未解決の送信があれば中止します。バックアップ後に短縮 SHA でビルドし、切り替え後 120 秒以内に新しいブロック行を確認できなければ旧イメージに戻します。手動で戻す場合は `scripts/deploy.sh --rollback <タグ>` を使います。直前のタグは `state/previous-tag` に保存されます。旧イメージは残し、**DB スキーマの変更は旧版と互換性のある追加だけ**にします。以後の Compose 操作では稼働中のタグに `BOT_TAG` を合わせます。更新・切り戻し後は状態を確認し、必要な場合だけ手動で再度 arm します。
+
+`bot run` は直近の保存から 24 時間ごと（未保存なら起動時）にバックアップします。手動では `docker compose exec bot bot backup` を実行します。`state/backups/` に UTC 日時付きで検査済みの直近 7 件を保存します。復元時は送信を解除し、全サービスを停止してから、現在の `bot.sqlite` と同名の `-wal`、`-shm` があれば一緒に別の場所へ退避します。実行ユーザーで `install -m 600 state/backups/<保存名> state/bot.sqlite` を実行し、`docker compose up -d --no-build` で起動します。復元時点以後の送信履歴が失われるため、再度 arm する前にチェーン上の取引と nonce を照合します。
+
 ### systemd で常駐
 
 ```bash

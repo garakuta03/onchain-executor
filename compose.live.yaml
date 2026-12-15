@@ -1,0 +1,10 @@
+services:
+  bot:
+    environment:
+      SEND_KEY_FILE: /run/secrets/send
+    volumes:
+      - type: bind
+        source: ${SEND_KEY_HOST_FILE:?set SEND_KEY_HOST_FILE}
+        target: /run/secrets/send
+        read_only: true
+        bind: {create_host_path: false}

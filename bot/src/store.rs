@@ -774,6 +774,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn block_row(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT coalesce(max(rowid), 0) FROM block_timings",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn last_block_timing(&self) -> Result<Option<(u64, u64)>> {
         let row = self
             .conn

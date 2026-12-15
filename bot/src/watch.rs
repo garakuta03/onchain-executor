@@ -1381,6 +1381,11 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         "INSERT OR REPLACE INTO send_runtime VALUES(1,?)",
         [cfg.send.0.as_str()],
     )?;
+    tokio::spawn(crate::backup::daily(
+        cfg.state_dir.clone(),
+        runtime.logger.clone(),
+        notifier.clone(),
+    ));
     let (send, latest) = watch::channel(None);
     let (stop_matcher, matcher_stop) = watch::channel(false);
     let mut ingestion = tokio::task::spawn_blocking({
