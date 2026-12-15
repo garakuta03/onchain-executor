@@ -1,0 +1,116 @@
+use super::*;
+use crate::{
+    send::{SendMode, Skip},
+    store::Class,
+};
+
+#[test]
+fn status_boundaries_and_priority() {
+    let db = Store::open(":memory:").unwrap();
+    db.connection()
+        .execute("INSERT INTO block_timings VALUES (1,0,0,0,10000)", [])
+        .unwrap();
+    let mut h = health(&db, 40000).unwrap();
+    h.send.consecutive_failures = 2;
+    assert_eq!(status(&h, Some(0.9)).level, "正常");
+    assert_eq!(status(&h, Some(0.89999)).level, "注意");
+    h.send.in_flight = true;
+    assert_eq!(status(&h, Some(1.)).level, "注意");
+    h.send.in_flight = false;
+    h.send.stop_file = true;
+    assert_eq!(status(&h, Some(1.)).level, "異常");
+    h.send.stop_file = false;
+    h.send.consecutive_failures = 3;
+    assert_eq!(status(&h, Some(1.)).level, "異常");
+    assert_eq!(
+        status(&health(&db, 40001).unwrap(), Some(0.89)).level,
+        "異常"
+    );
+    db.record_gap(1, 2, None, None, "restart").unwrap();
+    assert_eq!(status(&health(&db, 40000).unwrap(), Some(1.)).level, "注意");
+}
+
+#[test]
+fn every_displayed_code_has_a_japanese_label() {
+    for class in [
+        Class::InTime,
+        Class::Late,
+        Class::Missed,
+        Class::MidBlock,
+        Class::Unprofitable,
+        Class::OutOfScope,
+        Class::Pending,
+    ] {
+        assert_ne!(label(class.as_str()), UNKNOWN);
+    }
+    assert_eq!(label("Unresolved"), "結果不明");
+    for skip in [
+        Skip::Gross,
+        Skip::Gas,
+        Skip::DailyLoss,
+        Skip::Failures,
+        Skip::InFlight,
+        Skip::Lag,
+        Skip::Cooldown,
+        Skip::Stop,
+        Skip::Unavailable,
+    ] {
+        assert_ne!(label(skip.as_str()), UNKNOWN);
+    }
+    for mode in [SendMode::Off, SendMode::Shadow, SendMode::Fork] {
+        assert_ne!(label(mode.as_str()), UNKNOWN);
+    }
+    assert_eq!(label("https://secret.invalid"), UNKNOWN);
+}
+
+#[test]
+fn overview_is_safe_before_send_tables_exist() {
+    let db = Store::open(":memory:").unwrap();
+    db.connection()
+        .execute_batch("DROP TABLE sends; DROP TABLE send_runtime; DROP TABLE send_reset;")
+        .unwrap();
+    let data = overview(&db, 90_000_100).unwrap();
+    assert_eq!(data.send.mode, UNKNOWN);
+    assert_eq!(data.status.level, "注意");
+    assert!(data.hours.iter().all(|h| h.ratio.is_none()));
+    assert!(!db.connection().table_exists(None, "sends").unwrap());
+}
+
+#[test]
+fn daily_counts_and_recent_rows_cross_jst_midnight() {
+    let db = Store::open(":memory:").unwrap();
+    db.connection().execute_batch("
+        INSERT INTO opportunities VALUES ('Venus',zeroblob(20),1,1,53999999,2),
+                                          ('Aave',zeroblob(20),5,5,54000000,NULL);
+        INSERT INTO actual_liquidations
+        (protocol,tx_hash,log_index,block,tx_index,block_time_ms,received_ms,borrower,liquidator,debt,collateral,repay,gas_price,class,estimate_net_usd)
+        VALUES ('Aave',X'01',1,6,0,54000010,54000010,zeroblob(20),X'01',X'02',X'03','5','1','Late',12.5);
+        INSERT INTO sends (mode,created_ms,block,protocol,borrower,debt,collateral,repay,gas_price,status,reason,estimated_gas)
+        VALUES ('shadow',1,1,'Aave',X'01',X'02',X'03','1','1','Shadow',NULL,1),
+               ('shadow',2,1,'Aave',X'01',X'02',X'03','1','1','Skipped','min_gross',1),
+               ('fork',3,1,'Aave',X'01',X'02',X'03','1','1','Skipped','min_gross',1);
+    ").unwrap();
+    let data = overview(&db, 54_000_100).unwrap();
+    assert_eq!(data.opportunities, 1);
+    assert_eq!(data.recent[0].borrower, "0x0000…0000");
+    assert_eq!(data.recent[0].result, "遅れた");
+    assert_eq!(data.liquidations[1].count, 1);
+    assert_eq!(data.liquidations[1].profit_usd, Some(12.5));
+    assert_eq!(data.send.would_send, 1);
+    assert_eq!(data.send.skips["粗利益が少ない"], 1);
+}
+
+#[test]
+fn latency_counts_a_height_once_if_any_sample_is_fast() {
+    let db = Store::open(":memory:").unwrap();
+    db.connection()
+        .execute_batch(
+            "INSERT INTO block_timings VALUES
+             (10,0,0,0,0), (11,400,50,0,1), (13,451,0,0,2),
+             (11,450,0,0,3), (13,0,0,0,4), (14,0,0,0,5);",
+        )
+        .unwrap();
+    let result = window(&db, 0, 4).unwrap();
+    assert_eq!(result.blocks, 3);
+    assert_eq!(result.ratio, Some(2.0 / 3.0));
+}

@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>清算ボットの監視状況</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page:#f3f6fa; --panel:#fff; --ink:#14273b; --muted:#526479; --line:#d9e1ea;
+  --green:#086348; --green-bg:#dcf6e9; --yellow:#794500; --yellow-bg:#fff0bf;
+  --red:#a51c32; --red-bg:#ffe4e6; --bar:#237866; --low:#bc701c;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    --page:#0e161e; --panel:#172330; --ink:#f0f6fc; --muted:#b2c3d5; --line:#36485b;
+    --green:#86ebbe; --green-bg:#103b32; --yellow:#ffdb82; --yellow-bg:#452f0e;
+    --red:#ffb5bb; --red-bg:#501d29; --bar:#66c9ae; --low:#f1af5c;
+  }
+}
+* {box-sizing:border-box}
+body {margin:0; background:var(--page); color:var(--ink); font:16px/1.6 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums; overflow-wrap:anywhere}
+main {max-width:1220px; margin:auto; padding:24px}
+header,.heading,.banner,li {display:flex; align-items:center; justify-content:space-between; gap:8px 20px; flex-wrap:wrap}
+h1,h2,h3,p,ul {margin:0}
+h1 {font-size:1.5rem}
+h2 {font-size:1.3rem}
+h3 {font-size:1.05rem}
+p,th,.note {color:var(--muted)}
+.banner,section,article {padding:22px; border-radius:16px}
+.banner {margin:16px 0; justify-content:flex-start; font-weight:600; padding-block:14px}
+.banner strong {font-size:1.5rem; flex:none}
+.banner strong::before {content:""; display:inline-block; width:.6em; height:.6em; border-radius:50%;
+  background:currentColor; margin-right:.45em; vertical-align:.08em}
+[data-level="正常"] {color:var(--green); background:var(--green-bg)}
+[data-level="注意"] {color:var(--yellow); background:var(--yellow-bg)}
+[data-level="異常"],#stale {color:var(--red); background:var(--red-bg)}
+[hidden] {display:none !important}
+#stale {position:sticky; top:0; z-index:1; border:2px solid}
+.cards,.columns {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px}
+section,article {background:var(--panel); border:1px solid var(--line)}
+section {margin-top:16px}
+.value {font-size:clamp(2rem,3vw,2.65rem); font-weight:750; line-height:1.25; margin:10px 0}
+.value span {font-size:1.1rem; margin-left:.3em}
+.empty {font-size:1.1rem; color:var(--muted); margin:12px 0}
+.warn {color:var(--yellow)}
+.bad {color:var(--red)}
+.columns {grid-template-columns:1fr 1fr; gap:32px; margin-top:18px}
+ul {list-style:none; padding:0}
+li {padding:10px 0; border-bottom:1px solid var(--line)}
+table {width:100%; border-collapse:collapse; margin:12px 0 4px}
+th,td {padding:12px 8px; text-align:left; border-bottom:1px solid var(--line)}
+th {font-weight:600}
+.num {text-align:right}
+#chart {margin-top:14px}
+svg {display:block; width:100%; height:232px; overflow:visible}
+svg text {fill:var(--muted); font:16px system-ui,sans-serif}
+.grid {stroke:var(--line)}
+.target {stroke:var(--ink); stroke-width:2; stroke-dasharray:6 4}
+@media(max-width:960px) {.cards {grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:700px) {
+  main {padding:14px}
+  .cards,.columns {grid-template-columns:1fr; gap:12px}
+  section,article,.banner {padding:16px}
+  .banner {gap:4px 12px}
+  th,td {padding:10px 3px}
+  #recent table,#recent tbody,#recent tr {display:block}
+  #recent thead {display:none}
+  #recent tr {border-top:1px solid var(--line); padding:10px 0}
+  #recent td {display:flex; justify-content:space-between; gap:12px; padding:4px 0; border:0; text-align:right}
+  #recent td::before {content:attr(data-label); color:var(--muted); flex:none}
+  #recent tr:nth-child(n+6) {display:none}
+}
+</style>
+<main>
+  <header><h1>清算ボットの監視状況</h1><p id="updated">日本時間で表示 ・ 5秒ごとに更新</p></header>
+  <div class="banner" role="alert" id="stale" hidden></div>
+  <div id="status" class="banner" role="status">読み込み中です</div>
+  <div id="content" hidden>
+    <div class="cards" id="cards"></div>
+    <section>
+      <div class="heading"><h2>450ミリ秒以内に判定できた割合</h2><p>直近24時間 ・ 破線は目標の90%</p></div>
+      <div id="chart"></div>
+      <p id="range"></p>
+    </section>
+    <section>
+      <h2>今日の清算の内訳</h2>
+      <div id="classes"></div>
+      <p>想定利益は金額が分かる清算の合計です。事後の試算も含みます。</p>
+    </section>
+    <section>
+      <div class="heading"><h2>送信の記録（模擬送信）</h2><p>直近100件の送信判断から集計</p></div>
+      <div class="columns" id="sending"></div>
+    </section>
+    <section id="recent"><h2>直近の機会</h2><div id="history"></div></section>
+  </div>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const none = "まだありません";
+const unavailable = "取得できません";
+const number = n => n.toLocaleString("ja-JP");
+const money = n => n == null ? unavailable : n.toLocaleString("ja-JP", {style:"currency", currency:"USD"});
+const clock = new Intl.DateTimeFormat("ja-JP", {
+  timeZone:"Asia/Tokyo", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"
+});
+const time = ms => clock.format(ms);
+const hourOf = ms => Number(new Intl.DateTimeFormat("en-GB", {timeZone:"Asia/Tokyo", hour:"2-digit", hourCycle:"h23"}).format(ms));
+const dayOf = ms => new Intl.DateTimeFormat("ja-JP", {timeZone:"Asia/Tokyo", month:"numeric", day:"numeric"}).format(ms);
+const percent = r => r == null ? none : (r < .9 && r >= .8995 ? "90%未満" : (100*r).toFixed(1)+"%");
+const empty = text => `<p class="empty">${text}</p>`;
+
+function card(title, value, note, tone = "") {
+  const size = [none, unavailable].includes(value) ? "empty" : "value";
+  return `<article><h3>${title}</h3><div class="${size} ${tone}">${value}</div><p>${note}</p></article>`;
+}
+
+function cards(data) {
+  const {hour, borrowers, opportunities, liquidations, nodereal, send} = data;
+  const total = liquidations.reduce((sum, row) => sum + row.count, 0);
+  const breakdown = liquidations.filter(row => row.count).map(row => row.name+" "+number(row.count)+"件");
+  return [
+    card("450ミリ秒以内の判定", percent(hour.ratio),
+      `直近1時間 ・ 目標90% ・ ${number(hour.blocks)}ブロック`, hour.ratio != null && hour.ratio < .9 ? "warn" : ""),
+    card("監視中の借り手", number(borrowers)+"<span>口座</span>", "Venus と Aave の合計"),
+    card("今日の機会", number(opportunities)+"<span>件</span>", "日本時間の午前0時から"),
+    card("今日の清算", number(total)+"<span>件</span>", breakdown.join(" ・ ") || none),
+    card("NodeReal の今月の使用量", nodereal ? number(nodereal.used_cu)+"<span>CU</span>" : unavailable,
+      nodereal ? `残り ${number(nodereal.remaining_cu)} CU ・ ${time(nodereal.fetched_at_ms)} 取得` : "使用量と残りの記録がありません"),
+    card("送信モード", send.mode, send.available ? "実際の送信は行いません" : "送信の記録がありません")
+  ].join("");
+}
+
+function chart(hours) {
+  const width = byId("chart").clientWidth;
+  const left = 56, step = (width-left)/hours.length;
+  const y = ratio => 190 - 170*ratio;
+  const line = (ratio, type) => `<line class="${type}" x1="${left}" x2="${width}" y1="${y(ratio)}" y2="${y(ratio)}"/>`;
+  const axis = [0,.5,.9].map(r =>
+    `<text x="0" y="${y(r)+5}">${r*100}%</text>` + line(r,"grid")).join("");
+  const every = width > 880 ? 3 : width > 480 ? 6 : 12;
+  const bars = hours.map(({start_ms, ratio, blocks}, i) => {
+    const x = left + step*i;
+    const title = `${time(start_ms)}　${percent(ratio)}（${number(blocks)}ブロック）`;
+    const hour = hourOf(start_ms);
+    const tick = hour % every === 0 ?
+      `<text x="${x}" y="220">${i === 0 || hour === 0 ? dayOf(start_ms)+" " : ""}${hour}時</text>` : "";
+    const bar = ratio == null
+      ? `<rect x="${x+step*.12}" y="187" width="${step*.76}" height="3" rx="1" fill="var(--line)"/>`
+      : `<rect x="${x+step*.12}" y="${y(ratio)-(ratio ? 0 : 2)}" width="${step*.76}" height="${Math.max(170*ratio,2)}" rx="2"
+        fill="${ratio >= .9 ? "var(--bar)" : "var(--low)"}"/>`;
+    const mark = ratio != null && ratio < .9 ? "↓" : "";
+    return `<g aria-label="${title}"><title>${title}</title>${tick}${bar}
+      <text x="${x+step/2}" y="15" text-anchor="middle">${mark}</text>
+      <rect x="${x}" width="${step}" height="190" fill="transparent"/></g>`;
+  }).join("");
+  byId("chart").innerHTML = hours.some(h => h.blocks)
+    ? `<svg role="img" aria-label="時間ごとの判定割合">${axis}${bars}${line(.9,"target")}</svg>`
+    : empty(none);
+  byId("range").textContent = `${time(hours[0].start_ms)} 〜 ${time(hours.at(-1).start_ms)}台　↓ 目標未満　灰色の細い線 記録なし`;
+}
+
+function table(headings, rows, numeric) {
+  if (!rows.length) return empty(none);
+  const align = i => numeric.includes(i) ? "num" : "";
+  const head = headings.map((h,i) => `<th scope="col" class="${align(i)}">${h}</th>`).join("");
+  const body = rows.map(row => "<tr>" + row.map((v,i) =>
+    `<td class="${align(i)}" data-label="${headings[i]}">${v}</td>`).join("") + "</tr>").join("");
+  return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+function sending(s) {
+  if (!s.available) {
+    return empty("送信の記録は取得できません") +
+      `<div><h3>停止ファイル</h3>${s.stop_file ? "あり" : "なし"}</div>`;
+  }
+  const reasons = Object.entries(s.skips).sort((a,b) => b[1]-a[1]);
+  const item = (name, value, tone = "") => `<li><span>${name}</span><strong class="${tone}">${value}</strong></li>`;
+  return `<div><h3>送るはずだった件数</h3><div class="value">${number(s.would_send)}<span>件</span></div>
+    <h3>見送った理由</h3>${reasons.length ? "<ul>"+reasons.map(([name,n]) => item(name,number(n)+"件")).join("")+"</ul>" : empty(none)}</div>
+    <div><h3>送信の安全装置</h3><ul>
+    ${item("連続失敗", s.failures+"回 / "+s.failure_limit+"回", s.failures >= s.failure_limit ? "bad" : "")}
+    ${item("今日の失敗ガス代 / 上限", money(s.failed_gas_usd)+" / "+money(s.gas_limit_usd))}
+    ${item("停止ファイル", s.stop_file ? "あり" : "なし", s.stop_file ? "bad" : "")}
+    ${item("結果待ちの送信", s.in_flight ? "あり" : "なし", s.in_flight ? "warn" : "")}
+    </ul><p>上限は初期設定の値です。ガス代は日本時間の午前9時にリセットされます。</p></div>`;
+}
+
+let last = null;
+function render(data) {
+  const banner = byId("status");
+  banner.dataset.level = data.status.level;
+  banner.innerHTML = `<strong>${data.status.level}</strong><span>${data.status.reasons.join(" ・ ")}</span>`;
+  byId("cards").innerHTML = cards(data);
+  byId("classes").innerHTML = table(["分類","件数","想定利益"], data.liquidations.map(row =>
+    [row.name, number(row.count)+"件", row.count ? money(row.profit_usd) : none]), [1,2]);
+  byId("sending").innerHTML = sending(data.send);
+  byId("history").innerHTML = table(["時刻","プロトコル","借り手","想定純利益","結果"], data.recent.map(row =>
+    [time(row.opened_ms),row.protocol,row.borrower,money(row.best_net_usd),row.result]), [3]);
+  byId("content").hidden = false;
+  chart(data.hours);
+  byId("updated").textContent = `最終更新 ${time(data.now_ms)}（日本時間） ・ 5秒ごとに更新`;
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/api/overview", {cache:"no-store", redirect:"error", signal:AbortSignal.timeout(4500)});
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    render(data);
+    last = data;
+    byId("stale").hidden = true;
+    byId("status").hidden = false;
+  } catch {
+    byId("status").hidden = true;
+    byId("stale").textContent = "更新できていません（" + (last ? "最後に取得した時刻 "+time(last.now_ms)+"・日本時間" : "まだ取得できていません") + "）";
+    byId("stale").hidden = false;
+  }
+}
+window.addEventListener("resize", () => { if (last) chart(last.hours); });
+refresh();
+setInterval(refresh, 5000);
+</script>
+</html>

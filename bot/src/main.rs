@@ -41,6 +41,11 @@ enum Command {
     Backfill,
     /// Watch new BSC blocks and simulate liquidations.
     Run,
+    /// 読み取り専用の監視画面を 127.0.0.1 で開く。
+    Dashboard {
+        #[arg(long, default_value_t = 8788)]
+        port: u16,
+    },
     /// Serve read-only bot statistics on loopback.
     Mcp {
         #[arg(long, default_value_t = DEFAULT_MCP_PORT)]
@@ -68,6 +73,9 @@ async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     let state = Path::new(REPO_ROOT).join("state");
     let command = match command {
+        Command::Dashboard { port } => {
+            return bot::dashboard::serve(state.join("bot.sqlite"), port).await;
+        }
         Command::Mcp { port } => {
             let result = mcp::serve(state.join("bot.sqlite"), port).await;
             if let Err(error) = &result {
@@ -112,7 +120,7 @@ async fn main() -> Result<()> {
         Command::Run => return bot::watch::run(config).await,
         Command::Backfill => return backfill(&config, &logger).await,
         Command::Doctor { soak } => soak,
-        Command::Mcp { .. } | Command::Report { .. } => unreachable!(),
+        Command::Dashboard { .. } | Command::Mcp { .. } | Command::Report { .. } => unreachable!(),
     };
     let public = PUBLIC_RPC_NAMES
         .into_iter()

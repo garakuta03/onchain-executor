@@ -1,5 +1,8 @@
 //! Read-only summaries over the watcher and matcher records.
 
+mod overview;
+pub use overview::{Overview, Window, hourly_latency, overview};
+
 use crate::{log::utc_day, store::Store};
 use anyhow::{Result, ensure};
 use rusqlite::{Params, Row, params};
@@ -174,12 +177,22 @@ pub struct SendHealth {
 }
 fn send_health(store: &Store, now: u64) -> Result<SendHealth> {
     let db = store.connection();
-    let ctx = crate::send::context(db, now, alloy::primitives::Address::ZERO)?;
-    let mode = db.query_row(
-        "SELECT coalesce((SELECT mode FROM send_runtime),'off')",
-        [],
-        |r| r.get(0),
-    )?;
+    // A phase 2 watcher has no send tables. Read-only clients cannot migrate it.
+    let has_sends = db.table_exists(None, "sends")?;
+    let ctx = if has_sends {
+        crate::send::context(db, now, alloy::primitives::Address::ZERO)?
+    } else {
+        crate::send::Context::default()
+    };
+    let mode = if has_sends {
+        db.query_row(
+            "SELECT coalesce((SELECT mode FROM send_runtime),'off')",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        "unavailable_mode".into()
+    };
     let stop_file = db
         .path()
         .filter(|s| !s.is_empty())
@@ -659,30 +672,58 @@ pub fn misses(store: &Store, from: &str, to: &str) -> Result<MissSummary> {
     misses_at(store, from, to, now_ms())
 }
 
-fn misses_at(store: &Store, from: &str, to: &str, now: u64) -> Result<MissSummary> {
-    let (start, end) = bounds(store, from, to)?;
+struct ClassBucket {
+    class: String,
+    reason: String,
+    count: i64,
+    replays: ReplayCounts,
+    profit_usd: Option<f64>,
+}
+
+// Share the liquidation aggregation without sorting a full day of latency
+// samples on every dashboard refresh.
+fn class_buckets(store: &Store, start: i64, end: i64) -> Result<Vec<ClassBucket>> {
     let sql = format!(
         "SELECT class, coalesce(reason, class), count(*),
                 count(*) FILTER (WHERE estimate_net_usd IS NOT NULL),
                 count(*) FILTER (WHERE {REPLAY_CLASSES} AND estimate_net_usd IS NULL AND estimate_detail IS NULL),
-                count(*) FILTER (WHERE {REPLAY_CLASSES} AND estimate_net_usd IS NULL AND estimate_detail IS NOT NULL)
+                count(*) FILTER (WHERE {REPLAY_CLASSES} AND estimate_net_usd IS NULL AND estimate_detail IS NOT NULL),
+                sum(coalesce(live_net_usd, estimate_net_usd))
          FROM actual_liquidations WHERE block_time_ms >= ?1 AND block_time_ms < ?2
-         AND class IN ('MidBlock', 'Missed', 'Late', 'Unprofitable', 'Unresolved') GROUP BY class, reason");
-    let buckets = query(store, &sql, params![start, end], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            ReplayCounts {
+         GROUP BY class, reason");
+    query(store, &sql, params![start, end], |r| {
+        Ok(ClassBucket {
+            class: r.get(0)?,
+            reason: r.get(1)?,
+            count: r.get(2)?,
+            replays: ReplayCounts {
                 estimated: r.get(3)?,
                 pending: r.get(4)?,
                 completed_without_estimate: r.get(5)?,
             },
-        ))
-    })?;
+            profit_usd: r.get(6)?,
+        })
+    })
+}
+
+fn misses_at(store: &Store, from: &str, to: &str, now: u64) -> Result<MissSummary> {
+    let (start, end) = bounds(store, from, to)?;
     let mut reasons = BTreeMap::new();
     let mut replays = ReplayCounts::default();
-    for (class, reason, count, counts) in buckets {
+    for bucket in class_buckets(store, start, end)? {
+        let ClassBucket {
+            class,
+            reason,
+            count,
+            replays: counts,
+            ..
+        } = bucket;
+        if !matches!(
+            class.as_str(),
+            "MidBlock" | "Missed" | "Late" | "Unprofitable" | "Unresolved"
+        ) {
+            continue;
+        }
         let label = if class == "Unprofitable" {
             reason
                 .split(['(', ':'])

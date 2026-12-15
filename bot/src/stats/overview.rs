@@ -1,0 +1,306 @@
+//! Only expose known labels, numbers and abbreviated addresses to the browser.
+use super::*;
+use crate::{send::Limits, store::Protocol};
+
+#[cfg(test)]
+#[path = "overview_tests.rs"]
+mod tests;
+
+#[derive(Serialize)]
+pub struct Window {
+    pub start_ms: u64,
+    pub blocks: i64,
+    pub ratio: Option<f64>,
+}
+
+pub fn hourly_latency(store: &Store, hours: u32) -> Result<Vec<Window>> {
+    hourly_at(store, hours, now_ms())
+}
+
+fn hourly_at(store: &Store, hours: u32, now: u64) -> Result<Vec<Window>> {
+    // JST differs from UTC by a whole number of hours.
+    let current = now / HOUR_MS * HOUR_MS;
+    (0..hours)
+        .rev()
+        .filter_map(|offset| current.checked_sub(u64::from(offset) * HOUR_MS))
+        .map(|start| window(store, start, now.min(start + HOUR_MS - 1)))
+        .collect()
+}
+
+fn window(store: &Store, start_ms: u64, end_ms: u64) -> Result<Window> {
+    // Count a repeated height only once. Missing heights stay in the denominator.
+    let mut stmt = store.connection().prepare_cached(
+        "SELECT block, recv_delay_ms + judge_ms <= 450
+         FROM block_timings WHERE recorded_ms BETWEEN ?1 AND ?2 AND recorded_ms > 0",
+    )?;
+    let mut rows = stmt.query(params![i64::try_from(start_ms)?, i64::try_from(end_ms)?])?;
+    let mut min = i64::MAX;
+    let mut max = i64::MIN;
+    let mut fast_blocks = Vec::new();
+    while let Some(row) = rows.next()? {
+        let block: i64 = row.get(0)?;
+        min = min.min(block);
+        max = max.max(block);
+        if row.get::<_, bool>(1)? {
+            fast_blocks.push(block);
+        }
+    }
+    fast_blocks.sort_unstable();
+    fast_blocks.dedup();
+    let fast = fast_blocks.len();
+    let blocks = if min <= max {
+        i64::try_from(i128::from(max) - i128::from(min) + 1)?
+    } else {
+        0
+    };
+    Ok(Window {
+        start_ms,
+        blocks,
+        ratio: (blocks > 0).then(|| fast as f64 / blocks as f64),
+    })
+}
+
+#[derive(Serialize)]
+struct Status {
+    level: &'static str,
+    reasons: Vec<String>,
+}
+
+fn status(h: &Health, ratio: Option<f64>) -> Status {
+    let mut reasons = Vec::new();
+    let age = h
+        .last_recorded_ms
+        .filter(|&ms| ms > 0 && ms <= h.gap_window_to_ms)
+        .map(|ms| h.gap_window_to_ms - ms);
+    if let Some(ms) = age.filter(|&ms| ms > 30000) {
+        reasons.push(format!(
+            "最後のブロックから {} 秒受信なし",
+            ms.div_ceil(1000)
+        ));
+    }
+    if h.send.consecutive_failures >= Limits::default().max_failures {
+        reasons.push("連続失敗で送信の安全装置が停止中（初期設定の場合）".into());
+    }
+    if h.send.stop_file {
+        reasons.push("停止ファイルがあります".into());
+    }
+    let critical = !reasons.is_empty();
+    if age.is_none() {
+        reasons.push("ブロックの受信記録がまだありません".into());
+    }
+    if ratio.is_some_and(|r| r < 0.9) {
+        reasons.push("直近1時間の450ミリ秒以内の判定が90%未満です".into());
+    }
+    if h.send.in_flight {
+        reasons.push("結果待ちの送信があります".into());
+    }
+    if !h.gap_count_by_reason.is_empty() {
+        reasons.push("直近1時間に記録の欠落があります".into());
+    }
+    let level = if critical {
+        "異常"
+    } else if reasons.is_empty() {
+        reasons.push("ブロックを受信しています".into());
+        "正常"
+    } else {
+        "注意"
+    };
+    Status { level, reasons }
+}
+
+const UNKNOWN: &str = "取得できません";
+const CLASSES: [&str; 8] = [
+    "InTime",
+    "Late",
+    "Missed",
+    "MidBlock",
+    "Unprofitable",
+    "OutOfScope",
+    "Unresolved",
+    "Pending",
+];
+
+fn label(code: &str) -> &'static str {
+    match code {
+        "InTime" => "間に合った",
+        "Late" => "遅れた",
+        "Missed" => "見逃し",
+        "MidBlock" => "ブロック内",
+        "Unprofitable" => "赤字",
+        "OutOfScope" => "対象外",
+        "Unresolved" => "結果不明",
+        "Pending" => "判定待ち",
+        "off" => "無効",
+        "shadow" => "記録のみ",
+        "fork" => "試験用",
+        "min_gross" => "粗利益が少ない",
+        "gas_ratio" => "利益に対してガス代が高い",
+        "daily_loss" => "失敗時のガス代が上限を超える",
+        "consecutive_failures" => "連続失敗で停止中",
+        "in_flight" => "前の送信の結果待ち",
+        "block_lag" => "判定後にブロックが進んだ",
+        "cooldown" => "同じ借り手に送信した直後",
+        "stop_file" => "停止ファイルあり",
+        "unavailable" => "判断に必要な情報が不足",
+        "Venus" => "Venus",
+        "Aave" => "Aave",
+        _ => UNKNOWN,
+    }
+}
+
+#[derive(Serialize)]
+struct Liquidation {
+    name: &'static str,
+    count: i64,
+    profit_usd: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct Opportunity {
+    opened_ms: i64,
+    protocol: &'static str,
+    borrower: String,
+    best_net_usd: Option<f64>,
+    result: &'static str,
+}
+
+impl From<OpportunityRow> for Opportunity {
+    fn from(row: OpportunityRow) -> Self {
+        let address = row.borrower;
+        let borrower = if address.len() == 42 {
+            format!("{}…{}", &address[..6], &address[38..])
+        } else {
+            UNKNOWN.into()
+        };
+        let result = match row.liquidation_class {
+            Some(class) => label(&class),
+            None if row.closed_block.is_some() => "終了（清算の記録なし）",
+            None => "監視中",
+        };
+        Self {
+            opened_ms: row.opened_ms,
+            protocol: label(&row.protocol),
+            borrower,
+            best_net_usd: row.best_net_usd,
+            result,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Sending {
+    available: bool,
+    mode: &'static str,
+    would_send: usize,
+    skips: BTreeMap<&'static str, usize>,
+    failures: u32,
+    failure_limit: u32,
+    failed_gas_usd: f64,
+    gas_limit_usd: f64,
+    stop_file: bool,
+    in_flight: bool,
+}
+
+fn sending(store: &Store, send: SendHealth) -> Result<Sending> {
+    let limits = Limits::default();
+    let mut would_send = 0;
+    let mut skips = BTreeMap::new();
+    let available = store.connection().table_exists(None, "sends")?;
+    if available {
+        let records = recent_sends(store, 100)?;
+        for row in records["sends"]
+            .as_array()
+            .expect("recent_sends returns an array")
+        {
+            if row["mode"] != "shadow" {
+                continue;
+            }
+            match row["status"].as_str() {
+                Some("Shadow") => would_send += 1,
+                Some("Skipped") => {
+                    *skips
+                        .entry(label(row["reason"].as_str().unwrap_or_default()))
+                        .or_default() += 1
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(Sending {
+        available,
+        mode: label(&send.mode),
+        would_send,
+        skips,
+        failures: send.consecutive_failures,
+        failure_limit: limits.max_failures,
+        failed_gas_usd: send.failed_gas_usd,
+        gas_limit_usd: limits.daily_loss_usd,
+        stop_file: send.stop_file,
+        in_flight: send.in_flight,
+    })
+}
+
+#[derive(Serialize)]
+pub struct Overview {
+    now_ms: u64,
+    status: Status,
+    hour: Window,
+    hours: Vec<Window>,
+    borrowers: usize,
+    opportunities: i64,
+    liquidations: Vec<Liquidation>,
+    nodereal: Option<crate::nodereal::Usage>,
+    send: Sending,
+    recent: Vec<Opportunity>,
+}
+
+pub fn overview(store: &Store, now_ms: u64) -> Result<Overview> {
+    let snapshot = store.connection().unchecked_transaction()?;
+    let h = health(store, now_ms)?;
+    let hour = window(store, now_ms.saturating_sub(HOUR_MS), now_ms)?;
+    let day = jst_day(now_ms);
+    let (start, end) = bounds(store, &day, &day)?;
+    let opportunities = store.connection().query_row(
+        "SELECT count(*) FROM opportunities WHERE opened_ms >= ?1 AND opened_ms < ?2",
+        params![start, end],
+        |r| r.get(0),
+    )?;
+    // Per-event estimates include losses. The daily report's profit totals
+    // instead deduplicate profitable trials by borrower and state.
+    let mut counts = BTreeMap::new();
+    let mut profits = BTreeMap::new();
+    for bucket in class_buckets(store, start, end)? {
+        *counts.entry(bucket.class.clone()).or_insert(0) += bucket.count;
+        if !matches!(bucket.class.as_str(), "Pending" | "Unresolved")
+            && let Some(profit) = bucket.profit_usd
+        {
+            *profits.entry(bucket.class).or_insert(0.0) += profit;
+        }
+    }
+    let liquidations = CLASSES
+        .into_iter()
+        .map(|code| Liquidation {
+            name: label(code),
+            count: counts.get(code).copied().unwrap_or_default(),
+            profit_usd: profits.get(code).copied(),
+        })
+        .filter(|row| row.name != label("Pending") || row.count > 0)
+        .collect();
+    let data = Overview {
+        now_ms,
+        status: status(&h, hour.ratio),
+        hour,
+        hours: hourly_at(store, 24, now_ms)?,
+        borrowers: store.borrower_count(Protocol::Venus)? + store.borrower_count(Protocol::Aave)?,
+        opportunities,
+        liquidations,
+        nodereal: h.nodereal_usage,
+        send: sending(store, h.send)?,
+        recent: recent(store, 20)?
+            .into_iter()
+            .map(Opportunity::from)
+            .collect(),
+    };
+    snapshot.commit()?;
+    Ok(data)
+}

@@ -1,6 +1,7 @@
 pub mod abi;
 pub mod borrowers;
 pub mod config;
+pub mod dashboard;
 pub mod judge;
 pub mod log;
 pub mod matcher;

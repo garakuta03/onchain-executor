@@ -952,6 +952,7 @@ CREATE TABLE IF NOT EXISTS price_cooldowns (
     started_ms INTEGER NOT NULL, retry_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS block_timings_by_recorded_ms ON block_timings (recorded_ms);
+CREATE INDEX IF NOT EXISTS block_timings_latency ON block_timings (recorded_ms, block, recv_delay_ms, judge_ms) WHERE recorded_ms > 0;
 CREATE INDEX IF NOT EXISTS block_timings_by_block ON block_timings (block);
 CREATE INDEX IF NOT EXISTS trials_by_finished_ms ON trials (finished_ms);
 CREATE INDEX IF NOT EXISTS opportunities_by_opened_ms ON opportunities (opened_ms);

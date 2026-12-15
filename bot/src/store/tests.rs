@@ -474,3 +474,44 @@ fn pending_health_index_migrates_in_place_and_preserves_usage_and_events() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// From bot/, run with --lib time_overview -- --ignored --nocapture.
+/// OVERVIEW_DB can point to another snapshot. Use its last sample as a stable clock.
+#[test]
+#[ignore = "requires a dashboard snapshot"]
+fn time_overview() -> Result<()> {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::time::Instant;
+
+    let path = std::env::var_os("OVERVIEW_DB").unwrap_or_else(|| "../state/bot.sqlite".into());
+    let now: u64 = Store::open_readonly(&path)?
+        .conn
+        .query_row("SELECT max(recorded_ms) FROM block_timings", [], |r| {
+            r.get::<_, i64>(0)
+        })?
+        .try_into()?;
+    for run in 1..=4 {
+        let start = Instant::now();
+        let mut store = Store::open_readonly(&path)?;
+        let mut began = Instant::now();
+        store.conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(move |event: TraceEvent<'_>| match event {
+                TraceEvent::Stmt(..) => began = Instant::now(),
+                TraceEvent::Profile(stmt, _) => {
+                    let elapsed = began.elapsed();
+                    let sql = stmt.sql().split_whitespace().collect::<Vec<_>>().join(" ");
+                    eprintln!("{:9.3} ms {:.95}", elapsed.as_secs_f64() * 1000., sql);
+                }
+                _ => {}
+            }),
+        )?;
+        let json = serde_json::to_vec(&crate::stats::overview(&store, now)?)?;
+        eprintln!(
+            "run {run} at {now}: {:?} incl. open and JSON ({} bytes)",
+            start.elapsed(),
+            json.len()
+        );
+    }
+    Ok(())
+}
