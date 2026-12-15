@@ -1,4 +1,5 @@
 mod history;
+mod initial;
 mod trials;
 
 use crate::{
@@ -233,7 +234,7 @@ async fn receive_heads(
 #[derive(Default)]
 struct Schedule {
     watch: WatchList,
-    debt: HashMap<Key, f64>,
+    near_readings: HashMap<Key, initial::Reading>,
     by_asset: HashMap<Key, HashSet<Key>>,
     near: BTreeSet<(u64, Key)>,
     urgent: BTreeSet<(u64, Key)>,
@@ -337,15 +338,21 @@ impl Schedule {
         }
         match entry.tier {
             Tier::Near => {
-                self.debt.insert(key, screen.debt_usd);
+                self.near_readings.insert(
+                    key,
+                    initial::Reading {
+                        health: screen.health,
+                        debt_usd: screen.debt_usd,
+                    },
+                );
                 self.near.insert((at, key));
             }
             Tier::Far => {
-                self.debt.remove(&key);
+                self.near_readings.remove(&key);
                 self.schedule_far(key, at + 300_000 + judge::far_jitter(key.1));
             }
             Tier::Ignored => {
-                self.debt.remove(&key);
+                self.near_readings.remove(&key);
             }
         }
     }
@@ -402,23 +409,25 @@ fn record_watch_tier(store: &Store, key: Key, block: u64, tier: Tier) -> Result<
     store.record_watch_reason(key.0, key.1, block, reason)
 }
 
-async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) -> Result<()> {
+async fn sweep(
+    runtime: &Runtime,
+    db: &Path,
+    latest: watch::Receiver<Latest>,
+    open: HashSet<Key>,
+    started: Instant,
+) -> Result<()> {
     let db = db.to_owned();
     let mut initial = tokio::task::spawn_blocking(move || {
-        let store = Store::open_readonly(db)?;
-        let venus = store.borrowers(Protocol::Venus)?;
-        let mut aave = store.borrowers(Protocol::Aave)?.into_iter();
-        let mut initial = Vec::with_capacity(venus.len() + aave.len());
-        for address in venus {
-            initial.push((Protocol::Venus, address));
-            if let Some(address) = aave.next() {
-                initial.push((Protocol::Aave, address));
-            }
-        }
-        initial.extend(aave.map(|address| (Protocol::Aave, address)));
-        Ok::<_, anyhow::Error>(initial.into_iter())
+        initial::Initial::load(&Store::open_readonly(db)?, open)
     })
     .await??;
+    let prioritised = initial.prioritised();
+    log(
+        &runtime.logger,
+        "initial_screen",
+        json!({"total": initial.keys.len(), "prioritised": prioritised}),
+        None,
+    );
     let Runtime {
         background,
         store,
@@ -439,9 +448,10 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
             continue;
         };
         let at = now_ms();
-        let keys = schedule.borrow().background_batch(at, &mut initial);
+        let keys = initial.batch(&schedule.borrow(), at);
         if keys.is_empty() {
-            if initial.len() == 0 && !runtime.warmed.get() {
+            initial.update_progress(runtime, &schedule.borrow(), prioritised, started);
+            if initial.keys.len() == 0 && !runtime.warmed.get() {
                 runtime.warmup_gap(block, at)?;
             }
             continue;
@@ -489,6 +499,7 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
                 }
             }
         }
+        initial.update_progress(runtime, &state, prioritised, started);
         if failures > 0 {
             store.record_gap(at, now_ms().max(at), block, block, "sweep_degraded")?;
         }
@@ -498,7 +509,7 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
             json!({"block": block, "selected": selected, "failed": failures}),
             (failures > 0).then_some("borrower screen failed"),
         );
-        if initial.len() == 0 && !runtime.warmed.get() {
+        if initial.keys.len() == 0 && !runtime.warmed.get() {
             runtime.warmup_gap(block, now_ms())?;
         }
     }
@@ -741,6 +752,7 @@ struct Runtime {
     trial_rpc: Arc<Rpc>,
     claimed: Cell<u64>,
     first_head: RefCell<Option<Head>>,
+    snapshot_ready: Cell<bool>,
     warmed: Cell<bool>,
 }
 
@@ -766,6 +778,7 @@ impl Runtime {
             trials: Arc::default(),
             claimed: Cell::default(),
             first_head: RefCell::default(),
+            snapshot_ready: Cell::default(),
             warmed: Cell::default(),
         })
     }
@@ -1078,10 +1091,14 @@ impl Runtime {
                 else {
                     continue;
                 };
-                let Some(&debt) = state.debt.get(&key) else {
+                let Some(reading) = state.near_readings.get(&key) else {
                     continue;
                 };
-                (debt, entry.assets.clone(), state.dirty.contains_key(&key))
+                (
+                    reading.debt_usd,
+                    entry.assets.clone(),
+                    state.dirty.contains_key(&key),
+                )
             };
             let screen = match reading {
                 Ok(Health::Aave { health, debt_usd }) => Screen {
@@ -1476,6 +1493,10 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         }
     });
     log(&runtime.logger, "start", json!({}), None);
+    // Capture these before receive_heads can close them on the first head.
+    let started = Instant::now();
+    let open = initial::open_opportunities(&runtime.store).unwrap_or_default();
+    let mut snapshots = initial::Writer::default();
     let outcome = tokio::select! {
         _ = monitor(&notifier, final_head.clone(), &db, &stop_file) => Ok(()),
         result = async { tokio::try_join!(
@@ -1485,7 +1506,8 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
             crate::nodereal::poll(&runtime.store, &runtime.logger, cfg.nodereal_account_api_key.as_deref()),
             follow(&runtime, Protocol::Venus, latest.clone()),
             follow(&runtime, Protocol::Aave, latest.clone()),
-            sweep(&runtime, &db, latest),
+            sweep(&runtime, &db, latest, open, started),
+            snapshots.periodic(&runtime, &db),
             telemetry(&runtime, &probes),
         ) } => result.map(|_| ()),
         result = &mut trial_worker => result.map_err(Into::into).and_then(|result| result),
@@ -1507,6 +1529,7 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         } => result.map_err(Into::into),
     };
     let _ = stop_matcher.send(true);
+    snapshots.shutdown(&runtime, &db, outcome.is_ok()).await;
     writer.await?;
     if !runtime.warmed.get()
         && let Some((_, head)) = final_head.borrow().as_ref()
@@ -1759,7 +1782,7 @@ mod tests {
         let reading = venus_reading(usd * U256::from(40), U256::ZERO, 500.0, vec![asset]);
         assert!((reading.health - 1.08).abs() < 1e-9);
         schedule.record(borrower, 100, 10, reading);
-        assert_eq!(schedule.debt[&borrower], 500.0);
+        assert_eq!(schedule.near_readings[&borrower].debt_usd, 500.0);
 
         let no_debt = venus_reading(U256::ZERO, U256::ZERO, 0.0, vec![asset]);
         schedule.record(borrower, 200, 11, no_debt);
@@ -1893,7 +1916,7 @@ mod tests {
         schedule.rotate(first, 2);
         schedule.rotate(far, 2);
         assert_eq!(schedule.hot(2), vec![second, first]);
-        assert!(!schedule.debt.contains_key(&far));
+        assert!(!schedule.near_readings.contains_key(&far));
     }
 
     #[test]

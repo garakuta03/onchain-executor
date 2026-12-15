@@ -927,6 +927,11 @@ CREATE TABLE IF NOT EXISTS trials (
     gas_price TEXT NOT NULL, net_usd REAL, error TEXT
 );
 CREATE INDEX IF NOT EXISTS trials_by_borrower ON trials (protocol, borrower, state_block);
+CREATE TABLE IF NOT EXISTS watch_snapshot (
+    protocol TEXT NOT NULL, borrower BLOB NOT NULL, health REAL NOT NULL,
+    debt_usd REAL NOT NULL, saved_ms INTEGER NOT NULL,
+    PRIMARY KEY (protocol, borrower)
+);
 CREATE TABLE IF NOT EXISTS opportunities (
     protocol TEXT NOT NULL, borrower BLOB NOT NULL, first_block INTEGER NOT NULL,
     last_block INTEGER NOT NULL, opened_ms INTEGER NOT NULL, closed_block INTEGER
