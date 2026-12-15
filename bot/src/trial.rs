@@ -162,7 +162,10 @@ pub enum At {
     Block(u64),
     /// Live trials keep their state pinned to the triggering head.
     LiveBlock(u64),
-    MidBlock { block: u64, tx_index: u64 },
+    MidBlock {
+        block: u64,
+        tx_index: u64,
+    },
 }
 
 impl At {
@@ -316,15 +319,21 @@ impl State<'_> {
         Ok(results)
     }
 
-    pub(crate) async fn aggregate_heavy(&self, calls: Vec<Call3>) -> Result<Vec<crate::borrowers::multicall::CallResult>> {
+    pub(crate) async fn aggregate_heavy(
+        &self,
+        calls: Vec<Call3>,
+    ) -> Result<Vec<crate::borrowers::multicall::CallResult>> {
         if matches!(self.at, At::MidBlock { .. }) {
             return self.aggregate(calls).await;
         }
         let count = calls.len();
         let data = Bytes::from(aggregate3Call { calls }.abi_encode());
-        let value = self.rpc.call_heavy_batch(self.block_params(
-            &json!({"to": MULTICALL3, "data": data}), &Value::Null,
-        )).await?;
+        let value = self
+            .rpc
+            .call_heavy_batch(
+                self.block_params(&json!({"to": MULTICALL3, "data": data}), &Value::Null),
+            )
+            .await?;
         let bytes = parse_bytes(value.as_str().context("missing call result bytes")?)?;
         let results = aggregate3Call::abi_decode_returns_validate(&bytes)?;
         ensure!(results.len() == count, "multicall result count mismatch");
@@ -508,6 +517,7 @@ impl Attempt<'_> {
         gas_price: u128,
     ) -> TrialRecord {
         TrialRecord {
+            path: Default::default(),
             protocol: self.account.protocol,
             borrower: self.account.borrower,
             state_block: self.state.at.block(),
@@ -556,6 +566,7 @@ impl Attempt<'_> {
         path: Bytes,
         pricing: Option<Pricing>,
     ) -> Result<()> {
+        rec.path = path.clone();
         let (data, code) = match rec.protocol {
             Protocol::Venus => (
                 VenusLiquidator::liquidateCall {

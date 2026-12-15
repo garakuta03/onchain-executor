@@ -1,4 +1,4 @@
-use alloy::primitives::{Address, U256};
+use alloy::primitives::Address;
 use bot::{
     abi::Contracts,
     borrowers::{Account, load_accounts},
@@ -6,23 +6,13 @@ use bot::{
     log::Logger,
     rpc::Rpc,
     store::Protocol,
-    trial::{At, FixedInputs, TrialCache, best, trial},
+    trial::{At, TrialCache, best, trial},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::Path;
 
-fn fixture(kind: &str, protocol: Protocol) -> Vec<Value> {
-    let name = match protocol {
-        Protocol::Venus => "venus",
-        Protocol::Aave => "aave",
-    };
-    let path = Path::new(REPO_ROOT)
-        .join("verification")
-        .join(kind)
-        .join(format!("{name}.json"));
-    let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    value["cases"].as_array().unwrap().clone()
-}
+mod common;
+use common::{fixed, fixture, matching_fixture};
 
 async fn setup() -> (Rpc, Contracts) {
     let url = std::env::var("BSC_ARCHIVE_RPC_URL").expect("BSC_ARCHIVE_RPC_URL is required");
@@ -32,24 +22,6 @@ async fn setup() -> (Rpc, Contracts) {
         .await
         .unwrap();
     (rpc, contracts)
-}
-
-fn fixed(row: &Value) -> FixedInputs {
-    let field = |key: &str| row[key].as_str().unwrap();
-    FixedInputs {
-        repay: U256::from_str_radix(field("repayAmount"), 10).unwrap(),
-        debt: field("debtMarket").parse().unwrap(),
-        collateral: field("collateralMarket").parse().unwrap(),
-        path: field("path").parse().unwrap(),
-        gas_price: field("gasPrice").parse().unwrap(),
-    }
-}
-
-fn matching_fixture(row: &Value, report: &Value) {
-    assert_eq!(row["txHash"], report["txHash"]);
-    assert_eq!(row["borrower"], report["borrower"]);
-    assert_eq!(row["block"], report["blockNumber"]);
-    assert_eq!(row["eligible"], report["eligible"]);
 }
 
 #[tokio::test]

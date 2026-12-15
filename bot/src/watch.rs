@@ -745,7 +745,9 @@ impl Runtime {
     fn new(db: &Path, logger: Logger, archive_url: Option<String>) -> Result<Self> {
         let public = || Rpc::public(PUBLIC_RPC_URLS.map(str::to_owned).to_vec(), logger.clone());
         let archive = archive_url
-            .map(|url| Store::open(db).map(|store| Rpc::metered_archive(url, logger.clone(), store)))
+            .map(|url| {
+                Store::open(db).map(|store| Rpc::metered_archive(url, logger.clone(), store))
+            })
             .transpose()?;
         Ok(Self {
             rpc: public(),
@@ -921,7 +923,8 @@ impl Runtime {
         permanent: bool,
     ) -> Result<()> {
         if let Some(retry_ms) = prices.note_failure((protocol, asset), now, permanent) {
-            self.store.record_price_cooldown(protocol, asset, block, now, retry_ms)?;
+            self.store
+                .record_price_cooldown(protocol, asset, block, now, retry_ms)?;
             log(
                 &self.logger,
                 "price_cooldown",
@@ -1271,6 +1274,19 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let contracts = Contracts::load(&runtime.rpc, &cfg.out_dir).await?;
     #[cfg(unix)]
     let mut terminate = termination_signal()?;
+    let sender = match cfg.send.0 {
+        crate::send::SendMode::Off => None,
+        crate::send::SendMode::Shadow => Some(crate::send::Sender::shadow(
+            &db,
+            &cfg.state_dir.join("STOP"),
+            cfg.send.1,
+        )?),
+        crate::send::SendMode::Fork => anyhow::bail!("fork is test-only"),
+    };
+    runtime.store.connection().execute(
+        "INSERT OR REPLACE INTO send_runtime VALUES(1,?)",
+        [cfg.send.0.as_str()],
+    )?;
     let (send, latest) = watch::channel(None);
     let (stop_matcher, matcher_stop) = watch::channel(false);
     let mut ingestion = tokio::task::spawn_blocking({
@@ -1311,12 +1327,13 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
             contracts.clone(),
             runtime.trials.clone(),
         );
+        let latest = latest.clone();
         let mut stop = stop_matcher.subscribe();
         let handle = tokio::runtime::Handle::current();
         move || {
             handle.block_on(async {
                 tokio::select! {
-                    result = trials::run(&db, &rpc, &logger, &contracts, &queue) => result,
+                    result = trials::run(&db, &rpc, &logger, &contracts, &queue, sender.as_ref(), &latest) => result,
                     _ = stop.changed() => Ok(()),
                 }
             })
@@ -1869,22 +1886,37 @@ mod tests {
     #[test]
     fn entering_price_cooldown_is_logged_and_persisted() {
         let dir = std::env::temp_dir().join(format!("task9-price-cooldown-{}", std::process::id()));
-        let runtime = Runtime::new(Path::new(":memory:"), Logger::new(&dir, Vec::new()), None).unwrap();
+        let runtime =
+            Runtime::new(Path::new(":memory:"), Logger::new(&dir, Vec::new()), None).unwrap();
         let key = (Protocol::Aave, Address::with_last_byte(15));
         let mut prices = PriceWatch::default();
         for now in 1..=3 {
-            runtime.note_price_failure(&mut prices, key, 12, now, true).unwrap();
+            runtime
+                .note_price_failure(&mut prices, key, 12, now, true)
+                .unwrap();
         }
-        let saved: (String, Vec<u8>, i64, i64, i64) = runtime.store.connection().query_row(
-            "SELECT protocol, asset, block, started_ms, retry_ms FROM price_cooldowns", [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        ).unwrap();
+        let saved: (String, Vec<u8>, i64, i64, i64) = runtime
+            .store
+            .connection()
+            .query_row(
+                "SELECT protocol, asset, block, started_ms, retry_ms FROM price_cooldowns",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
         assert_eq!(saved, ("Aave".into(), key.1.to_vec(), 12, 3, 300_003));
-        let logs: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path())
+        let logs: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-            .flat_map(|path| std::fs::read_to_string(path).unwrap().lines()
-                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                .collect::<Vec<_>>()).collect();
+            .flat_map(|path| {
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0]["action"], "price_cooldown");
         assert_eq!(logs[0]["input"]["retry_ms"], 300_003);

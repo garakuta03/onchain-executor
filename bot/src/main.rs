@@ -30,6 +30,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Clear the consecutive revert count. UTC gas losses remain.
+    SendReset,
+    /// Compare the unresolved nonce with the public chain before releasing.
+    SendRelease {
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Build or resume the Venus and Aave borrower lists.
     Backfill,
     /// Watch new BSC blocks and simulate liquidations.
@@ -82,6 +89,26 @@ async fn main() -> Result<()> {
         config.archive_rpc_url.iter().cloned().collect(),
     );
     let run_soak = match command {
+        Command::SendReset => return Store::open(state.join("bot.sqlite"))?.reset_failures(),
+        Command::SendRelease { confirm } => {
+            let store = Store::open(state.join("bot.sqlite"))?;
+            let (id, signer, nonce) = store.unresolved_send()?.context("no unresolved send")?;
+            let rpc = Rpc::public(PUBLIC_RPC_URLS.map(String::from).to_vec(), logger);
+            let result = rpc
+                .call("eth_getTransactionCount", json!([signer, "latest"]))
+                .await
+                .map_err(|_| anyhow::anyhow!("public nonce lookup failed"))?;
+            let chain = u64::from_str_radix(
+                result
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("0x"))
+                    .context("invalid chain nonce")?,
+                16,
+            )?;
+            println!("Send {id}, stored nonce {nonce}, public chain nonce {chain}");
+            ensure!(confirm, "review the nonces and pass --confirm to release");
+            return store.release_send(id);
+        }
         Command::Run => return bot::watch::run(config).await,
         Command::Backfill => return backfill(&config, &logger).await,
         Command::Doctor { soak } => soak,
@@ -107,9 +134,13 @@ fn owner_report(state: &Path, from: Option<String>, to: Option<String>) -> Resul
         println!("Liquidation intake");
         println!(
             "  Cursor lag {} blocks | Pending {} | Oldest Pending age {} ms | Archive calls this UTC month {}",
-            health.liquidation_cursor_lag_blocks.map_or("unavailable".into(), |n| n.to_string()),
+            health
+                .liquidation_cursor_lag_blocks
+                .map_or("unavailable".into(), |n| n.to_string()),
             health.pending_liquidation_events,
-            health.oldest_pending_liquidation_age_ms.map_or("unavailable".into(), |n| n.to_string()),
+            health
+                .oldest_pending_liquidation_age_ms
+                .map_or("unavailable".into(), |n| n.to_string()),
             health.month_to_date_archive_calls,
         );
         match health.nodereal_usage {
@@ -145,8 +176,7 @@ fn owner_report(state: &Path, from: Option<String>, to: Option<String>) -> Resul
             );
             println!(
                 "    Profitable by simulation but never liquidated {} borrowers, USD {:.2}",
-                row.profitable_never_liquidated_borrowers,
-                row.profitable_never_liquidated_usd,
+                row.profitable_never_liquidated_borrowers, row.profitable_never_liquidated_usd,
             );
             print_replays("    ", row.after_the_fact_profit_usd, &row.replays);
             for (class, count) in row.classes {

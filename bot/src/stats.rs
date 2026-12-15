@@ -165,7 +165,70 @@ fn gap_coverage(
 }
 
 #[derive(Serialize)]
+pub struct SendHealth {
+    pub mode: String,
+    pub stop_file: bool,
+    pub consecutive_failures: u32,
+    pub failed_gas_usd: f64,
+    pub in_flight: bool,
+}
+fn send_health(store: &Store, now: u64) -> Result<SendHealth> {
+    let db = store.connection();
+    let ctx = crate::send::context(db, now, alloy::primitives::Address::ZERO)?;
+    let mode = db.query_row(
+        "SELECT coalesce((SELECT mode FROM send_runtime),'off')",
+        [],
+        |r| r.get(0),
+    )?;
+    let stop_file = db
+        .path()
+        .filter(|s| !s.is_empty())
+        .map(|s| std::path::Path::new(s).with_file_name("STOP").try_exists())
+        .transpose()?
+        .unwrap_or(false);
+    Ok(SendHealth {
+        mode,
+        stop_file,
+        consecutive_failures: ctx.consecutive_failures,
+        failed_gas_usd: ctx.failed_gas_usd,
+        in_flight: ctx.in_flight,
+    })
+}
+
+pub fn recent_sends(store: &Store, limit: u32) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let mut stmt = store.connection().prepare(
+        "SELECT id,mode,created_ms,block,protocol,borrower,debt,collateral,repay,
+            gross_usd,gas_usd,nonce,gas_price,tx_hash,status,reason,gas_used,
+            failed_gas_usd,profit,latency_ms FROM sends ORDER BY id DESC LIMIT ?",
+    )?;
+    let mut skips = BTreeMap::<String, usize>::new();
+    let mut rows = stmt.query([limit])?;
+    let mut sends = Vec::new();
+    while let Some(r) = rows.next()? {
+        if let Some(reason) = r.get::<_, Option<String>>("reason")? {
+            *skips.entry(reason).or_default() += 1
+        }
+        let mut obj = serde_json::Map::new();
+        for (i, name) in r.as_ref().column_names().enumerate() {
+            use rusqlite::types::ValueRef;
+            let v = match r.get_ref(i)? {
+                ValueRef::Null => serde_json::Value::Null,
+                ValueRef::Integer(n) => json!(n),
+                ValueRef::Real(n) => json!(n),
+                ValueRef::Text(s) => json!(std::str::from_utf8(s)?),
+                ValueRef::Blob(b) => json!(alloy::primitives::hex::encode_prefixed(b)),
+            };
+            obj.insert(name.to_string(), v);
+        }
+        sends.push(obj);
+    }
+    Ok(json!({"sends":sends,"skip_counts":skips}))
+}
+
+#[derive(Serialize)]
 pub struct Health {
+    pub send: SendHealth,
     pub running: bool,
     pub last_block: Option<u64>,
     pub last_recorded_ms: Option<u64>,
@@ -237,15 +300,19 @@ pub fn health(store: &Store, now_ms: u64) -> Result<Health> {
             public_rpc_calls += count;
         }
     }
-    let liquidation_cursor_lag_blocks = store.cursor(crate::matcher::OBSERVED)?
+    let liquidation_cursor_lag_blocks = store
+        .cursor(crate::matcher::OBSERVED)?
         .zip(store.cursor(crate::matcher::CURSOR)?)
         .map(|(head, cursor)| head.saturating_sub(cursor));
-    let (pending_liquidation_events, oldest_pending): (i64, Option<i64>) = store.connection().query_row(
-        "SELECT count(*), min(block_time_ms) FROM actual_liquidations WHERE class = 'Pending'",
-        [], |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (pending_liquidation_events, oldest_pending): (i64, Option<i64>) =
+        store.connection().query_row(
+            "SELECT count(*), min(block_time_ms) FROM actual_liquidations WHERE class = 'Pending'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
     let month_to_date_archive_calls = store.month_archive_calls(&rpc_usage_utc_day)?;
     Ok(Health {
+        send: send_health(store, now_ms)?,
         running,
         last_block: last.map(|(block, _)| block),
         last_recorded_ms: last.map(|(_, time)| time),
@@ -262,7 +329,8 @@ pub fn health(store: &Store, now_ms: u64) -> Result<Health> {
         matcher_archive_budget_calls,
         liquidation_cursor_lag_blocks,
         pending_liquidation_events,
-        oldest_pending_liquidation_age_ms: oldest_pending.map(|time| now_ms.saturating_sub(time as u64)),
+        oldest_pending_liquidation_age_ms: oldest_pending
+            .map(|time| now_ms.saturating_sub(time as u64)),
         month_to_date_archive_calls,
     })
 }
@@ -387,21 +455,29 @@ pub fn daily(store: &Store, from: &str, to: &str) -> Result<Vec<DailyRow>> {
                   count(best) FILTER (WHERE NOT liquidated),
                   coalesce(sum(best) FILTER (WHERE NOT liquidated), 0.0)
            FROM borrowers GROUP BY day, protocol");
-    let cursor = store.cursor(crate::matcher::CURSOR)?.map(i64::try_from).transpose()?;
-    for row in query(store, &opportunity_sql, params![range.0, range.1, cursor], |r| {
-        Ok(DailyRow {
-            day: r.get(0)?,
-            protocol: r.get(1)?,
-            opportunities: r.get(2)?,
-            opportunity_borrowers: r.get(3)?,
-            closed_without_liquidation: r.get(4)?,
-            unknown_outcome: r.get(5)?,
-            simulated_profit_on_liquidated_opportunities_usd: r.get(6)?,
-            profitable_never_liquidated_borrowers: r.get(7)?,
-            profitable_never_liquidated_usd: r.get(8)?,
-            ..DailyRow::default()
-        })
-    })? {
+    let cursor = store
+        .cursor(crate::matcher::CURSOR)?
+        .map(i64::try_from)
+        .transpose()?;
+    for row in query(
+        store,
+        &opportunity_sql,
+        params![range.0, range.1, cursor],
+        |r| {
+            Ok(DailyRow {
+                day: r.get(0)?,
+                protocol: r.get(1)?,
+                opportunities: r.get(2)?,
+                opportunity_borrowers: r.get(3)?,
+                closed_without_liquidation: r.get(4)?,
+                unknown_outcome: r.get(5)?,
+                simulated_profit_on_liquidated_opportunities_usd: r.get(6)?,
+                profitable_never_liquidated_borrowers: r.get(7)?,
+                profitable_never_liquidated_usd: r.get(8)?,
+                ..DailyRow::default()
+            })
+        },
+    )? {
         days.insert((row.day.clone(), row.protocol.clone()), row);
     }
     let actual_sql = format!("WITH events AS (
@@ -726,7 +802,13 @@ mod tests {
         let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
-        assert_eq!((row.day.as_str(), row.simulated_profit_on_liquidated_opportunities_usd), ("1970-01-02", 12.0));
+        assert_eq!(
+            (
+                row.day.as_str(),
+                row.simulated_profit_on_liquidated_opportunities_usd
+            ),
+            ("1970-01-02", 12.0)
+        );
         let data = serde_json::to_value(row).unwrap();
         assert_eq!(data["profitable_never_liquidated_borrowers"], 1);
         assert_eq!(data["profitable_never_liquidated_usd"], 40.0);
@@ -747,20 +829,38 @@ mod tests {
         assert_eq!(latest[3].liquidation_block, Some(4));
         assert_eq!(latest[3].blocks_to_liquidation, Some(3));
         assert_eq!(latest[3].trial_count, 2);
-        store.connection().execute_batch(
-            "UPDATE trials SET net_usd = 10 WHERE borrower = X'01' AND state_block = 6;
+        store
+            .connection()
+            .execute_batch(
+                "UPDATE trials SET net_usd = 10 WHERE borrower = X'01' AND state_block = 6;
              UPDATE actual_liquidations SET block = 7 WHERE tx_hash = X'02';",
-        ).unwrap();
+            )
+            .unwrap();
         let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
-        assert_eq!(rows[0].simulated_profit_on_liquidated_opportunities_usd, 12.0);
-        store.connection().execute("UPDATE actual_liquidations SET class = 'Unresolved' WHERE block = 7", []).unwrap();
+        assert_eq!(
+            rows[0].simulated_profit_on_liquidated_opportunities_usd,
+            12.0
+        );
+        store
+            .connection()
+            .execute(
+                "UPDATE actual_liquidations SET class = 'Unresolved' WHERE block = 7",
+                [],
+            )
+            .unwrap();
         let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
         assert_eq!(rows[0].classes["Unresolved"], 1);
-        assert_eq!(rows[0].simulated_profit_on_liquidated_opportunities_usd, 12.0);
+        assert_eq!(
+            rows[0].simulated_profit_on_liquidated_opportunities_usd,
+            12.0
+        );
 
         assert_eq!(jst_day(53_999_999), "1970-01-01");
         assert_eq!(jst_day(54_000_000), "1970-01-02");
-        assert_eq!(health(&store, 54_000_000).unwrap().rpc_usage_utc_day, "1970-01-01");
+        assert_eq!(
+            health(&store, 54_000_000).unwrap().rpc_usage_utc_day,
+            "1970-01-01"
+        );
 
         // The same borrower had a separate episode one millisecond before JST midnight.
         store.connection().execute_batch(
@@ -776,7 +876,6 @@ mod tests {
         assert_eq!(rows[0].profitable_never_liquidated_usd, 50.0);
         assert_eq!(rows[1].day, "1970-01-02");
         assert_eq!(rows[1].profitable_never_liquidated_usd, 40.0);
-
     }
 
     #[test]
@@ -931,10 +1030,14 @@ mod tests {
         assert_eq!(counts(), (2, 2));
         store.set_cursor(crate::matcher::CURSOR, 30).unwrap();
         for reason in ["warmup", "judge_degraded"] {
-            store.record_gap(55000001, 55000002, 12, 12, reason).unwrap();
+            store
+                .record_gap(55000001, 55000002, 12, 12, reason)
+                .unwrap();
         }
         assert_eq!(counts(), (3, 1));
-        store.record_gap(55000001, 55000002, 12, 12, "downtime").unwrap();
+        store
+            .record_gap(55000001, 55000002, 12, 12, "downtime")
+            .unwrap();
         let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
         let row = &rows[0];
         assert_eq!(row.opportunities, 5);
@@ -942,10 +1045,16 @@ mod tests {
         assert_eq!(row.closed_without_liquidation, 2);
         assert_eq!(row.unknown_outcome, 2);
         // An episode reopened right after a restart was tracked from its start.
-        store.record_gap(55000018, 55000019, 20, 22, "restart").unwrap();
+        store
+            .record_gap(55000018, 55000019, 20, 22, "restart")
+            .unwrap();
         assert_eq!(counts(), (2, 2));
-        store.record_gap(55000020, 55000021, 24, 24, "restart").unwrap();
-        store.record_eligible(protocol, reliable, 31, 55000040).unwrap();
+        store
+            .record_gap(55000020, 55000021, 24, 24, "restart")
+            .unwrap();
+        store
+            .record_eligible(protocol, reliable, 31, 55000040)
+            .unwrap();
         assert_eq!(counts(), (1, 3));
         assert!(
             recent(&store, 6)

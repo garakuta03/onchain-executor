@@ -1,5 +1,6 @@
 //! Settings shared by the bot's command entry points.
 
+use crate::send::{Limits, SendMode};
 use std::{fs, io, path::PathBuf};
 
 pub const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -14,6 +15,7 @@ pub const MCP_HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
 pub const DEFAULT_MCP_PORT: u16 = 8787;
 
 pub struct Config {
+    pub send: (SendMode, Limits),
     pub nodereal_account_api_key: Option<String>,
     pub archive_rpc_url: Option<String>,
     pub state_dir: PathBuf,
@@ -31,6 +33,7 @@ impl Config {
         };
         let state_dir = root.join("state");
         Ok(Self {
+            send: send_settings(&contents)?,
             archive_rpc_url: archive_url(&contents)?,
             nodereal_account_api_key: account_key(&contents),
             log_dir: state_dir.join("logs"),
@@ -107,4 +110,65 @@ fn account_key_accepts_bare_or_portal_url_and_rejects_invalid_values() {
     }
     assert!(account_key("").is_none());
     assert!(account_key("NODEREAL_ACCOUNT_API_KEY=bad").is_none());
+}
+
+#[test]
+fn send_settings_are_strict() {
+    assert_eq!(send_settings("").unwrap().0, SendMode::Off);
+    for s in [
+        "SEND_MODE=fork",
+        "SEND_MODE=live",
+        "SEND_MODE=typo",
+        "SEND_MIN_GROSS_USD=NaN",
+        "SEND_MAX_FAILURES=-1",
+        "SEND_DAILY_LOSS_USD=inf",
+    ] {
+        assert!(send_settings(s).is_err())
+    }
+    let (mode, l) = send_settings(
+        "SEND_MODE=shadow
+         SEND_MIN_GROSS_USD=26
+         SEND_MAX_GAS_PERCENT=9
+         SEND_MAX_FAILURES=2
+         SEND_DAILY_LOSS_USD=4",
+    )
+    .unwrap();
+    assert_eq!(mode, SendMode::Shadow);
+    assert_eq!(
+        (
+            l.min_gross_usd,
+            l.max_gas_ratio,
+            l.max_failures,
+            l.daily_loss_usd
+        ),
+        (26., 0.09, 2, 4.)
+    );
+}
+
+fn send_settings(contents: &str) -> io::Result<(SendMode, Limits)> {
+    let invalid =
+        |name: &str| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {name}"));
+    let mode = match setting(contents, "SEND_MODE")? {
+        None | Some("off") => SendMode::Off,
+        Some("shadow") => SendMode::Shadow,
+        _ => return Err(invalid("SEND_MODE")),
+    };
+    let mut l = Limits::default();
+    let number = |name: &str, default: f64| -> io::Result<f64> {
+        let Some(value) = setting(contents, name)? else {
+            return Ok(default);
+        };
+        value
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.)
+            .ok_or_else(|| invalid(name))
+    };
+    l.min_gross_usd = number("SEND_MIN_GROSS_USD", l.min_gross_usd)?;
+    l.max_gas_ratio = number("SEND_MAX_GAS_PERCENT", l.max_gas_ratio * 100.)? / 100.;
+    l.daily_loss_usd = number("SEND_DAILY_LOSS_USD", l.daily_loss_usd)?;
+    if let Some(n) = setting(contents, "SEND_MAX_FAILURES")? {
+        l.max_failures = n.parse().map_err(|_| invalid("SEND_MAX_FAILURES"))?;
+    }
+    Ok((mode, l))
 }

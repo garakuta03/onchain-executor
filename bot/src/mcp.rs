@@ -90,12 +90,33 @@ impl Dates {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Recent {
-    /// Maximum number of opportunities, from 0 to 1000. Defaults to 20.
+    /// Maximum number of records, from 0 to 1000. Defaults to 20.
     limit: Option<u32>,
 }
 
 #[tool_router]
 impl Reports {
+    #[tool(
+        description = "Read recent send decisions and skip counts by reason within this result.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_recent_sends(
+        &self,
+        Parameters(recent): Parameters<Recent>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let limit = recent.limit.unwrap_or(20);
+        if limit > 1000 {
+            return Err(ErrorData::invalid_params(
+                "limit must be at most 1000",
+                None,
+            ));
+        }
+        self.read("list_recent_sends", json!({"limit":limit}), move |store| {
+            stats::recent_sends(store, limit)
+        })
+        .await
+    }
+
     #[tool(
         description = "Read watcher health, gap coverage, liquidation cursor lag, Pending count and oldest age, UTC month-to-date archive calls, and NodeReal CU usage (null if unavailable).",
         annotations(read_only_hint = true)
@@ -268,7 +289,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_lists_exactly_four_tools_and_cannot_write() {
+    async fn mcp_lists_exactly_five_tools_and_cannot_write() {
         let dir = TestDir::new();
         Store::open(dir.db()).unwrap();
         let service = service(dir.db(), 8787);
@@ -295,7 +316,8 @@ mod tests {
                 "get_bot_health",
                 "get_daily_summary",
                 "get_miss_summary",
-                "list_recent_opportunities"
+                "list_recent_opportunities",
+                "list_recent_sends"
             ]
         );
         for name in names {

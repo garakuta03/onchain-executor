@@ -50,6 +50,7 @@ impl Class {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrialRecord {
+    pub path: alloy::primitives::Bytes,
     pub protocol: Protocol,
     pub borrower: Address,
     pub state_block: u64,
@@ -285,6 +286,7 @@ impl Store {
         let mut records = Vec::new();
         while let Some(row) = rows.next()? {
             records.push(TrialRecord {
+                path: Default::default(),
                 protocol,
                 borrower,
                 state_block: row.get::<_, i64>(0)?.try_into()?,
@@ -426,7 +428,9 @@ impl Store {
     }
 
     pub(crate) fn month_archive_calls(&self, day: &str) -> Result<i64> {
-        Ok(self.conn.query_row(ARCHIVE_USAGE, [day], |row| row.get(1))?)
+        Ok(self
+            .conn
+            .query_row(ARCHIVE_USAGE, [day], |row| row.get(1))?)
     }
 
     pub(crate) fn archive_resume_ms(&self, day: &str) -> Result<Option<u64>> {
@@ -519,8 +523,11 @@ impl Store {
             "INSERT INTO price_cooldowns (protocol, asset, block, started_ms, retry_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
-                protocol.as_str(), asset.as_slice(), i64::try_from(block)?,
-                i64::try_from(started_ms)?, i64::try_from(retry_ms)?
+                protocol.as_str(),
+                asset.as_slice(),
+                i64::try_from(block)?,
+                i64::try_from(started_ms)?,
+                i64::try_from(retry_ms)?
             ],
         )?;
         Ok(())
@@ -880,6 +887,19 @@ fn read_actual(row: &Row<'_>) -> Result<ActualLiquidation> {
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS send_runtime(singleton INTEGER PRIMARY KEY CHECK(singleton=1),mode TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sends (
+ id INTEGER PRIMARY KEY, mode TEXT NOT NULL, created_ms INTEGER NOT NULL, block INTEGER NOT NULL,
+ protocol TEXT NOT NULL, borrower BLOB NOT NULL, debt BLOB NOT NULL, collateral BLOB NOT NULL,
+ repay TEXT NOT NULL, gross_usd REAL, gas_usd REAL, nonce INTEGER, gas_price TEXT NOT NULL,
+ tx_hash BLOB, status TEXT NOT NULL, reason TEXT, gas_used INTEGER, failed_gas_usd REAL,
+ profit TEXT, latency_ms INTEGER, estimated_gas INTEGER NOT NULL, signer BLOB, target BLOB
+);
+CREATE INDEX IF NOT EXISTS send_history ON sends(borrower,created_ms);
+CREATE INDEX IF NOT EXISTS send_status ON sends(status,created_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS one_pending ON sends((1)) WHERE status IN ('Pending','Unknown');
+CREATE TABLE IF NOT EXISTS send_reset(singleton INTEGER PRIMARY KEY CHECK(singleton=1),last_id INTEGER NOT NULL);
+
 CREATE TABLE IF NOT EXISTS trials (
     protocol TEXT NOT NULL, borrower BLOB NOT NULL, state_block INTEGER NOT NULL,
     head_received_ms INTEGER NOT NULL, started_ms INTEGER NOT NULL, finished_ms INTEGER NOT NULL,

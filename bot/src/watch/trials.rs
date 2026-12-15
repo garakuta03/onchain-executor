@@ -1,4 +1,5 @@
 use super::{Key, elapsed_ms, log, now_ms};
+use crate::send::{Candidate, Sender};
 use crate::{
     abi::Contracts,
     borrowers::{Position, load_accounts_until},
@@ -321,6 +322,7 @@ enum Outcome {
 
 fn failed(job: Job, started: u64, error: String) -> TrialRecord {
     TrialRecord {
+        path: Default::default(),
         protocol: job.key.0,
         borrower: job.key.1,
         state_block: job.block,
@@ -458,12 +460,23 @@ fn outcome(records: &[TrialRecord]) -> Outcome {
     }
 }
 
+async fn submit_best(sender: Option<&Sender>, records: &[TrialRecord], head: u64) -> Result<()> {
+    if let Some(sender) = sender
+        && let Some(rec) = best(records).filter(|r| r.net_usd.is_some_and(|n| n > 0.))
+    {
+        sender.submit(Candidate::from(rec), head).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn run(
     db: &Path,
     rpc: &Rpc,
     logger: &Logger,
     contracts: &Contracts,
     trials: &Trials,
+    sender: Option<&Sender>,
+    latest: &tokio::sync::watch::Receiver<super::Latest>,
 ) -> Result<()> {
     let store = Store::open(db)?;
     let mut running = FuturesUnordered::new();
@@ -489,6 +502,10 @@ pub(super) async fn run(
         }
         tokio::select! {
             Some(Completed {job, cache, outcome, records, elapsed, exclusions}) = running.next() => {
+                let head = latest.borrow().as_ref().map_or(0, |(_, h)| h.number);
+                if let Err(err) = submit_best(sender, &records, head).await {
+                    log(logger, "send", json!({"block": job.block}), Some(&err.to_string()));
+                }
                 if matches!(outcome, Outcome::Unavailable) && !records.is_empty() {
                     store.record_watch_reason(job.key.0, job.key.1, job.block, "rpc_error")?;
                 }
@@ -765,4 +782,51 @@ mod tests {
                 .is_empty()
         );
     }
+}
+
+#[tokio::test]
+async fn only_shadow_records_best_profitable_trial() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("trial-send-{}", crate::stats::now_ms()));
+    let db = dir.join("bot.sqlite");
+    let store = Store::open(&db)?;
+    let mut rec = failed(
+        Job {
+            key: (crate::store::Protocol::Venus, Address::ZERO),
+            block: 5,
+            received: 0,
+            debt: 1.,
+            price: 1,
+            position: 1,
+        },
+        0,
+        String::new(),
+    );
+    rec.error = None;
+    rec.repay = U256::ONE;
+    rec.profit = Some(U256::ONE);
+    rec.profit_usd = Some(30.);
+    rec.net_usd = Some(29.);
+    rec.gas_price = 1;
+    rec.gas_used = 100;
+    rec.gas_estimated = true;
+    let mut worse = rec.clone();
+    worse.net_usd = Some(1.);
+    let records = [worse, rec];
+    submit_best(None, &records, 5).await?;
+    let count = || {
+        store
+            .connection()
+            .query_row("SELECT count(*) FROM sends", [], |r| r.get::<_, i64>(0))
+    };
+    assert_eq!(count()?, 0);
+    let sender = Sender::shadow(&db, &dir.join("STOP"), Default::default())?;
+    submit_best(Some(&sender), &records, 5).await?;
+    assert_eq!(count()?, 1);
+    assert_eq!(
+        store
+            .connection()
+            .query_row("SELECT status FROM sends", [], |r| r.get::<_, String>(0))?,
+        "Shadow"
+    );
+    Ok(())
 }
