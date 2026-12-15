@@ -28,11 +28,14 @@ fn near_list_is_sorted_limited_and_has_drop_and_safe_symbols() {
     assert!(list.available && !list.stale && !list.warming);
     assert_eq!(list.total, 3);
     assert_eq!(list.accounts.len(), 2);
-    assert_eq!(list.accounts[0].health, 0.9);
-    assert_eq!(list.accounts[0].drop_percent, 0.0);
+    assert_eq!(list.accounts[0].health, 1.09);
     assert_eq!(list.accounts[0].assets, ["imgsrcxv-USDT_1.+"]);
     let all = near(&db, 1000, 20).unwrap();
-    assert!((all.accounts[2].drop_percent - 20.0).abs() < 1e-9);
+    assert!((all.accounts[1].drop_percent - 20.0).abs() < 1e-9);
+    assert_eq!(
+        (all.accounts[2].health, all.accounts[2].drop_percent),
+        (0.9, 0.0)
+    );
 }
 
 #[test]
