@@ -31,3 +31,10 @@
 4. `.env` に `SEND_RPC_URL`・`SEND_KEY_FILE`・`SEND_VENUS_LIQUIDATOR`・`SEND_AAVE_LIQUIDATOR`・`SEND_VENUS_CODEHASH`・`SEND_AAVE_CODEHASH`・`SEND_PROFIT_RECEIVER`、必要なら `WEBHOOK_URL` を書き、`SEND_MODE=live` にして再起動する。起動時の検査が全部通ることだけを確認する（この時点では武装していないので送らない）。
 5. `bot send-arm --hours 24` で武装する。最初の1件は管理画面・MCP・Discord で見守る。止めるときは `state/STOP` を置く、または `bot send-disarm`。
 6. 毎日、成功・失敗・ガス代・利益を確認し、続けるか判断する。
+
+## 見られにくくするための確認
+
+- [ ] 送信先（`SEND_RPC_URL`）の公式ドキュメントを読み、私設の経路であること、受理と失敗時の扱い、必要な登録を確認した。
+- [ ] 送信に失敗しても、公開 RPC などへ自動で再送されない（フォールバックなし）。
+- [ ] コントラクトのソースを BscScan などで verify していない。
+- [ ] 最初の1件の送信後、別の RPC で、その取引が公開メモリプールに現れていないことを観察した。
