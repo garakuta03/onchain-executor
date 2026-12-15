@@ -1,5 +1,5 @@
 use super::Candidate;
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Limits {
     pub max_repay_usd: f64,
     pub max_gas_gwei: f64,

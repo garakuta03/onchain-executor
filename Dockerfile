@@ -2,6 +2,7 @@ FROM rust:1.100.1-bookworm AS builder
 WORKDIR /app/bot
 COPY bot/Cargo.toml bot/Cargo.lock ./
 COPY bot/src/ src/
+ARG GIT_SHA=unknown
 RUN nice -n 19 cargo build --release --locked -j 1
 
 FROM debian:bookworm-slim

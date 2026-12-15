@@ -254,7 +254,9 @@ impl Rpc {
     }
 
     pub(crate) async fn call_heavy_batch(&self, params: Value) -> Result<Value, RpcError> {
-        self.call_timed_from("eth_call", params, self.batch_start()).await.map(|(value, _)| value)
+        self.call_timed_from("eth_call", params, self.batch_start())
+            .await
+            .map(|(value, _)| value)
     }
 
     fn endpoint_order(&self, method: &str, start: usize, now: Instant) -> Vec<usize> {
@@ -274,7 +276,12 @@ impl Rpc {
         }
     }
 
-    async fn call_timed_from(&self, method: &str, params: Value, start: usize) -> Result<(Value, Duration), RpcError> {
+    async fn call_timed_from(
+        &self,
+        method: &str,
+        params: Value,
+        start: usize,
+    ) -> Result<(Value, Duration), RpcError> {
         let mut elapsed = Duration::ZERO;
         let value = call_with_failover(
             self.urls.len(),
@@ -315,11 +322,22 @@ impl Rpc {
         };
         if let Some((budget, matcher)) = &self.archive_budget {
             let day = crate::log::utc_day(
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default().as_secs() / 86_400,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    / 86_400,
             );
-            let key = if *matcher { "matcher_archive".into() } else { format!("archive:{method}") };
-            match budget.lock().unwrap().reserve_archive_call(&day, &key, crate::store::ARCHIVE_DAY_LIMIT) {
+            let key = if *matcher {
+                "matcher_archive".into()
+            } else {
+                format!("archive:{method}")
+            };
+            match budget.lock().unwrap().reserve_archive_call(
+                &day,
+                &key,
+                crate::store::ARCHIVE_DAY_LIMIT,
+            ) {
                 Ok(true) => {}
                 Ok(false) => {
                     self.matcher_budget_denials.fetch_add(1, Ordering::Relaxed);
@@ -327,7 +345,10 @@ impl Rpc {
                 }
                 Err(_) => {
                     self.matcher_budget_denials.fetch_add(1, Ordering::Relaxed);
-                    return (Err(RpcError::Other("archive budget unavailable".into())), Duration::ZERO);
+                    return (
+                        Err(RpcError::Other("archive budget unavailable".into())),
+                        Duration::ZERO,
+                    );
                 }
             }
         }
@@ -385,6 +406,11 @@ impl Rpc {
         method: &str,
         request: &Value,
     ) -> Result<Value, HttpFailure> {
+        #[cfg(test)]
+        assert_ne!(
+            method, "eth_sendRawTransaction",
+            "broadcast through read RPC"
+        );
         #[cfg(test)]
         if let Some(response) = &self.test_response {
             return decode_response(200, response(request.clone()).await, &self.urls, method);
@@ -537,9 +563,14 @@ fn classify(error: &Value, urls: &[String], method: &str) -> RpcError {
             .as_str()
             .or_else(|| error["data"]["data"].as_str());
         RpcError::Revert(data.and_then(|data| data.parse().ok()).unwrap_or_default())
-    } else if method == "eth_getLogs" && [
-        "archive requests require a personal token", "pruned history unavailable",
-    ].iter().any(|text| lower.contains(text)) {
+    } else if method == "eth_getLogs"
+        && [
+            "archive requests require a personal token",
+            "pruned history unavailable",
+        ]
+        .iter()
+        .any(|text| lower.contains(text))
+    {
         RpcError::HistoryUnavailable
     } else if code == Some(4444)
         || [
@@ -554,7 +585,9 @@ fn classify(error: &Value, urls: &[String], method: &str) -> RpcError {
         .any(|text| lower.contains(text))
     {
         RpcError::Lagging
-    } else if method == "eth_getLogs" && lower.contains("max addresses or topics per search position") {
+    } else if method == "eth_getLogs"
+        && lower.contains("max addresses or topics per search position")
+    {
         // The filter is accepted by other endpoints. Try those before failing the range.
         RpcError::Transport
     } else if code == Some(429) || rate_message(message) {
@@ -573,12 +606,19 @@ fn classify(error: &Value, urls: &[String], method: &str) -> RpcError {
     ]
     .iter()
     .any(|text| lower.contains(text))
-        || (method == "eth_getLogs" && (
-            ["block range", "blocks range", "query range", "query returned more than", "too many logs", "limit exceeded"]
-                .iter().any(|text| lower.contains(text))
-            || ((lower.contains("logs count") || lower.contains("log count"))
-                && lower.contains("exceeds the limit"))
-        ))
+        || (method == "eth_getLogs"
+            && ([
+                "block range",
+                "blocks range",
+                "query range",
+                "query returned more than",
+                "too many logs",
+                "limit exceeded",
+            ]
+            .iter()
+            .any(|text| lower.contains(text))
+                || ((lower.contains("logs count") || lower.contains("log count"))
+                    && lower.contains("exceeds the limit"))))
     {
         RpcError::Range
     } else if code == Some(-32005) {
@@ -656,7 +696,10 @@ pub(crate) fn subscribe_observed(
         move |(url, kind, connection)| async move {
             let (mut ws, id) = match connection {
                 Some(connection) => connection,
-                None => open_subscription(url, kind.context("missing subscription kind")?, on_request).await?,
+                None => {
+                    open_subscription(url, kind.context("missing subscription kind")?, on_request)
+                        .await?
+                }
             };
             loop {
                 let mut reply = ws_json(&mut ws, url).await?;
@@ -819,7 +862,10 @@ mod tests {
 
     #[tokio::test]
     async fn cooldown_skips_only_the_rejecting_method_and_preserves_history_quorum() {
-        for message in ["too many requests", "max addresses or topics per search position"] {
+        for message in [
+            "too many requests",
+            "max addresses or topics per search position",
+        ] {
             let attempts = AtomicU64::new(0);
             let mut rpc = Rpc::fake(logger("cooldown"), move |_| {
                 match attempts.fetch_add(1, Ordering::Relaxed) {
@@ -841,16 +887,20 @@ mod tests {
                 rpc.endpoint_order("eth_getLogs", 0, now + Duration::from_secs(5)),
                 [0, 1]
             );
-            assert_eq!(rpc.call("eth_call", json!([])).await, Err(RpcError::Lagging));
+            assert_eq!(
+                rpc.call("eth_call", json!([])).await,
+                Err(RpcError::Lagging)
+            );
             assert_eq!(rpc.usage()[0], ("eth_call".into(), 4));
         }
     }
 
     #[tokio::test]
     async fn cooldown_falls_back_to_all_when_every_endpoint_is_cooling() {
-        let mut rpc = Rpc::fake(logger("all-cooling"), |_| {
-            json!({"error": {"code": 429, "message": "too many requests"}})
-        });
+        let mut rpc = Rpc::fake(
+            logger("all-cooling"),
+            |_| json!({"error": {"code": 429, "message": "too many requests"}}),
+        );
         rpc.urls = vec!["a".into(), "b".into()];
         for _ in 0..2 {
             assert_eq!(rpc.call("eth_call", json!([])).await, Err(RpcError::Rate));
@@ -873,13 +923,19 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(rpc.call_heavy_batch(json!([])).await.unwrap(), "0x");
         }
-        let path = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl")).unwrap();
+        let path = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .unwrap();
         let contents = std::fs::read_to_string(path).unwrap();
-        let endpoints: Vec<_> = contents.lines().map(|line| {
-            let entry: Value = serde_json::from_str(line).unwrap();
-            entry["input"]["endpoint"].as_u64().unwrap()
-        }).collect();
+        let endpoints: Vec<_> = contents
+            .lines()
+            .map(|line| {
+                let entry: Value = serde_json::from_str(line).unwrap();
+                entry["input"]["endpoint"].as_u64().unwrap()
+            })
+            .collect();
         assert_eq!(endpoints, [0, 1, 2, 2, 0]);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -889,14 +945,21 @@ mod tests {
         let body = json!({"error": {"code": -32000,
             "message": "exceed max addresses or topics per search position"}});
         let mut seen = Vec::new();
-        let result = call_with_failover(2, false, || vec![0, 1], async |endpoint| {
-            seen.push(endpoint);
-            if endpoint == 0 {
-                decode_response(200, body.clone(), &[], "eth_getLogs").map_err(|error| error.error)
-            } else {
-                Ok(json!([]))
-            }
-        }).await;
+        let result = call_with_failover(
+            2,
+            false,
+            || vec![0, 1],
+            async |endpoint| {
+                seen.push(endpoint);
+                if endpoint == 0 {
+                    decode_response(200, body.clone(), &[], "eth_getLogs")
+                        .map_err(|error| error.error)
+                } else {
+                    Ok(json!([]))
+                }
+            },
+        )
+        .await;
         assert_eq!(result.unwrap(), json!([]));
         assert_eq!(seen, vec![0, 1]);
     }
@@ -1135,14 +1198,19 @@ mod review_tests {
     async fn lag_tries_each_endpoint_then_retries_once_after_delay() {
         let mut calls = Vec::new();
         let start = tokio::time::Instant::now();
-        let result = call_with_failover(2, false, || vec![0, 1], |endpoint| {
-            calls.push((endpoint, start.elapsed()));
-            std::future::ready(if calls.len() == 3 {
-                Ok(json!("ready"))
-            } else {
-                Err(RpcError::Lagging)
-            })
-        })
+        let result = call_with_failover(
+            2,
+            false,
+            || vec![0, 1],
+            |endpoint| {
+                calls.push((endpoint, start.elapsed()));
+                std::future::ready(if calls.len() == 3 {
+                    Ok(json!("ready"))
+                } else {
+                    Err(RpcError::Lagging)
+                })
+            },
+        )
         .await;
         assert_eq!(result, Ok(json!("ready")));
         assert_eq!(
@@ -1156,10 +1224,15 @@ mod review_tests {
 
         let mut calls = 0;
         assert_eq!(
-            call_with_failover(2, false, || vec![0, 1], |_| {
-                calls += 1;
-                std::future::ready(Err::<(), _>(RpcError::Lagging))
-            })
+            call_with_failover(
+                2,
+                false,
+                || vec![0, 1],
+                |_| {
+                    calls += 1;
+                    std::future::ready(Err::<(), _>(RpcError::Lagging))
+                }
+            )
             .await,
             Err(RpcError::Lagging)
         );

@@ -145,7 +145,9 @@ impl Harness {
                                 disarm(&path).unwrap();
                             }
                             if s.fail == "simulation" {
-                                return json!({"id":1,"error":"https://secret.invalid/rpc-token"});
+                                return Ok(
+                                    json!({"id":1,"error":"https://secret.invalid/rpc-token"}),
+                                );
                             }
                             U256::from(101).abi_encode()
                         }
@@ -168,12 +170,18 @@ impl Harness {
                 )),
                 "eth_sendRawTransaction" => {
                     s.broadcasts += 1;
+                    match s.fail {
+                        "transport" => bail!("send transport failed"),
+                        "rpc" => return Ok(json!({"id":1,"error":"rejected"})),
+                        "hash_reply" => return Ok(json!({"id":1,"result":B256::ZERO})),
+                        _ => {}
+                    }
                     json!(keccak256(p[0].as_str().unwrap().parse::<Bytes>().unwrap()))
                 }
                 "eth_getTransactionReceipt" => s.receipt.clone(),
                 _ => panic!("unexpected request"),
             };
-            json!({"id":1,"result":result})
+            Ok(json!({"id":1,"result":result}))
         };
         let chain = Chain {
             transport: Transport::Fake(Box::new(reply)),
@@ -347,6 +355,76 @@ async fn armed_success_then_restart_checks_latest_and_pending() -> Result<()> {
             assert_eq!(sender.submit(candidate(), 10).await?, Submitted::Shadow);
         }
     }
+    assert_eq!(h.rpc.lock().unwrap().broadcasts, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_live_broadcast_never_retries_or_falls_back() -> Result<()> {
+    // Rpc::attempt also traps any submission via the public read pool.
+    for failure in ["transport", "rpc", "hash_reply"] {
+        let h = Harness::new(failure);
+        arm(&h.dir, 1)?;
+        h.rpc.lock().unwrap().fail = failure;
+        let sender = h.open(Notifier::default()).await?;
+        let result = BROADCAST_SEEN
+            .scope(std::cell::Cell::new(false), sender.submit(candidate(), 10))
+            .await;
+        assert!(result.is_err());
+        let store = Store::open_readonly(h.db())?;
+        assert_eq!(
+            store
+                .connection()
+                .query_row("SELECT status FROM sends", [], |r| r.get::<_, String>(0))?,
+            "Unknown"
+        );
+        assert_eq!(
+            sender.submit(candidate(), 10).await?,
+            Submitted::Skipped(Skip::InFlight)
+        );
+        drop(sender);
+        let restarted = h.open(Notifier::default()).await?;
+        assert_eq!(restarted.submit(candidate(), 10).await?, Submitted::Shadow);
+        assert_eq!(h.rpc.lock().unwrap().broadcasts, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_broadcast_requires_release_even_with_late_receipt() -> Result<()> {
+    let h = Harness::new("interrupt");
+    arm(&h.dir, 1)?;
+    {
+        let sender = h.open(Notifier::default()).await?;
+        let mut submit = Box::pin(sender.submit(candidate(), 10));
+        assert!(futures_util::poll!(&mut submit).is_pending());
+        assert_eq!(h.rpc.lock().unwrap().broadcasts, 1);
+    }
+    let store = Store::open(h.db())?;
+    let (id, _, _) = store.unresolved_send()?.unwrap();
+    let status = || {
+        store
+            .connection()
+            .query_row("SELECT status FROM sends WHERE id=?", [id], |r| {
+                r.get::<_, String>(0)
+            })
+    };
+    assert_eq!(status()?, "Pending");
+    {
+        let mut rpc = h.rpc.lock().unwrap();
+        rpc.nonce = 1;
+        rpc.receipt = json!({"status":"0x0","gasUsed":"0x1234"});
+    }
+    for _ in 0..2 {
+        let sender = h.open(Notifier::default()).await?;
+        assert_eq!(status()?, "Unknown");
+        assert!(stats::health(&store, now_ms())?.send.disabled);
+        assert_eq!(sender.submit(candidate(), 10).await?, Submitted::Shadow);
+    }
+    store.release_send(id)?;
+    let _sender = h.open(Notifier::default()).await?;
+    assert_eq!(status()?, "Released");
+    assert!(!stats::health(&store, now_ms())?.send.disabled);
     assert_eq!(h.rpc.lock().unwrap().broadcasts, 1);
     Ok(())
 }

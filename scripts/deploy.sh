@@ -36,7 +36,7 @@ maintenance send-disarm >/dev/null || die 'Cannot disarm.'
 maintenance check-sends || die 'Unresolved send or unreadable database.'
 maintenance backup >/dev/null || die 'Backup failed.'
 if (( $# == 0 )); then
-    BOT_TAG=$target compose build bot >/dev/null || die 'Image build failed.'
+    BOT_TAG=$target compose build --build-arg "GIT_SHA=$(git rev-parse HEAD)" bot >/dev/null || die 'Image build failed.'
 else
     docker image inspect "onchain-executor:$target" >/dev/null 2>&1 || die 'Rollback image unavailable.'
 fi

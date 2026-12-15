@@ -1,3 +1,4 @@
+mod history;
 mod trials;
 
 use crate::{
@@ -659,6 +660,7 @@ fn venus_reading(liquidity: U256, shortfall: U256, debt_usd: f64, assets: Vec<Ad
 
 #[derive(Default)]
 struct PriceWatch {
+    observed: Option<history::Batch>,
     markets: [Vec<Address>; 2],
     baselines: [HashMap<Address, U256>; 2],
     pending: HashSet<Key>,
@@ -999,7 +1001,12 @@ impl Runtime {
                 Ok((key, price))
             })
             .collect::<Result<_>>()?;
-        let moved = prices.observe(readings);
+        let moved = prices.observe(readings.iter().copied());
+        prices.observed = Some(history::Batch {
+            block,
+            observed_ms: now_ms(),
+            readings,
+        });
         Ok((moved, selected, failures))
     }
 
@@ -1130,7 +1137,11 @@ impl Runtime {
     }
 }
 
-async fn process(runtime: &Runtime, mut latest: watch::Receiver<Latest>) -> Result<()> {
+async fn process(
+    runtime: &Runtime,
+    mut latest: watch::Receiver<Latest>,
+    history: tokio::sync::mpsc::Sender<history::Batch>,
+) -> Result<()> {
     let mut prices = PriceWatch::default();
     loop {
         latest.changed().await?;
@@ -1156,6 +1167,17 @@ async fn process(runtime: &Runtime, mut latest: watch::Receiver<Latest>) -> Resu
         let trial_candidates = jobs.len();
         let ((trial_offered, trial_pending, trial_running), dropped) = runtime.trials.submit(jobs);
         trials::record_drop(&runtime.store, dropped)?;
+        if let Some(batch) = prices.observed.take() {
+            // History is best effort: never make the judge loop wait for it.
+            if history.try_send(batch).is_err() {
+                log(
+                    &runtime.logger,
+                    "price_history",
+                    json!({}),
+                    Some("batch dropped"),
+                );
+            }
+        }
         let newer_received = latest
             .borrow()
             .as_ref()
@@ -1341,6 +1363,7 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let logger = Logger::background(&cfg.log_dir, cfg.archive_rpc_url.iter().cloned().collect())?;
     let db = cfg.state_dir.join("bot.sqlite");
     let runtime = Runtime::new(&db, logger, cfg.archive_rpc_url.clone())?;
+    let run_id = history::start(&runtime.store, cfg.send)?;
     for protocol in PROTOCOLS {
         runtime
             .store
@@ -1439,12 +1462,25 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         }
     });
     let final_head = latest.clone();
+    let (history_tx, history_rx) = tokio::sync::mpsc::channel(32);
+    let db_history = db.clone();
+    let history_logger = runtime.logger.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        if let Err(error) = history::write(&db_history, history_rx) {
+            log(
+                &history_logger,
+                "price_history",
+                json!({}),
+                Some(&error.to_string()),
+            );
+        }
+    });
     log(&runtime.logger, "start", json!({}), None);
     let outcome = tokio::select! {
         _ = monitor(&notifier, final_head.clone(), &db, &stop_file) => Ok(()),
         result = async { tokio::try_join!(
             receive_heads(&runtime, send, blocks),
-            process(&runtime, latest.clone()),
+            process(&runtime, latest.clone(), history_tx),
             persist_usage(&runtime, &probes),
             crate::nodereal::poll(&runtime.store, &runtime.logger, cfg.nodereal_account_api_key.as_deref()),
             follow(&runtime, Protocol::Venus, latest.clone()),
@@ -1471,6 +1507,7 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         } => result.map_err(Into::into),
     };
     let _ = stop_matcher.send(true);
+    writer.await?;
     if !runtime.warmed.get()
         && let Some((_, head)) = final_head.borrow().as_ref()
     {
@@ -1483,7 +1520,8 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         json!({}),
         outcome.as_ref().err().map(ToString::to_string).as_deref(),
     );
-    outcome
+    outcome?;
+    history::stop(&runtime.store, run_id)
 }
 
 #[cfg(test)]

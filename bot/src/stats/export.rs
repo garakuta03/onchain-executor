@@ -1,4 +1,4 @@
-//! Local send reports. All time filters use the decision timestamp.
+//! Local CSV exports and send reports.
 use super::*;
 use alloy::primitives::{U256, hex};
 use rusqlite::types::ValueRef;
@@ -74,6 +74,44 @@ fn csv(out: &mut impl Write, fields: impl IntoIterator<Item = impl AsRef<str>>) 
     out.write_all(b"\n")
 }
 
+const DATA: [(&str, &str); 7] = [
+    ("opportunities", "opened_ms"),
+    ("trials", "started_ms"),
+    ("sends", "created_ms"),
+    ("actual_liquidations", "block_time_ms"),
+    ("gaps", "from_ms"),
+    ("price_history", "observed_ms"),
+    ("runs", "started_ms"),
+];
+
+pub fn data(db: &Path, from: &str, to: &str, out: &Path) -> Result<()> {
+    let store = Store::open_readonly(db)?;
+    let (start, end) = bounds(&store, from, to)?;
+    std::fs::create_dir_all(out)?;
+    for (table, _) in DATA {
+        ensure!(
+            !out.join(format!("{table}.csv")).try_exists()?,
+            "{table}.csv already exists"
+        );
+    }
+    let tx = store.connection().unchecked_transaction()?;
+    for (table, time) in DATA {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT * FROM {table} WHERE {time}>=? AND {time}<?"
+        ))?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(out.join(format!("{table}.csv")))?;
+        let mut writer = io::BufWriter::new(file);
+        stream(&mut stmt, [start, end], &mut writer)?;
+        writer.flush()?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn fee(row: &Row<'_>) -> Result<Option<U256>> {
     let Some(used) = row.get::<_, Option<i64>>("gas_used")? else {
         return Ok(None);
@@ -107,8 +145,20 @@ fn sends(
         profit AS profit_raw,debt AS profit_token,latency_ms
         FROM sends WHERE created_ms>=?1 AND created_ms<?2 AND (NOT ?3 OR mode='live')
         AND (?4 OR (mode!='shadow' AND status!='Shadow')) ORDER BY id")?;
+    stream(
+        &mut stmt,
+        params![start, end, live_only, include_shadow],
+        out,
+    )
+}
+
+fn stream(
+    stmt: &mut rusqlite::Statement<'_>,
+    args: impl Params,
+    out: &mut impl Write,
+) -> Result<()> {
     csv(out, stmt.column_names())?;
-    let mut rows = stmt.query(params![start, end, live_only, include_shadow])?;
+    let mut rows = stmt.query(args)?;
     while let Some(row) = rows.next()? {
         let mut fields = Vec::new();
         for (i, name) in row.as_ref().column_names().enumerate() {
@@ -310,6 +360,45 @@ mod tests {
         let live = render(true, false)?;
         assert!(!live.contains("fork"));
         assert_eq!(live.lines().count(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn data_streams_all_tables_with_jst_bounds_and_private_files() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("data-{}-{}", std::process::id(), now_ms()));
+        let db = dir.join("bot.sqlite");
+        let out = dir.join("export");
+        let store = Store::open(&db)?;
+        fixture(&store)?;
+        store.connection().execute_batch(
+            "INSERT INTO gaps VALUES
+            (1735657199999,1735657200001,NULL,NULL,'before'),
+            (1735657200000,1735657200001,NULL,NULL,'start,quoted'),
+            (1735829999999,1735830000000,NULL,NULL,'last'),
+            (1735830000000,1735830000001,NULL,NULL,'after')",
+        )?;
+        let export = || data(&db, "2025-01-01", "2025-01-02", &out);
+        assert!(data(&db, "2025-02-30", "2025-03-01", &out).is_err());
+        export()?;
+        for (name, _) in DATA {
+            let path = out.join(format!("{name}.csv"));
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+            assert!(!fs::read_to_string(path)?.is_empty());
+        }
+        let gaps = fs::read_to_string(out.join("gaps.csv"))?;
+        assert_eq!(gaps.lines().count(), 3);
+        assert!(gaps.contains("\"start,quoted\""));
+        assert!(gaps.contains(",last"));
+        let sends = fs::read_to_string(out.join("sends.csv"))?;
+        assert!(sends.contains("0xab,0xcd"));
+        assert!(sends.contains("shadow"));
+        fs::remove_file(out.join("opportunities.csv"))?;
+        assert!(export().is_err());
+        assert!(!out.join("opportunities.csv").exists());
+        assert_eq!(fs::read_to_string(out.join("gaps.csv"))?, gaps);
+        drop(store);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

@@ -47,10 +47,15 @@ pub struct Sender {
     chain: Option<Chain>,
     live: Option<Live>,
 }
+#[cfg(test)]
+tokio::task_local! {
+    static BROADCAST_SEEN: std::cell::Cell<bool>;
+}
+
 enum Transport {
     Http(reqwest::Client, reqwest::Url),
     #[cfg(test)]
-    Fake(Box<dyn Fn(Value) -> Value + Send + Sync>),
+    Fake(Box<dyn Fn(Value) -> Result<Value> + Send + Sync>),
 }
 struct Chain {
     transport: Transport,
@@ -64,16 +69,31 @@ impl Transport {
     fn http(url: reqwest::Url) -> Result<Self> {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()?;
         Ok(Self::Http(client, url))
     }
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        #[cfg(test)]
+        if method == "eth_sendRawTransaction" {
+            // Count across all transports, including any newly constructed endpoint.
+            let _ = BROADCAST_SEEN.try_with(|seen| {
+                assert!(!seen.replace(true), "second broadcast attempt");
+            });
+        }
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         let reply: Value = match self {
             #[cfg(test)]
-            Transport::Fake(reply) => reply(body),
+            Transport::Fake(reply) => {
+                let response = reply(body);
+                if method == "eth_sendRawTransaction" {
+                    // Allow cancellation after delivery but before the reply.
+                    tokio::task::yield_now().await;
+                }
+                response?
+            }
             Transport::Http(client, url) => client
                 .post(url.clone())
                 .json(&body)
@@ -278,7 +298,7 @@ impl Sender {
     ) -> Result<Self> {
         Self::connect(
             Chain {
-                transport: Transport::Fake(Box::new(reply)),
+                transport: Transport::Fake(Box::new(move |body| Ok(reply(body)))),
                 key: SigningKey(key),
                 venus: Address::ZERO,
                 aave: Address::ZERO,

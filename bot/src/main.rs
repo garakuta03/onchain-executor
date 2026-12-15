@@ -36,6 +36,15 @@ enum Command {
     CheckSends,
     /// Print the latest block timing row ID for deployment health checks.
     BlockRow,
+    /// Export seven CSV files for an inclusive range of JST dates.
+    ExportData {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
     /// Export send decisions for a JST calendar year as CSV.
     ExportSends {
         #[arg(long)]
@@ -123,6 +132,9 @@ async fn main() -> Result<()> {
                 Store::open_readonly(state.join("bot.sqlite"))?.block_row()?
             );
             return Ok(());
+        }
+        Command::ExportData { from, to, out } => {
+            return stats::export::data(&state.join("bot.sqlite"), &from, &to, &out);
         }
         Command::ExportSends {
             year,

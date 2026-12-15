@@ -127,7 +127,15 @@ nice -n 19 cargo test -j 1 --manifest-path bot/Cargo.toml --test fork_send -- --
 
 解除コマンドと今後の作業は[本番送信前の確認](docs/live-checklist.md)を参照してください。
 
-### 送信の記録と CSV 出力
+送信途中で停止し、起動時に本番送信が `Pending` または `Unknown` の場合は、後からレシートが届いても自動再送・自動解除しません。取引と nonce を確認し、`bot send-release --confirm` で解除してから再起動してください。
+
+### 履歴と CSV 出力
+
+`bot run` は起動・正常停止時刻、ビルド時の Git SHA（未指定時は `unknown`）、送信モード、上限値と公開 RPC 名を保存します。監視価格はプロトコル・資産ごとに初回と変化時だけ整数のまま記録します。[ログと履歴の保管](docs/log-retention.md)も参照してください。
+
+`bot export-data --from 2026-01-01 --to 2026-01-31 --out DIR` は日本時間の両端を含む期間で、機会・試行・欠落・実行は開始時刻、送信は判断時刻、清算はブロック時刻、価格は観測時刻で抽出します。全送信モードを含む 7 種の CSV（0600）を作成し、既存ファイルは上書きしません。
+
+### 送信の年次レポート
 
 ```bash
 bot export-sends --year 2026 --live-only --out sends.csv

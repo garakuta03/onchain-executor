@@ -279,10 +279,9 @@ impl Sender {
             path,
             disabled: false,
         };
-        // A consumed nonce alone cannot prove this transaction's result.
+        // An interrupted live attempt requires manual release even if a receipt arrives.
         if let Some((id, who, _)) = stuck(&db)?
             && who == signer
-            && !matches!(self.check(id, false).await, Ok(Some(_)))
         {
             records::unknown(&db, &self.logger, id)?;
         }
