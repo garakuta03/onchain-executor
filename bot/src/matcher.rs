@@ -1129,13 +1129,21 @@ mod tests {
         assert_eq!(rows[0].replays.pending, 1);
         assert_eq!(rows[0].replays.estimated, 0);
 
-        store.set_live_estimate(key, Some(Class::InTime), None, None, None).unwrap();
+        store.set_live_estimate(key, Some(Class::InTime), None, Some(2.0), Some(3.0)).unwrap();
         let failing = Rpc::fake(logger, |_| json!({"error": {"code": -32000, "message": "replay failed"}}));
         resolve_pending(&failing, &failing, &mut store, &contracts).await.unwrap();
         let rows = crate::stats::daily(&store, "1970-01-01", "1970-01-01").unwrap();
-        assert_eq!(rows[0].classes["Unresolved"], 1);
-        assert!(rows[0].received_classes.is_empty());
-        assert_eq!(rows[0].replays, crate::stats::ReplayCounts::default());
+        assert_eq!(rows[0].classes["Missed"], 1);
+        assert_eq!(rows[0].received_classes["InTime"], 1);
+        assert_eq!(rows[0].replays.completed_without_estimate, 1);
+        assert_eq!(rows[0].replays.pending, 0);
+        assert!(store.ready_matches(i64::MAX as u64, 0).unwrap().is_empty());
+        let saved: bool = store.connection().query_row(
+            "SELECT reason = 'missed' AND live_net_usd = 2 AND winner_net_usd = 3
+             AND json_extract(estimate_detail, '$.error') LIKE '%replay failed%'
+             FROM actual_liquidations", [], |row| row.get(0)
+        ).unwrap();
+        assert!(saved);
 
     }
 

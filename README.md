@@ -76,6 +76,8 @@ npm run discover -- enrich --protocol venus --refresh  # 既存の行を再計�
 
 サービスを動かすユーザーの `~/Projects/onchain-executor` にリポジトリを置きます。リポジトリ直下の `.env` に、NodeReal のアーカイブ RPC URL を `BSC_ARCHIVE_RPC_URL` として設定し、`chmod 600 .env` を実行します。ボットがファイルを直接読み込みます。MCP は RPC の設定を必要としません。
 
+NodeReal の使用量を確認するには、同じ `.env` の `NODEREAL_ACCOUNT_API_KEY` に Account API キー（16 進数 32 桁）またはポータルの `cu-consumption` URL を設定します（任意）。`bot run` は起動時と以後 1 時間ごとに UTC 月初からの使用量を取得します。取得に失敗しても監視は続きます。`get_bot_health` と `bot report` には今月の使用 CU、月枠 10,000,000 CU の残り（最小 0）、最終取得時刻（Unix ミリ秒）が表示されます。今月の取得実績がなければ、それぞれ `nodereal_usage: null`、`unavailable` と表示されます。
+
 リポジトリのルートで実行します。
 
 ```bash
@@ -114,7 +116,9 @@ ssh -N -L 8787:127.0.0.1:8787 <host>
 claude mcp add --transport http onchain http://127.0.0.1:8787/mcp
 ```
 
-MCP の `get_daily_summary` は、JST 日・プロトコル・借り手ごとに試行利益の最大値を集計します。`simulated_profit_on_liquidated_opportunities_usd` は実際の清算イベントに結び付いた機会の試行利益です。`profitable_never_liquidated_borrowers` と `profitable_never_liquidated_usd` は、その日の機会に対応する清算が観測されなかった黒字の借り手数と試行利益です。照合または再現試行が 8 回失敗したイベントは `Unresolved` になります。
+MCP の `get_daily_summary` は、JST 日・プロトコル・借り手ごとに試行利益の最大値を集計します。`simulated_profit_on_liquidated_opportunities_usd` は実際の清算イベントに結び付いた機会の試行利益です。`profitable_never_liquidated_borrowers` と `profitable_never_liquidated_usd` は、その日の機会に対応する清算が観測されなかった黒字の借り手数と試行利益です。照合が 8 回失敗した時点で `Pending` のイベントだけが `Unresolved` になります。分類済みのイベントは、再現に 8 回失敗しても分類・理由・受信時の分類と利益を保持します。失敗理由を再現結果に記録して再試行を終え、推定額なしで完了した件数（`completed_without_estimate`）に含めます。
+
+清算に結び付かなかった終了済みの機会のうち、再起動で閉じたもの、停止・再起動の欠落区間（`downtime`・`restart`）と重なったもの、清算ログの取り込みが終了ブロックに達していないもの（カーソル未設定を含む）が「結果不明」です。判定失敗・ウォームアップ・ヘッドの取りこぼしだけなら「清算なしで終了」に数えます。継続中の機会はどちらにも含めません。欠落区間の集計対象は変わりません。
 
 `get_bot_health` と `bot report` は清算ログの観測ヘッドからの遅れ、`Pending` の件数と最古のイベントの経過時間、UTC 月初からのアーカイブ RPC 呼び出し数を表示します。アーカイブ RPC の上限は UTC 日あたり 20,000 回、UTC 月あたり 220,000 回です。`bot backfill` もこの日次・月次上限を共有します。
 

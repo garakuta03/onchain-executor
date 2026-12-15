@@ -183,6 +183,7 @@ pub struct Health {
     pub pending_liquidation_events: i64,
     pub oldest_pending_liquidation_age_ms: Option<u64>,
     pub month_to_date_archive_calls: i64,
+    pub nodereal_usage: Option<crate::nodereal::Usage>,
 }
 
 pub fn health(store: &Store, now_ms: u64) -> Result<Health> {
@@ -253,6 +254,7 @@ pub fn health(store: &Store, now_ms: u64) -> Result<Health> {
         gap_window_to_ms: now_ms,
         gap_count_by_reason: coverage.count_by_reason,
         gap_ratio_by_reason: coverage.ratio_by_reason,
+        nodereal_usage: store.nodereal_usage(&rpc_usage_utc_day[..7])?,
         rpc_usage_utc_day,
         rpc_calls_by_method,
         public_rpc_calls,
@@ -352,12 +354,14 @@ pub fn daily(store: &Store, from: &str, to: &str) -> Result<Vec<DailyRow>> {
             SELECT date(o.opened_ms / 1000.0, 'unixepoch', '+9 hours') AS day, o.protocol, o.borrower,
                 o.closed_block,
                 EXISTS (SELECT 1 FROM actual_liquidations a WHERE {MATCHED_ACTUAL}) AS liquidated,
-                (EXISTS (
+                (?3 IS NULL OR o.closed_block > ?3 OR EXISTS (
                     SELECT 1 FROM gaps g
-                    WHERE g.to_block >= o.first_block AND g.from_block <= o.closed_block
+                    WHERE g.reason IN ('downtime', 'restart')
+                      AND g.to_block >= o.first_block AND g.from_block <= o.closed_block
                 ) OR EXISTS (
                     SELECT 1 FROM gaps g
-                    WHERE g.from_block IS NULL AND g.to_ms >= o.opened_ms
+                    WHERE g.reason IN ('downtime', 'restart')
+                      AND g.from_block IS NULL AND g.to_ms >= o.opened_ms
                       AND g.from_ms <= (SELECT recorded_ms FROM block_timings b
                         WHERE b.block >= o.closed_block AND b.recorded_ms > 0
                         ORDER BY b.block, b.recorded_ms LIMIT 1)
@@ -383,7 +387,8 @@ pub fn daily(store: &Store, from: &str, to: &str) -> Result<Vec<DailyRow>> {
                   count(best) FILTER (WHERE NOT liquidated),
                   coalesce(sum(best) FILTER (WHERE NOT liquidated), 0.0)
            FROM borrowers GROUP BY day, protocol");
-    for row in query(store, &opportunity_sql, params![range.0, range.1], |r| {
+    let cursor = store.cursor(crate::matcher::CURSOR)?.map(i64::try_from).transpose()?;
+    for row in query(store, &opportunity_sql, params![range.0, range.1, cursor], |r| {
         Ok(DailyRow {
             day: r.get(0)?,
             protocol: r.get(1)?,
@@ -717,6 +722,7 @@ mod tests {
              INSERT INTO block_timings VALUES (1, -1, 2, 10, 54000000), (2, 7, 6, 20, 54000100);",
             )
             .unwrap();
+        store.set_cursor(crate::matcher::CURSOR, 7).unwrap();
         let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
@@ -916,14 +922,30 @@ mod tests {
              SELECT protocol, X'01', 0, 14, 0, 55000002, 0, borrower, X'00', X'00', X'00', '1', '1'
              FROM opportunities WHERE protocol = 'Venus' AND first_block = 10 AND closed_block = 15;",
         ).unwrap();
+        let counts = || {
+            let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
+            (rows[0].closed_without_liquidation, rows[0].unknown_outcome)
+        };
+        assert_eq!(counts(), (0, 4));
+        store.set_cursor(crate::matcher::CURSOR, 13).unwrap();
+        assert_eq!(counts(), (2, 2));
+        store.set_cursor(crate::matcher::CURSOR, 30).unwrap();
+        for reason in ["warmup", "judge_degraded"] {
+            store.record_gap(55000001, 55000002, 12, 12, reason).unwrap();
+        }
+        assert_eq!(counts(), (3, 1));
+        store.record_gap(55000001, 55000002, 12, 12, "downtime").unwrap();
         let rows = daily(&store, "1970-01-02", "1970-01-02").unwrap();
         let row = &rows[0];
         assert_eq!(row.opportunities, 5);
         assert_eq!(row.opportunity_borrowers, 4);
         assert_eq!(row.closed_without_liquidation, 2);
         assert_eq!(row.unknown_outcome, 2);
+        store.record_gap(55000020, 55000021, 25, 25, "restart").unwrap();
+        store.record_eligible(protocol, reliable, 31, 55000040).unwrap();
+        assert_eq!(counts(), (1, 3));
         assert!(
-            recent(&store, 5)
+            recent(&store, 6)
                 .unwrap()
                 .iter()
                 .any(|row| row.liquidation_block == Some(14))

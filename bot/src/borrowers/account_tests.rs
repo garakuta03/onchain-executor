@@ -1,5 +1,5 @@
 use super::*;
-use crate::borrowers::multicall::HEAVY_LIMIT;
+use crate::borrowers::multicall::{HEAVY_LIMIT, MAX_CONCURRENT};
 use crate::log::Logger;
 use alloy::{
     primitives::{Bytes, aliases::U40},
@@ -215,7 +215,7 @@ async fn many_accounts_use_a_handful_of_requests() {
         }
         let used = requests(&rpc) - before;
         assert!(
-            (1..=12).contains(&used),
+            (1..=borrowers.len().div_ceil(HEAVY_LIMIT) as u64 + 7).contains(&used),
             "{protocol:?} used {used} requests"
         );
         eprintln!(
@@ -247,7 +247,7 @@ async fn many_accounts_use_a_handful_of_requests() {
             debt_usd: 500.0
         })
     ));
-    assert_eq!(requests(&rpc) - before, 5);
+    assert_eq!(requests(&rpc) - before, keys.len().div_ceil(HEAVY_LIMIT) as u64);
 }
 
 fn deadline() -> tokio::time::Instant {
@@ -257,7 +257,7 @@ fn deadline() -> tokio::time::Instant {
 #[tokio::test]
 async fn gas_failure_and_failed_subcalls_are_retried_to_singletons() {
     let rpc = fake_with("gas", |request, calls| async move {
-        assert!(calls.len() <= 150);
+        assert!(calls.len() <= HEAVY_LIMIT);
         if calls.len() > 37 {
             return json!({"jsonrpc":"2.0", "id":request["id"], "error":{"code":-32000,"message":"out of gas"}});
         }
@@ -288,6 +288,12 @@ async fn gas_failure_and_failed_subcalls_are_retried_to_singletons() {
     assert!(requests(&rpc) > 2);
 }
 
+#[test]
+fn full_watch_fits_one_round_with_gas_headroom() {
+    assert_eq!((HEAVY_LIMIT, MAX_CONCURRENT), (80, 8));
+    assert!(455usize.div_ceil(HEAVY_LIMIT) <= MAX_CONCURRENT);
+}
+
 #[tokio::test]
 async fn late_health_batches_leave_early_batches_usable_and_concurrency_is_bounded() {
     use std::sync::{
@@ -315,7 +321,7 @@ async fn late_health_batches_leave_early_batches_usable_and_concurrency_is_bound
             response(&request, calls.into_iter().map(reply).collect())
         }
     });
-    let keys: Vec<_> = (1..=751u16)
+    let keys: Vec<_> = (1..=(HEAVY_LIMIT * MAX_CONCURRENT + 1) as u16)
         .map(|id| {
             let mut bytes = [0; 20];
             bytes[18..].copy_from_slice(&id.to_be_bytes());
@@ -331,7 +337,7 @@ async fn late_health_batches_leave_early_batches_usable_and_concurrency_is_bound
     .await;
     assert!(results[..HEAVY_LIMIT].iter().all(Result::is_err));
     assert!(results[HEAVY_LIMIT..].iter().all(Result::is_ok));
-    assert_eq!(observed_peak.load(SeqCst), 4);
+    assert_eq!(observed_peak.load(SeqCst), MAX_CONCURRENT);
 }
 
 #[tokio::test]

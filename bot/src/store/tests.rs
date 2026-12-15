@@ -443,7 +443,7 @@ fn pending_health_index_migrates_in_place_and_preserves_usage_and_events() {
     let event = ActualLiquidation { block_time_ms: 50, ..actual() };
     {
         let store = Store::open(&db).unwrap();
-        store.conn.execute_batch("DROP INDEX IF EXISTS pending_actual_by_time;").unwrap();
+        store.conn.execute_batch("DROP INDEX IF EXISTS pending_actual_by_time; DROP TABLE nodereal_usage;").unwrap();
         store.insert_actual(&event).unwrap();
         store.add_rpc_usage("1970-01-01", "archive:eth_call", 15).unwrap();
         store.set_cursor(crate::matcher::CURSOR, 50).unwrap();
@@ -453,11 +453,18 @@ fn pending_health_index_migrates_in_place_and_preserves_usage_and_events() {
         assert_eq!(health.oldest_pending_liquidation_age_ms, Some(500));
         assert_eq!(health.liquidation_cursor_lag_blocks, Some(25));
         assert_eq!(health.month_to_date_archive_calls, 15);
+        assert!(health.nodereal_usage.is_none());
     }
     for _ in 0..2 {
         let store = Store::open(&db).unwrap();
         assert_eq!(store.pending_actuals().unwrap().as_slice(), std::slice::from_ref(&event));
         assert_eq!(store.month_archive_calls("1970-01-02").unwrap(), 15);
+        for (used, remaining) in [(123, 9_999_877), (10_000_001, 0)] {
+            store.save_nodereal_usage(used, 1234).unwrap();
+            let usage = crate::stats::health(&store, 2000).unwrap().nodereal_usage.unwrap();
+            assert_eq!((usage.used_cu, usage.remaining_cu, usage.fetched_at_ms), (used, remaining, 1234));
+            assert!(crate::stats::health(&store, 31 * 86_400_000).unwrap().nodereal_usage.is_none());
+        }
         assert!(store.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_index_list('actual_liquidations')
              WHERE name = 'pending_actual_by_time' AND partial = 1)",

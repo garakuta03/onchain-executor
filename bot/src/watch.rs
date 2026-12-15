@@ -1329,6 +1329,7 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
             receive_heads(&runtime, send, blocks),
             process(&runtime, latest.clone()),
             persist_usage(&runtime, &probes),
+            crate::nodereal::poll(&runtime.store, &runtime.logger, cfg.nodereal_account_api_key.as_deref()),
             follow(&runtime, Protocol::Venus, latest.clone()),
             follow(&runtime, Protocol::Aave, latest.clone()),
             sweep(&runtime, &db, latest),
@@ -1649,9 +1650,10 @@ mod tests {
         );
         let runtime = Runtime::new(Path::new(":memory:"), logger, None).unwrap();
         let background = &runtime.background.public.multicall_slots;
-        let _all = background.try_acquire_many(4).unwrap();
+        let slots = borrowers::multicall::MAX_CONCURRENT as u32;
+        let _all = background.try_acquire_many(slots).unwrap();
         assert!(background.try_acquire().is_err());
-        assert!(runtime.rpc.multicall_slots.try_acquire_many(4).is_ok());
+        assert!(runtime.rpc.multicall_slots.try_acquire_many(slots).is_ok());
     }
 
     #[tokio::test]

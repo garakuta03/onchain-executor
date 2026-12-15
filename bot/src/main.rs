@@ -112,6 +112,13 @@ fn owner_report(state: &Path, from: Option<String>, to: Option<String>) -> Resul
             health.oldest_pending_liquidation_age_ms.map_or("unavailable".into(), |n| n.to_string()),
             health.month_to_date_archive_calls,
         );
+        match health.nodereal_usage {
+            Some(usage) => println!(
+                "  NodeReal this UTC month | {} CU used | {} CU remaining | fetched at {} (Unix ms)",
+                usage.used_cu, usage.remaining_cu, usage.fetched_at_ms
+            ),
+            None => println!("  NodeReal this UTC month | unavailable"),
+        }
         let (daily, misses) = stats::report(&store, from, &to)?;
         println!("Daily summary ({from} through {to}, JST)");
         if daily.rows.is_empty() {

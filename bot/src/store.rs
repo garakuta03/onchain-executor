@@ -651,9 +651,11 @@ impl Store {
         self.conn.execute(
             "UPDATE actual_liquidations SET match_attempts = match_attempts + 1,
                 match_retry_ms = ?3,
-                class = CASE WHEN match_attempts >= 7 THEN 'Unresolved' ELSE class END,
-                reason = CASE WHEN match_attempts >= 7 THEN ?4 ELSE reason END,
-                received_class = CASE WHEN match_attempts >= 7 THEN NULL ELSE received_class END
+                class = CASE WHEN class = 'Pending' AND match_attempts >= 7 THEN 'Unresolved' ELSE class END,
+                reason = CASE WHEN class = 'Pending' AND match_attempts >= 7 THEN ?4 ELSE reason END,
+                received_class = CASE WHEN class = 'Pending' AND match_attempts >= 7 THEN NULL ELSE received_class END,
+                estimate_detail = CASE WHEN class <> 'Pending' AND match_attempts >= 7
+                    THEN json_object('error', ?4) ELSE estimate_detail END
              WHERE tx_hash = ?1 AND log_index = ?2",
             params![key.0.as_slice(), i64::try_from(key.1)?, i64::try_from(retry_ms)?, redact(error, &[])],
         )?;
@@ -905,6 +907,9 @@ CREATE INDEX IF NOT EXISTS actual_by_class ON actual_liquidations (class, block,
 CREATE TABLE IF NOT EXISTS gaps (
     from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL, from_block INTEGER, to_block INTEGER,
     reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nodereal_usage (
+    month TEXT PRIMARY KEY, used_cu INTEGER NOT NULL, fetched_at_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS rpc_usage (
     day TEXT NOT NULL, method TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, method)

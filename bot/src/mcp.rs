@@ -97,7 +97,7 @@ struct Recent {
 #[tool_router]
 impl Reports {
     #[tool(
-        description = "Read watcher health, gap coverage, liquidation cursor lag, Pending count and oldest age, and UTC month-to-date archive calls.",
+        description = "Read watcher health, gap coverage, liquidation cursor lag, Pending count and oldest age, UTC month-to-date archive calls, and NodeReal CU usage (null if unavailable).",
         annotations(read_only_hint = true)
     )]
     async fn get_bot_health(&self) -> Result<CallToolResult, ErrorData> {
