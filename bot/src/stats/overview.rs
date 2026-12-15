@@ -84,7 +84,13 @@ fn status(h: &Health, ratio: Option<f64>) -> Status {
     if h.send.stop_file {
         reasons.push("停止ファイルがあります".into());
     }
+    if h.send.disabled {
+        reasons.push("送信履歴の照合で本番送信を停止しました".into());
+    }
     let critical = !reasons.is_empty();
+    if h.send.balance_warning {
+        reasons.push("起動時の署名用BNB残高が200ドルを超えています".into());
+    }
     if age.is_none() {
         reasons.push("ブロックの受信記録がまだありません".into());
     }
@@ -132,6 +138,12 @@ fn label(code: &str) -> &'static str {
         "Pending" => "判定待ち",
         "off" => "無効",
         "shadow" => "記録のみ",
+        "live" => "本番",
+        "not armed" => "武装なし・期限切れ",
+        "reconciliation" => "送信履歴の照合で停止中",
+        "simulation_failed" => "再シミュレーション失敗",
+        "gas_cap" => "ガス価格が上限超過",
+        "repay_cap" => "返済額が上限超過",
         "fork" => "試験用",
         "min_gross" => "粗利益が少ない",
         "gas_ratio" => "利益に対してガス代が高い",
@@ -189,6 +201,11 @@ impl From<OpportunityRow> for Opportunity {
 
 #[derive(Serialize)]
 struct Sending {
+    live: bool,
+    armed: bool,
+    armed_until_ms: Option<u64>,
+    balance_warning: bool,
+    disabled: bool,
     available: bool,
     mode: &'static str,
     would_send: usize,
@@ -212,21 +229,23 @@ fn sending(store: &Store, send: SendHealth) -> Result<Sending> {
             .as_array()
             .expect("recent_sends returns an array")
         {
-            if row["mode"] != "shadow" {
+            if row["mode"] != "shadow" && row["mode"] != "live" {
                 continue;
             }
-            match row["status"].as_str() {
-                Some("Shadow") => would_send += 1,
-                Some("Skipped") => {
-                    *skips
-                        .entry(label(row["reason"].as_str().unwrap_or_default()))
-                        .or_default() += 1
-                }
-                _ => {}
+            if row["status"] == "Shadow" {
+                would_send += 1;
+            }
+            if let Some(reason) = row["reason"].as_str() {
+                *skips.entry(label(reason)).or_default() += 1
             }
         }
     }
     Ok(Sending {
+        live: send.mode == "live",
+        armed: send.armed,
+        armed_until_ms: send.armed_until_ms,
+        balance_warning: send.balance_warning,
+        disabled: send.disabled,
         available,
         mode: label(&send.mode),
         would_send,

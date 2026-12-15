@@ -89,7 +89,7 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
       <p>想定利益は金額が分かる清算の合計です。事後の試算も含みます。</p>
     </section>
     <section>
-      <div class="heading"><h2>送信の記録（模擬送信）</h2><p>直近100件の送信判断から集計</p></div>
+      <div class="heading"><h2>送信の記録</h2><p>直近100件の送信判断から集計</p></div>
       <div class="columns" id="sending"></div>
     </section>
     <section id="recent"><h2>直近の機会</h2><div id="history"></div></section>
@@ -128,7 +128,7 @@ function cards(data) {
     card("今日の清算", number(total)+"<span>件</span>", breakdown.join(" ・ ") || none),
     card("NodeReal の今月の使用量", nodereal ? number(nodereal.used_cu)+"<span>CU</span>" : unavailable,
       nodereal ? `残り ${number(nodereal.remaining_cu)} CU ・ ${time(nodereal.fetched_at_ms)} 取得` : "使用量と残りの記録がありません"),
-    card("送信モード", send.mode, send.available ? "実際の送信は行いません" : "送信の記録がありません")
+    card("送信モード", send.mode, send.live ? (send.disabled || send.stop_file ? "送信停止中" : send.armed ? "武装中" : "記録のみ") : send.available ? "実際の送信は行いません" : "送信の記録がありません")
   ].join("");
 }
 
@@ -180,6 +180,10 @@ function sending(s) {
   return `<div><h3>送るはずだった件数</h3><div class="value">${number(s.would_send)}<span>件</span></div>
     <h3>見送った理由</h3>${reasons.length ? "<ul>"+reasons.map(([name,n]) => item(name,number(n)+"件")).join("")+"</ul>" : empty(none)}</div>
     <div><h3>送信の安全装置</h3><ul>
+    ${item("送信モード", s.mode)}
+    ${s.live ? item("武装", s.armed ? "有効" : "無効") + item("武装期限（日本時間）", s.armed_until_ms ? time(s.armed_until_ms) : "なし") : ""}
+    ${s.disabled ? item("送信履歴の照合", "送信停止中", "bad") : ""}
+    ${s.balance_warning ? item("起動時のBNB残高", "200ドル超", "warn") : ""}
     ${item("連続失敗", s.failures+"回 / "+s.failure_limit+"回", s.failures >= s.failure_limit ? "bad" : "")}
     ${item("今日の失敗ガス代 / 上限", money(s.failed_gas_usd)+" / "+money(s.gas_limit_usd))}
     ${item("停止ファイル", s.stop_file ? "あり" : "なし", s.stop_file ? "bad" : "")}

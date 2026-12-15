@@ -45,6 +45,11 @@ fn every_displayed_code_has_a_japanese_label() {
     }
     assert_eq!(label("Unresolved"), "結果不明");
     for skip in [
+        Skip::NotArmed,
+        Skip::Disabled,
+        Skip::RepayCap,
+        Skip::GasCap,
+        Skip::Simulation,
         Skip::Gross,
         Skip::Gas,
         Skip::DailyLoss,
@@ -57,7 +62,12 @@ fn every_displayed_code_has_a_japanese_label() {
     ] {
         assert_ne!(label(skip.as_str()), UNKNOWN);
     }
-    for mode in [SendMode::Off, SendMode::Shadow, SendMode::Fork] {
+    for mode in [
+        SendMode::Off,
+        SendMode::Shadow,
+        SendMode::Fork,
+        SendMode::Live,
+    ] {
         assert_ne!(label(mode.as_str()), UNKNOWN);
     }
     assert_eq!(label("https://secret.invalid"), UNKNOWN);

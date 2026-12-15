@@ -1,6 +1,6 @@
 use super::*;
 use crate::notify::{Kind, Notifier};
-fn candidate() -> Candidate {
+pub(super) fn candidate() -> Candidate {
     Candidate {
         protocol: Protocol::Venus,
         borrower: Address::ZERO,

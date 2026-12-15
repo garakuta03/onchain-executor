@@ -1358,6 +1358,16 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let stop_file = cfg.state_dir.join("STOP");
     let sender = match cfg.send.0 {
         crate::send::SendMode::Off => None,
+        crate::send::SendMode::Live => Some(
+            crate::send::Sender::live(
+                cfg.live.context("live requires explicit SEND_MODE=live")?,
+                &db,
+                &stop_file,
+                cfg.send.1,
+                notifier.clone(),
+            )
+            .await?,
+        ),
         crate::send::SendMode::Shadow => Some(
             crate::send::Sender::shadow(&db, &stop_file, cfg.send.1)?
                 .with_notifier(notifier.clone()),

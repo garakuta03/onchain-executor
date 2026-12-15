@@ -16,6 +16,7 @@ pub const DEFAULT_MCP_PORT: u16 = 8787;
 
 pub struct Config {
     pub(crate) webhook: Option<crate::notify::Webhook>,
+    pub(crate) live: Option<crate::send::LiveConfig>,
     pub send: (SendMode, Limits),
     pub nodereal_account_api_key: Option<String>,
     pub archive_rpc_url: Option<String>,
@@ -26,14 +27,28 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> io::Result<Self> {
+        Self::load_mode(false)
+    }
+
+    pub fn load_for_run() -> io::Result<Self> {
+        Self::load_mode(true)
+    }
+
+    fn load_mode(run: bool) -> io::Result<Self> {
         let root = PathBuf::from(REPO_ROOT);
         let contents = env_file()?;
         let state_dir = root.join("state");
+        let send = send_settings(&contents, run)?;
+        let live = (send.0 == SendMode::Live)
+            .then(|| crate::send::LiveConfig::parse(&contents))
+            .transpose()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{err:#}")))?;
         Ok(Self {
+            live,
             webhook: server_setting(&contents, "WEBHOOK_URL")?
                 .map(crate::notify::Webhook::parse)
                 .transpose()?,
-            send: send_settings(&contents)?,
+            send,
             archive_rpc_url: archive_url(&contents)?,
             nodereal_account_api_key: account_key(&contents),
             log_dir: state_dir.join("logs"),
@@ -51,7 +66,7 @@ pub(crate) fn env_file() -> io::Result<String> {
 }
 
 // The read-only servers do not need RPC or send settings.
-fn server_setting(contents: &str, name: &str) -> io::Result<Option<String>> {
+pub(crate) fn server_setting(contents: &str, name: &str) -> io::Result<Option<String>> {
     match std::env::var(name) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(raw_setting(contents, name)?.map(str::to_owned)),
@@ -207,7 +222,19 @@ fn account_key_accepts_bare_or_portal_url_and_rejects_invalid_values() {
 
 #[test]
 fn send_settings_are_strict() {
-    assert_eq!(send_settings("").unwrap().0, SendMode::Off);
+    let (mode, limits) = send_settings("SEND_MODE=live", true).unwrap();
+    assert_eq!(mode, SendMode::Live);
+    assert_eq!((limits.max_repay_usd, limits.max_gas_gwei), (2000., 3.));
+    let (_, limits) = send_settings(
+        "SEND_MODE=live\nSEND_MAX_REPAY_USD=950\nSEND_MAX_GAS_GWEI=1.5",
+        true,
+    )
+    .unwrap();
+    assert_eq!((limits.max_repay_usd, limits.max_gas_gwei), (950., 1.5));
+    assert!(send_settings("SEND_MODE=fork", true).is_err());
+    assert!(send_settings("SEND_MODE=live\nSEND_MAX_REPAY_USD=NaN", true).is_err());
+    assert!(send_settings("SEND_MODE=live\nSEND_MAX_GAS_GWEI=-1", true).is_err());
+    assert_eq!(send_settings("", false).unwrap().0, SendMode::Off);
     for s in [
         "SEND_MODE=fork",
         "SEND_MODE=live",
@@ -216,7 +243,7 @@ fn send_settings_are_strict() {
         "SEND_MAX_FAILURES=-1",
         "SEND_DAILY_LOSS_USD=inf",
     ] {
-        assert!(send_settings(s).is_err())
+        assert!(send_settings(s, false).is_err())
     }
     let (mode, l) = send_settings(
         "SEND_MODE=shadow
@@ -224,6 +251,7 @@ fn send_settings_are_strict() {
          SEND_MAX_GAS_PERCENT=9
          SEND_MAX_FAILURES=2
          SEND_DAILY_LOSS_USD=4",
+        false,
     )
     .unwrap();
     assert_eq!(mode, SendMode::Shadow);
@@ -238,17 +266,18 @@ fn send_settings_are_strict() {
     );
 }
 
-fn send_settings(contents: &str) -> io::Result<(SendMode, Limits)> {
+fn send_settings(contents: &str, run: bool) -> io::Result<(SendMode, Limits)> {
     let invalid =
         |name: &str| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {name}"));
-    let mode = match setting(contents, "SEND_MODE")? {
-        None | Some("off") => SendMode::Off,
+    let mode = match server_setting(contents, "SEND_MODE")?.as_deref() {
+        Some("live") if run => SendMode::Live,
+        None | Some("" | "off") => SendMode::Off,
         Some("shadow") => SendMode::Shadow,
         _ => return Err(invalid("SEND_MODE")),
     };
     let mut l = Limits::default();
     let number = |name: &str, default: f64| -> io::Result<f64> {
-        let Some(value) = setting(contents, name)? else {
+        let Some(value) = server_setting(contents, name)?.filter(|v| !v.is_empty()) else {
             return Ok(default);
         };
         value
@@ -257,10 +286,14 @@ fn send_settings(contents: &str) -> io::Result<(SendMode, Limits)> {
             .filter(|n| n.is_finite() && *n >= 0.)
             .ok_or_else(|| invalid(name))
     };
+    if mode == SendMode::Live {
+        l.max_repay_usd = number("SEND_MAX_REPAY_USD", l.max_repay_usd)?;
+        l.max_gas_gwei = number("SEND_MAX_GAS_GWEI", l.max_gas_gwei)?;
+    }
     l.min_gross_usd = number("SEND_MIN_GROSS_USD", l.min_gross_usd)?;
     l.max_gas_ratio = number("SEND_MAX_GAS_PERCENT", l.max_gas_ratio * 100.)? / 100.;
     l.daily_loss_usd = number("SEND_DAILY_LOSS_USD", l.daily_loss_usd)?;
-    if let Some(n) = setting(contents, "SEND_MAX_FAILURES")? {
+    if let Some(n) = server_setting(contents, "SEND_MAX_FAILURES")?.filter(|v| !v.is_empty()) {
         l.max_failures = n.parse().map_err(|_| invalid("SEND_MAX_FAILURES"))?;
     }
     Ok((mode, l))

@@ -14,7 +14,7 @@ pub(crate) fn context(db: &Connection, now_ms: u64, borrower: Address) -> Result
             coalesce((SELECT max(id) FROM sends WHERE status='Success'),0))),
         (SELECT CASE WHEN count(*)=count(failed_gas_usd) THEN coalesce(sum(failed_gas_usd),0) END
             FROM sends WHERE status='Reverted' AND created_ms>=?1 AND created_ms<?2),
-        (SELECT max(created_ms) FROM sends WHERE borrower=?3 AND status!='Skipped')";
+        (SELECT max(created_ms) FROM sends WHERE borrower=?3 AND status!='Skipped' AND NOT (mode='live' AND status='Shadow'))";
     Ok(db.query_row(
         sql,
         params![day, day + 86_400_000, borrower.as_slice()],
@@ -39,6 +39,7 @@ pub(super) fn record(
     skip: Option<Skip>,
 ) -> Result<i64> {
     let status = match (skip, mode) {
+        (Some(Skip::NotArmed | Skip::Disabled), SendMode::Live) => Status::Shadow,
         (Some(_), _) => Status::Skipped,
         (_, SendMode::Shadow) => Status::Shadow,
         _ => Status::Pending,

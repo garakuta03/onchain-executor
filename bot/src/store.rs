@@ -887,6 +887,7 @@ fn read_actual(row: &Row<'_>) -> Result<ActualLiquidation> {
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS send_live(singleton INTEGER PRIMARY KEY CHECK(singleton=1),balance_warning INTEGER NOT NULL,disabled INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS send_runtime(singleton INTEGER PRIMARY KEY CHECK(singleton=1),mode TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (
  id INTEGER PRIMARY KEY, mode TEXT NOT NULL, created_ms INTEGER NOT NULL, block INTEGER NOT NULL,

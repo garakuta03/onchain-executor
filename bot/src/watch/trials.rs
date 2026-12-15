@@ -1,5 +1,5 @@
 use super::{Key, elapsed_ms, log, now_ms};
-use crate::send::{Candidate, Sender};
+use crate::send::{Candidate, Sender, Submitted};
 use crate::{
     abi::Contracts,
     borrowers::{Position, load_accounts_until},
@@ -460,13 +460,18 @@ fn outcome(records: &[TrialRecord]) -> Outcome {
     }
 }
 
-async fn submit_best(sender: Option<&Sender>, records: &[TrialRecord], head: u64) -> Result<()> {
+async fn submit_best<'a>(
+    sender: Option<&'a Sender>,
+    records: &[TrialRecord],
+    head: u64,
+) -> Result<Option<(&'a Sender, i64)>> {
     if let Some(sender) = sender
         && let Some(rec) = best(records).filter(|r| r.net_usd.is_some_and(|n| n > 0.))
+        && let Submitted::Sent { id, .. } = sender.submit(Candidate::from(rec), head).await?
     {
-        sender.submit(Candidate::from(rec), head).await?;
+        return Ok(Some((sender, id)));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) async fn run(
@@ -480,6 +485,7 @@ pub(super) async fn run(
 ) -> Result<()> {
     let store = Store::open(db)?;
     let mut running = FuturesUnordered::new();
+    let mut receipts = FuturesUnordered::new();
     let mut caches: Vec<_> = (0..CONCURRENCY).map(|_| TrialCache::default()).collect();
     loop {
         while !caches.is_empty() {
@@ -503,8 +509,10 @@ pub(super) async fn run(
         tokio::select! {
             Some(Completed {job, cache, outcome, records, elapsed, exclusions}) = running.next() => {
                 let head = latest.borrow().as_ref().map_or(0, |(_, h)| h.number);
-                if let Err(err) = submit_best(sender, &records, head).await {
-                    log(logger, "send", json!({"block": job.block}), Some(&err.to_string()));
+                match submit_best(sender, &records, head).await {
+                    Ok(Some((sender, id))) => receipts.push(sender.settle(id)),
+                    Ok(None) => {},
+                    Err(err) => log(logger, "send", json!({"block": job.block}), Some(&err.to_string())),
                 }
                 if matches!(outcome, Outcome::Unavailable) && !records.is_empty() {
                     store.record_watch_reason(job.key.0, job.key.1, job.block, "rpc_error")?;
@@ -522,6 +530,11 @@ pub(super) async fn run(
                 log(logger, "trial_job", json!({"state_block": job.block,
                     "protocol": job.key.0.as_str(), "borrower": job.key.1,
                     "elapsed_ms": elapsed, "records": records.len()}), None);
+            }
+            Some(result) = receipts.next() => {
+                if let Err(err) = result {
+                    log(logger, "settle", json!({}), Some(&err.to_string()));
+                }
             }
             _ = trials.changed.notified() => {}
         }

@@ -30,9 +30,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Arm live sending for 1 to 72 hours.
+    SendArm {
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=72))]
+        hours: u64,
+    },
+    /// Immediately revoke live sending.
+    SendDisarm,
     /// Clear the consecutive revert count. UTC gas losses remain.
     SendReset,
-    /// Compare the unresolved nonce with the public chain before releasing.
+    /// Compare the unresolved nonce with the chain before releasing.
     SendRelease {
         #[arg(long)]
         confirm: bool,
@@ -73,6 +80,11 @@ async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     let state = Path::new(REPO_ROOT).join("state");
     let command = match command {
+        Command::SendArm { hours } => {
+            println!("Armed until Unix ms {}", bot::send::arm(&state, hours)?);
+            return Ok(());
+        }
+        Command::SendDisarm => return bot::send::disarm(&state),
         Command::Dashboard { port } => {
             return bot::dashboard::serve(state.join("bot.sqlite"), port).await;
         }
@@ -89,6 +101,35 @@ async fn main() -> Result<()> {
             return result;
         }
         Command::Report { from, to } => return owner_report(&state, from, to),
+
+        Command::SendReset => return Store::open(state.join("bot.sqlite"))?.reset_failures(),
+        Command::SendRelease { confirm } => {
+            let store = Store::open(state.join("bot.sqlite"))?;
+            let (id, signer, nonce) = store.unresolved_send()?.context("no unresolved send")?;
+            let chain = if store.is_live_send(id)? {
+                bot::send::live_nonce(signer).await?
+            } else {
+                let rpc = Rpc::public(
+                    PUBLIC_RPC_URLS.map(String::from).to_vec(),
+                    Logger::new(&state.join("logs"), vec![]),
+                );
+                let result = rpc
+                    .call("eth_getTransactionCount", json!([signer, "latest"]))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("public nonce lookup failed"))?;
+                u64::from_str_radix(
+                    result
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("0x"))
+                        .context("invalid chain nonce")?,
+                    16,
+                )?
+            };
+            println!("Send {id}, stored nonce {nonce}, chain nonce {chain}");
+            ensure!(confirm, "review the nonces and pass --confirm to release");
+            return store.release_send(id);
+        }
+        Command::Run => return bot::watch::run(Config::load_for_run()?).await,
         other => other,
     };
     let config = Config::load()?;
@@ -97,30 +138,9 @@ async fn main() -> Result<()> {
         config.archive_rpc_url.iter().cloned().collect(),
     );
     let run_soak = match command {
-        Command::SendReset => return Store::open(state.join("bot.sqlite"))?.reset_failures(),
-        Command::SendRelease { confirm } => {
-            let store = Store::open(state.join("bot.sqlite"))?;
-            let (id, signer, nonce) = store.unresolved_send()?.context("no unresolved send")?;
-            let rpc = Rpc::public(PUBLIC_RPC_URLS.map(String::from).to_vec(), logger);
-            let result = rpc
-                .call("eth_getTransactionCount", json!([signer, "latest"]))
-                .await
-                .map_err(|_| anyhow::anyhow!("public nonce lookup failed"))?;
-            let chain = u64::from_str_radix(
-                result
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("0x"))
-                    .context("invalid chain nonce")?,
-                16,
-            )?;
-            println!("Send {id}, stored nonce {nonce}, public chain nonce {chain}");
-            ensure!(confirm, "review the nonces and pass --confirm to release");
-            return store.release_send(id);
-        }
-        Command::Run => return bot::watch::run(config).await,
         Command::Backfill => return backfill(&config, &logger).await,
         Command::Doctor { soak } => soak,
-        Command::Dashboard { .. } | Command::Mcp { .. } | Command::Report { .. } => unreachable!(),
+        _ => unreachable!(),
     };
     let public = PUBLIC_RPC_NAMES
         .into_iter()
