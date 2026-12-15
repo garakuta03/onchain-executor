@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-alloy = { version = "2.8", default-features = false, features = ["std", "sol-types", "rpc-types"] }
+alloy = { version = "2.8", default-features = false, features = ["std", "sol-types", "rpc-types", "consensus", "eips", "signer-local"] }
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4.6", features = ["derive"] }
