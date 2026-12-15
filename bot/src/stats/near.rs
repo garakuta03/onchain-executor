@@ -90,7 +90,7 @@ pub fn near(store: &Store, now_ms: u64, limit: u32) -> Result<NearList> {
     let mut accounts = Vec::with_capacity(rows.len());
     for (protocol, borrower, health, debt_usd, assets, checked_ms) in rows {
         let mut names = Vec::new();
-        for asset in assets.chunks_exact(20) {
+        for asset in assets.as_chunks::<20>().0 {
             let mut found = symbol.query(params![protocol, asset])?;
             names.push(match found.next()? {
                 Some(row) => row.get(0)?,
