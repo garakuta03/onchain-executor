@@ -7,6 +7,7 @@ use crate::{
     judge::{self, Tier, WatchEntry, WatchList},
     log::{Logger, utc_day},
     matcher,
+    notify::{Kind, Notifier},
     rpc::{Head, Rpc, subscribe_observed},
     store::{Protocol, Store},
 };
@@ -1246,6 +1247,85 @@ async fn telemetry(runtime: &Runtime, probes: &[(&str, Rpc)]) -> Result<()> {
     }
 }
 
+// 09:00 JST is midnight UTC, also the send loss accounting boundary.
+const DAY_MS: u64 = 86_400_000;
+
+fn summary(db: &Path, day: u64) -> rusqlite::Result<String> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.query_row(
+        "SELECT count(*) FILTER (WHERE status='Success'),
+                count(*) FILTER (WHERE status='Reverted'),
+                count(*) FILTER (WHERE status IN ('Pending','Unknown')),
+                count(*) FILTER (WHERE status='Shadow'),
+                coalesce(sum(failed_gas_usd),0)
+         FROM sends WHERE created_ms>=? AND created_ms<?",
+        [(day * DAY_MS) as i64, ((day + 1) * DAY_MS) as i64],
+        |row| {
+            Ok(format!(
+                "{} UTC success={} failed={} unresolved={} shadow={} failed gas USD={:.2}",
+                utc_day(day),
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, f64>(4)?
+            ))
+        },
+    )
+}
+
+fn summary_due(last_day: &mut u64, now: u64) -> Option<u64> {
+    let day = now / DAY_MS;
+    if day <= *last_day {
+        return None;
+    }
+    *last_day = day;
+    Some(day - 1)
+}
+
+fn check_silence(notifier: &Notifier, now: u64, received: u64) {
+    let silence = now.saturating_sub(received);
+    if silence > 120_000 {
+        notifier.notify(Kind::Silence, &format!("No blocks for {}s", silence / 1000));
+    }
+}
+
+async fn monitor(notifier: &Notifier, latest: watch::Receiver<Latest>, db: &Path, stop: &Path) {
+    if !notifier.enabled() {
+        return std::future::pending().await;
+    }
+    notifier.notify(Kind::Startup, "Bot started");
+    let started = now_ms();
+    let mut day = started / DAY_MS;
+    let mut tick = time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut stopped = false;
+    loop {
+        tick.tick().await;
+        let now = now_ms();
+        let received = latest
+            .borrow()
+            .as_ref()
+            .map_or(started, |(_, head)| head.received_ms);
+        check_silence(notifier, now, received);
+        if let Some(previous) = summary_due(&mut day, now) {
+            let path = db.to_owned();
+            if let Ok(Ok(text)) =
+                tokio::task::spawn_blocking(move || summary(&path, previous)).await
+            {
+                notifier.notify(Kind::Summary, &text);
+            }
+        }
+        if let Ok(present) = tokio::fs::try_exists(stop).await {
+            if present && !stopped {
+                notifier.notify(Kind::Stop, "STOP file present");
+            }
+            stopped = present;
+        }
+    }
+}
+
 pub async fn run(cfg: Config) -> Result<()> {
     run_with_blocks(cfg, None).await
 }
@@ -1274,13 +1354,14 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let contracts = Contracts::load(&runtime.rpc, &cfg.out_dir).await?;
     #[cfg(unix)]
     let mut terminate = termination_signal()?;
+    let notifier = Notifier::start(cfg.webhook);
+    let stop_file = cfg.state_dir.join("STOP");
     let sender = match cfg.send.0 {
         crate::send::SendMode::Off => None,
-        crate::send::SendMode::Shadow => Some(crate::send::Sender::shadow(
-            &db,
-            &cfg.state_dir.join("STOP"),
-            cfg.send.1,
-        )?),
+        crate::send::SendMode::Shadow => Some(
+            crate::send::Sender::shadow(&db, &stop_file, cfg.send.1)?
+                .with_notifier(notifier.clone()),
+        ),
         crate::send::SendMode::Fork => anyhow::bail!("fork is test-only"),
     };
     runtime.store.connection().execute(
@@ -1342,6 +1423,7 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let final_head = latest.clone();
     log(&runtime.logger, "start", json!({}), None);
     let outcome = tokio::select! {
+        _ = monitor(&notifier, final_head.clone(), &db, &stop_file) => Ok(()),
         result = async { tokio::try_join!(
             receive_heads(&runtime, send, blocks),
             process(&runtime, latest.clone()),
@@ -1390,6 +1472,41 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
 mod tests {
     use super::*;
     use alloy::primitives::B256;
+
+    #[test]
+    fn watchdog_and_jst_summary_boundaries() {
+        let (notifier, mut alerts) = Notifier::capture();
+        check_silence(&notifier, 121_000, 1000);
+        assert!(alerts.try_recv().is_err());
+        check_silence(&notifier, 121_001, 1000);
+        assert_eq!(alerts.try_recv().unwrap().0, Kind::Silence);
+        let mut day = 1;
+        assert_eq!(summary_due(&mut day, 2 * DAY_MS - 1), None);
+        assert_eq!(summary_due(&mut day, 2 * DAY_MS), Some(1));
+        assert_eq!(summary_due(&mut day, 2 * DAY_MS + 1), None);
+        assert_eq!(summary_due(&mut day, 3 * DAY_MS + 1), Some(2));
+    }
+
+    #[test]
+    fn summary_counts_only_the_completed_day() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("notify-summary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("test.sqlite");
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(
+            "CREATE TABLE sends(created_ms INTEGER, status TEXT, failed_gas_usd REAL);
+            INSERT INTO sends VALUES (86399999,'Success',NULL),(86400000,'Success',NULL),
+            (86400001,'Reverted',1.25),(86400002,'Unknown',NULL),(86400003,'Shadow',NULL),
+            (172800000,'Reverted',3.5);",
+        )?;
+        assert_eq!(
+            summary(&path, 1)?,
+            "1970-01-02 UTC success=1 failed=1 unresolved=1 shadow=1 failed gas USD=1.25"
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test]

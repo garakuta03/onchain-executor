@@ -15,6 +15,7 @@ pub const MCP_HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
 pub const DEFAULT_MCP_PORT: u16 = 8787;
 
 pub struct Config {
+    pub(crate) webhook: Option<crate::notify::Webhook>,
     pub send: (SendMode, Limits),
     pub nodereal_account_api_key: Option<String>,
     pub archive_rpc_url: Option<String>,
@@ -29,6 +30,9 @@ impl Config {
         let contents = env_file()?;
         let state_dir = root.join("state");
         Ok(Self {
+            webhook: server_setting(&contents, "WEBHOOK_URL")?
+                .map(crate::notify::Webhook::parse)
+                .transpose()?,
             send: send_settings(&contents)?,
             archive_rpc_url: archive_url(&contents)?,
             nodereal_account_api_key: account_key(&contents),

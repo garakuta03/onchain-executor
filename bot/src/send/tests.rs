@@ -1,4 +1,5 @@
 use super::*;
+use crate::notify::{Kind, Notifier};
 fn candidate() -> Candidate {
     Candidate {
         protocol: Protocol::Venus,
@@ -208,7 +209,8 @@ async fn fork_lifecycle() -> Result<()> {
     let open = || Sender::fake(reply.clone(), key.clone(), &db, &stop, limits);
     assert!(open().await.is_err());
     state.lock().unwrap()["web3_clientVersion"] = json!("anvil/v1");
-    let sender = open().await?;
+    let (notifier, mut alerts) = Notifier::capture();
+    let sender = open().await?.with_notifier(notifier);
     let store = Store::open(&db)?;
     let status = || {
         store.connection().query_row(
@@ -222,6 +224,8 @@ async fn fork_lifecycle() -> Result<()> {
     assert!(!format!("{err:?}").contains("secret-url"));
     assert_eq!(status()?, "Pending");
     assert_eq!(sender.settle(1).await?, Status::Unknown);
+    assert_eq!(alerts.try_recv()?.0, Kind::Unknown);
+    assert_eq!(alerts.try_recv()?.0, Kind::Unknown);
     assert_eq!(
         sender.submit(candidate(), 10).await?,
         Submitted::Skipped(Skip::InFlight)
@@ -250,8 +254,13 @@ async fn fork_lifecycle() -> Result<()> {
         "112"
     );
     state.lock().unwrap()["eth_getTransactionReceipt"] = json!({"status":"0x0","gasUsed":"0xc350"});
+    let (kind, text) = alerts.try_recv()?;
+    assert_eq!(kind, Kind::Sent);
+    assert!(text.contains("0x0000…0000"));
+    assert!(!text.contains(&Address::ZERO.to_string()));
     drop(sender);
-    let sender = open().await?;
+    let (notifier, mut alerts) = Notifier::capture();
+    let sender = open().await?.with_notifier(notifier);
     assert_eq!(status()?, "Reverted");
     let history = context(store.connection(), crate::stats::now_ms(), Address::ZERO)?;
     assert_eq!(history.consecutive_failures, 1);
@@ -285,6 +294,9 @@ async fn fork_lifecycle() -> Result<()> {
     });
     sender.recover().await?;
     assert_eq!(status()?, "Success");
+    for kind in [Kind::Sent, Kind::Sent, Kind::Success] {
+        assert_eq!(alerts.try_recv()?.0, kind);
+    }
     assert_eq!(
         store.connection().query_row(
             "SELECT profit FROM sends WHERE status='Success'",
@@ -293,6 +305,16 @@ async fn fork_lifecycle() -> Result<()> {
         )?,
         "42"
     );
+    state.lock().unwrap()["eth_getTransactionCount"] = json!("0x3");
+    state.lock().unwrap()["eth_getTransactionReceipt"] = json!({"status":"0x0","gasUsed":"0xc350"});
+    let Submitted::Sent { id, .. } = sender.submit(candidate(), 10).await? else {
+        panic!("expected a send");
+    };
+    sender.recover().await?;
+    assert_eq!(alerts.try_recv()?.0, Kind::Sent);
+    let (kind, text) = alerts.try_recv()?;
+    assert_eq!(kind, Kind::Failed);
+    assert!(text.contains(&format!("Send {id} ")));
     let log = std::fs::read_dir(dir.join("logs"))?.next().unwrap()?.path();
     assert!(std::fs::read_to_string(log)?.contains("balance_above_200_usd"));
     for file in std::fs::read_dir(&dir)?.chain(std::fs::read_dir(dir.join("logs"))?) {
@@ -317,7 +339,8 @@ async fn stop_and_unreadable_history_fail_closed() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("closed-{}", crate::stats::now_ms()));
     let db = dir.join("bot.sqlite");
     let stop = dir.join("STOP");
-    let sender = Sender::shadow(&db, &stop, Limits::default())?;
+    let (notifier, mut alerts) = Notifier::capture();
+    let sender = Sender::shadow(&db, &stop, Limits::default())?.with_notifier(notifier);
     let store = Store::open(&db)?;
     std::fs::write(&stop, [])?;
     for _ in 0..2 {
@@ -334,7 +357,34 @@ async fn stop_and_unreadable_history_fail_closed() -> Result<()> {
     let report = crate::stats::recent_sends(&store, 20)?;
     assert_eq!(report["skip_counts"]["stop_file"], 1);
     assert_eq!(report["sends"][0]["mode"], "shadow");
-    std::fs::remove_file(stop)?;
+    assert_eq!(alerts.try_recv()?.0, Kind::Stop);
+    std::fs::remove_file(&stop)?;
+    for (limits, reason, kind) in [
+        (
+            Limits {
+                daily_loss_usd: 2.,
+                ..Limits::default()
+            },
+            Skip::DailyLoss,
+            Kind::DailyLoss,
+        ),
+        (
+            Limits {
+                max_failures: 0,
+                ..Limits::default()
+            },
+            Skip::Failures,
+            Kind::Failures,
+        ),
+    ] {
+        let (notifier, mut alerts) = Notifier::capture();
+        let sender = Sender::shadow(&db, &stop, limits)?.with_notifier(notifier);
+        assert_eq!(
+            sender.submit(candidate(), 10).await?,
+            Submitted::Skipped(reason)
+        );
+        assert_eq!(alerts.try_recv()?.0, kind);
+    }
     store.connection().execute("DROP TABLE send_reset", [])?;
     assert_eq!(
         sender.submit(candidate(), 10).await?,

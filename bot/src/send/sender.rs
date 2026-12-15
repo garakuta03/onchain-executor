@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     abi::{AaveV3Liquidator, VenusLiquidator},
     log::Logger,
+    notify::{Kind, Notifier},
     stats::now_ms,
 };
 use alloy::{
@@ -34,6 +35,7 @@ pub enum Submitted {
     Sent { id: i64, tx_hash: B256 },
 }
 pub struct Sender {
+    notifier: Notifier,
     db: PathBuf,
     stop: PathBuf,
     limits: Limits,
@@ -172,6 +174,25 @@ pub(super) fn minimum(c: &Candidate) -> Result<U256> {
 }
 
 impl Sender {
+    pub(crate) fn with_notifier(mut self, notifier: Notifier) -> Self {
+        self.notifier = notifier;
+        self
+    }
+
+    fn report(&self, kind: Kind, id: i64, borrower: Address) {
+        if self.notifier.enabled() {
+            let addr = format!("{borrower:#x}");
+            self.notifier.notify(
+                kind,
+                &format!(
+                    "Send {id} {kind:?} borrower {}…{}",
+                    &addr[..6],
+                    &addr[addr.len() - 4..]
+                ),
+            );
+        }
+    }
+
     pub fn shadow(db: &Path, stop_file: &Path, limits: Limits) -> Result<Self> {
         Store::open(db)?;
         Ok(Self {
@@ -179,6 +200,7 @@ impl Sender {
             stop: stop_file.into(),
             limits,
             fork: None,
+            notifier: Notifier::default(),
         })
     }
     pub async fn fork(
@@ -349,6 +371,14 @@ impl Sender {
             };
             if let Err(reason) = decision {
                 tx.commit()?;
+                match reason {
+                    Skip::Stop => self.notifier.notify(Kind::Stop, "STOP file present"),
+                    Skip::DailyLoss => self.notifier.notify(Kind::DailyLoss, "Daily loss limit"),
+                    Skip::Failures => self
+                        .notifier
+                        .notify(Kind::Failures, "Consecutive failure limit"),
+                    _ => {}
+                }
                 return Ok(Submitted::Skipped(reason));
             }
             let Some((f, nonce)) = prepared else {
@@ -371,8 +401,24 @@ impl Sender {
             tx.commit()?;
             (f, id, raw, hash)
         };
-        let result = fork.call("eth_sendRawTransaction", json!([raw])).await?;
-        ensure!(result == json!(tx_hash), "unexpected transaction hash");
+        let result = fork
+            .call("eth_sendRawTransaction", json!([raw]))
+            .await
+            .and_then(|hash| {
+                ensure!(hash == json!(tx_hash), "unexpected transaction hash");
+                Ok(())
+            });
+        // A failed RPC response leaves the reservation Pending until reconciliation.
+        self.report(
+            if result.is_ok() {
+                Kind::Sent
+            } else {
+                Kind::Unknown
+            },
+            id,
+            c.borrower,
+        );
+        result?;
         Ok(Submitted::Sent { id, tx_hash })
     }
     async fn check(&self, id: i64, recover: bool) -> Result<Option<Status>> {
@@ -445,6 +491,15 @@ impl Sender {
             ],
         )?;
         ensure!(changed == 1, "send already resolved");
+        self.report(
+            if status == Status::Success {
+                Kind::Success
+            } else {
+                Kind::Failed
+            },
+            id,
+            borrower,
+        );
         Ok(Some(status))
     }
     pub async fn settle(&self, id: i64) -> Result<Status> {
@@ -465,6 +520,8 @@ impl Sender {
                     [id],
                 )?;
                 ensure!(changed == 1, "send already resolved");
+                self.notifier
+                    .notify(Kind::Unknown, &format!("Send {id} Unknown"));
                 Ok(Status::Unknown)
             }
         }

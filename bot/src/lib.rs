@@ -7,6 +7,7 @@ pub mod log;
 pub mod matcher;
 pub mod mcp;
 mod nodereal;
+mod notify;
 pub mod rpc;
 pub mod send;
 pub mod stats;
