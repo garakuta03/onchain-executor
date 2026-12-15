@@ -18,6 +18,7 @@ use tokio_tungstenite::{
     tungstenite::{Error as WsError, Message, protocol::CloseFrame},
 };
 
+const ENDPOINT_COOLDOWN: Duration = Duration::from_secs(5);
 pub const LAG_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,6 +78,7 @@ pub struct Rpc {
     client: reqwest::Client,
     logger: Logger,
     usage: Mutex<BTreeMap<String, u64>>,
+    cooldowns: Mutex<BTreeMap<String, BTreeMap<usize, Instant>>>,
     archive: bool,
     archive_budget: Option<(Mutex<crate::store::Store>, bool)>,
     matcher_budget_denials: AtomicU64,
@@ -100,6 +102,7 @@ impl Rpc {
                 .expect("failed to initialize RPC HTTP client"),
             logger,
             usage: Mutex::new(BTreeMap::new()),
+            cooldowns: Mutex::default(),
             archive: false,
             archive_budget: None,
             matcher_budget_denials: AtomicU64::new(0),
@@ -239,13 +242,30 @@ impl Rpc {
         self.call_timed_from("eth_call", params, self.batch_start()).await.map(|(value, _)| value)
     }
 
+    fn endpoint_order(&self, method: &str, start: usize, now: Instant) -> Vec<usize> {
+        let order = (start..self.urls.len()).chain(0..start);
+        let cooldowns = self.cooldowns.lock().unwrap();
+        let Some(deadlines) = cooldowns.get(method) else {
+            return order.collect();
+        };
+        let ready: Vec<_> = order
+            .clone()
+            .filter(|i| deadlines.get(i).is_none_or(|&until| now >= until))
+            .collect();
+        if ready.is_empty() {
+            order.collect()
+        } else {
+            ready
+        }
+    }
+
     async fn call_timed_from(&self, method: &str, params: Value, start: usize) -> Result<(Value, Duration), RpcError> {
         let mut elapsed = Duration::ZERO;
         let value = call_with_failover(
             self.urls.len(),
             self.archive_heavy(method),
-            async |offset| {
-                let endpoint = (start + offset) % self.urls.len();
+            || self.endpoint_order(method, start, Instant::now()),
+            async |endpoint| {
                 let (result, duration) = self
                     .logged_attempt(endpoint, method, &params, json!({"endpoint": endpoint}))
                     .await;
@@ -302,6 +322,14 @@ impl Rpc {
         let result = self.attempt(url, method, &request).await;
         let elapsed = start.elapsed();
         if let Err(failure) = &result {
+            if !self.archive && matches!(failure.error, RpcError::Rate | RpcError::Transport) {
+                self.cooldowns
+                    .lock()
+                    .unwrap()
+                    .entry(method.to_owned())
+                    .or_default()
+                    .insert(endpoint, Instant::now() + ENDPOINT_COOLDOWN);
+            }
             input["http_status"] = json!(failure.http_status);
             input["rpc_code"] = json!(failure.rpc_code);
             input["category"] = json!(failure.error.category());
@@ -369,6 +397,7 @@ impl Rpc {
 async fn call_with_failover<T>(
     endpoints: usize,
     retry_transient: bool,
+    order: impl Fn() -> Vec<usize>,
     mut attempt: impl AsyncFnMut(usize) -> Result<T, RpcError>,
 ) -> Result<T, RpcError> {
     let mut last_error = RpcError::Transport;
@@ -377,7 +406,8 @@ async fn call_with_failover<T>(
     loop {
         let mut saw_lag = false;
         let mut history_unavailable = 0;
-        for endpoint in 0..endpoints {
+        // Refresh after a lag retry, but count history failures against all configured URLs.
+        for endpoint in order() {
             match attempt(endpoint).await {
                 Err(error @ (RpcError::Transport | RpcError::Rate | RpcError::Lagging)) => {
                     saw_lag |= error == RpcError::Lagging;
@@ -773,6 +803,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cooldown_skips_only_the_rejecting_method_and_preserves_history_quorum() {
+        for message in ["too many requests", "max addresses or topics per search position"] {
+            let attempts = AtomicU64::new(0);
+            let mut rpc = Rpc::fake(logger("cooldown"), move |_| {
+                match attempts.fetch_add(1, Ordering::Relaxed) {
+                    0 => json!({"error": {"message": message}}),
+                    1 => json!({"result": []}),
+                    _ => json!({"error": {"message": "pruned history unavailable"}}),
+                }
+            });
+            rpc.urls = vec!["a".into(), "b".into()];
+            rpc.call("eth_getLogs", json!([])).await.unwrap();
+            assert_eq!(
+                rpc.call("eth_getLogs", json!([])).await,
+                Err(RpcError::Transport)
+            );
+            assert_eq!(rpc.usage(), [("eth_getLogs".into(), 3)]);
+            let now = Instant::now();
+            assert_eq!(rpc.endpoint_order("eth_getLogs", 0, now), [1]);
+            assert_eq!(
+                rpc.endpoint_order("eth_getLogs", 0, now + Duration::from_secs(5)),
+                [0, 1]
+            );
+            assert_eq!(rpc.call("eth_call", json!([])).await, Err(RpcError::Lagging));
+            assert_eq!(rpc.usage()[0], ("eth_call".into(), 4));
+        }
+    }
+
+    #[tokio::test]
+    async fn cooldown_falls_back_to_all_when_every_endpoint_is_cooling() {
+        let mut rpc = Rpc::fake(logger("all-cooling"), |_| {
+            json!({"error": {"code": 429, "message": "too many requests"}})
+        });
+        rpc.urls = vec!["a".into(), "b".into()];
+        for _ in 0..2 {
+            assert_eq!(rpc.call("eth_call", json!([])).await, Err(RpcError::Rate));
+        }
+        assert_eq!(rpc.usage(), [("eth_call".into(), 4)]);
+    }
+
+    #[tokio::test]
     async fn heavy_batches_rotate_endpoints_and_keep_rate_failover() {
         let dir = std::env::temp_dir().join(format!("bot-rpc-heavy-{}", std::process::id()));
         let attempts = AtomicU64::new(0);
@@ -803,7 +874,7 @@ mod tests {
         let body = json!({"error": {"code": -32000,
             "message": "exceed max addresses or topics per search position"}});
         let mut seen = Vec::new();
-        let result = call_with_failover(2, false, async |endpoint| {
+        let result = call_with_failover(2, false, || vec![0, 1], async |endpoint| {
             seen.push(endpoint);
             if endpoint == 0 {
                 decode_response(200, body.clone(), &[], "eth_getLogs").map_err(|error| error.error)
@@ -1049,7 +1120,7 @@ mod review_tests {
     async fn lag_tries_each_endpoint_then_retries_once_after_delay() {
         let mut calls = Vec::new();
         let start = tokio::time::Instant::now();
-        let result = call_with_failover(2, false, |endpoint| {
+        let result = call_with_failover(2, false, || vec![0, 1], |endpoint| {
             calls.push((endpoint, start.elapsed()));
             std::future::ready(if calls.len() == 3 {
                 Ok(json!("ready"))
@@ -1070,7 +1141,7 @@ mod review_tests {
 
         let mut calls = 0;
         assert_eq!(
-            call_with_failover(2, false, |_| {
+            call_with_failover(2, false, || vec![0, 1], |_| {
                 calls += 1;
                 std::future::ready(Err::<(), _>(RpcError::Lagging))
             })

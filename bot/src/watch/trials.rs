@@ -47,7 +47,7 @@ struct Policy {
     position: u64,
     static_failure: Option<Fingerprint>,
     debt_exclusions: Option<DebtExclusions>,
-    all_debts_excluded: bool,
+    price_retry_at: u64,
 }
 
 type Fingerprint = [Vec<(Address, U256)>; 2];
@@ -135,9 +135,7 @@ impl Queue {
             || self.policies.get(&job.key).is_some_and(|policy| {
                 now < policy.until
                     && job.position <= policy.position
-                    && (policy.static_failure.is_some()
-                        || policy.all_debts_excluded
-                        || job.price <= policy.price)
+                    && (now < policy.price_retry_at || job.price <= policy.price)
             })
         {
             return false;
@@ -199,13 +197,16 @@ impl Queue {
             return;
         }
         let policy = self.policies.entry(job.key).or_default();
-        if job.price > policy.price || job.position > policy.position {
+        if job.position > policy.position {
             policy.failures = 0;
         }
         policy.price = job.price;
         policy.position = job.position;
         policy.static_failure = None;
-        policy.all_debts_excluded = matches!(outcome, Outcome::NoSupportedDebt);
+        let position_only = matches!(
+            outcome,
+            Outcome::Static(_) | Outcome::NoSupportedDebt | Outcome::Dust
+        );
         let delay = match outcome {
             Outcome::Static(position) => {
                 policy.static_failure = Some(position);
@@ -222,8 +223,16 @@ impl Queue {
             }
             Outcome::Unavailable => 3_000,
             Outcome::NoSupportedDebt => 10_000,
+            Outcome::Dust => 300_000,
         };
         policy.until = now + delay;
+        policy.price_retry_at = if position_only {
+            policy.until
+        } else if policy.failures > 5 {
+            now + 3_000
+        } else {
+            now
+        };
     }
 
     fn minimum_block(&self) -> u64 {
@@ -302,6 +311,7 @@ pub(super) fn record_drop(store: &Store, jobs: impl IntoIterator<Item = Job>) ->
 }
 
 enum Outcome {
+    Dust,
     Static(Fingerprint),
     Unprofitable,
     Profitable,
@@ -366,6 +376,9 @@ async fn execute(
             Ok(_) => return (Outcome::Unavailable, Vec::new()),
             Err((_, error)) => return (Outcome::Unavailable, vec![failed(job, started, error)]),
         };
+        if is_dust(&account.position) {
+            return (Outcome::Dust, Vec::new());
+        }
         let fingerprint = fingerprint(&account.position);
         if let Some(cached) = cached.filter(|cached| same_position(cached, &fingerprint)) {
             return (Outcome::Static(cached), Vec::new());
@@ -411,6 +424,10 @@ async fn execute(
         elapsed: elapsed_ms(start),
         exclusions,
     }
+}
+
+fn is_dust(position: &Position) -> bool {
+    position.collaterals.iter().all(|&(_, _, usd)| usd < 500.0)
 }
 
 fn no_pair(job: Job, started: u64, position: &Position) -> Option<TrialRecord> {
@@ -546,6 +563,53 @@ mod tests {
         queue.take();
         queue.finish(a, Outcome::Unprofitable, 4300);
         assert!(queue.offer(Job { position: 2, ..a }, 4301));
+    }
+
+    #[test]
+    fn price_bumps_preserve_backoff_and_slow_after_five_losses() {
+        let mut queue = Queue::default();
+        let mut j = job(1, 1, 800.0);
+        for loss in 1..=6 {
+            let finished = 1000 * loss;
+            queue.finish(j, Outcome::Unprofitable, finished);
+            j.price += 1;
+            if loss <= 5 {
+                assert!(queue.offer(j, finished + 1));
+                queue.take().unwrap();
+            }
+        }
+        assert!(!queue.offer(j, 8999));
+        assert!(queue.offer(j, 9000));
+        queue.take().unwrap();
+        queue.finish(j, Outcome::Unprofitable, 9100);
+        j.position += 1;
+        assert!(queue.offer(j, 9101));
+        queue.take().unwrap();
+        queue.finish(j, Outcome::Unprofitable, 9200);
+        assert_eq!(queue.policies[&j.key].failures, 1);
+        queue.finish(j, Outcome::Profitable, 9300);
+        assert_eq!(queue.policies[&j.key].failures, 0);
+    }
+
+    #[test]
+    fn dust_waits_five_minutes_then_rechecks_single_collateral_values() {
+        let mut position = Position::default();
+        assert!(is_dust(&position));
+        position.collaterals = vec![
+            (Address::ZERO, U256::ONE, 300.0),
+            (Address::with_last_byte(1), U256::ONE, 499.99),
+        ];
+        assert!(is_dust(&position));
+        let mut queue = Queue::default();
+        let j = job(1, 1, 800.0);
+        queue.finish(j, Outcome::Dust, 1000);
+        assert!(!queue.offer(Job { price: 1, ..j }, 300_999));
+        assert!(queue.offer(j, 301_000));
+        assert!(queue.take().unwrap().1.is_none());
+        position.collaterals[1].2 = 500.0;
+        assert!(!is_dust(&position));
+        queue.finish(j, Outcome::Dust, 301_100);
+        assert!(queue.offer(Job { position: 1, ..j }, 301_101));
     }
 
     #[test]

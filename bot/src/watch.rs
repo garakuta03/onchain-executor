@@ -90,6 +90,7 @@ fn log(logger: &Logger, action: &str, input: serde_json::Value, error: Option<&s
     logger.log("watch", action, input, error);
 }
 
+const FOLLOW_MIN_BLOCKS: u64 = 10;
 const FOLLOW_LAG: u64 = 32;
 const FOLLOW_OVERLAP: u64 = 3;
 
@@ -554,12 +555,11 @@ async fn follow(
             .store
             .cursor(cursor_name)?
             .context("missing Borrow cursor")?;
-        if cursor >= block {
+        let Some((from, to)) = follow_range(cursor, block) else {
             latest.changed().await?;
             continue;
-        }
+        };
         runtime.follower_gap(protocol, cursor, block, &mut last_lag)?;
-        let (from, to) = follow_range(cursor, block);
         let result = async {
             let assets = if protocol == Protocol::Venus {
                 borrowers::load_venus_markets(
@@ -606,11 +606,11 @@ async fn follow(
     }
 }
 
-fn follow_range(cursor: u64, head: u64) -> (u64, u64) {
-    (
+fn follow_range(cursor: u64, head: u64) -> Option<(u64, u64)> {
+    (head.saturating_sub(cursor) >= FOLLOW_MIN_BLOCKS).then_some((
         cursor.saturating_sub(FOLLOW_OVERLAP - 1),
         head.min(cursor.saturating_add(20)),
-    )
+    ))
 }
 
 fn new_borrows(
@@ -1828,6 +1828,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn follower_waits_for_ten_blocks_and_caps_catch_up() {
+        assert_eq!(follow_range(100, 99), None);
+        assert_eq!(follow_range(100, 109), None);
+        assert_eq!(follow_range(100, 110), Some((98, 110)));
+        assert_eq!(follow_range(100, 150), Some((98, 120)));
+    }
+
     #[tokio::test]
     async fn archive_retries_end_and_overlap_finds_only_new_events() {
         let mut attempts = 0;
@@ -1840,7 +1848,6 @@ mod tests {
             .is_err()
         );
         assert_eq!(attempts, 3);
-        assert_eq!(follow_range(100, 110), (98, 110));
         let borrower = Address::with_last_byte(1);
         let mut seen = HashSet::new();
         assert_eq!(
