@@ -127,6 +127,19 @@ nice -n 19 cargo test -j 1 --manifest-path bot/Cargo.toml --test fork_send -- --
 
 解除コマンドと今後の作業は[本番送信前の確認](docs/live-checklist.md)を参照してください。
 
+### 送信の記録と CSV 出力
+
+```bash
+bot export-sends --year 2026 --live-only --out sends.csv
+bot export-monthly --year 2026 --out monthly.csv
+```
+
+送信判断時刻（日本時間）で年を区切り、ローカルの SQLite から UTF-8 の CSV を出力します。RPC は使いません。`--out` を省くと標準出力に書き出し、既存ファイルは上書きしません。明細は既定で shadow モードと本番の `Shadow` 判定を除き、試験用の fork を含みます。`--include-shadow` で記録のみの判断を含め、`--live-only` で本番モードに絞れます。`profit_raw` は保存されたトークンの最小単位、`profit_token` は記録上の債務資産アドレスです。
+
+月別の `live_sent` は本番の送信試行数（Pending・Unknown・Released を含む）、`shadow_would_send` は Shadow 判定数です。`estimated_profit_usd` は本番の Success の推定粗利益から推定ガス代を引いた合計です。金額は保存値がある分だけ集計し、該当額がない欄は空欄です。MCP の `export_sends_summary` に `year` を渡すと同じ月別集計と列の説明を取得できます。
+
+USD 金額は送信判断時の価格に基づく推定値で、会計上の確定額ではありません。円換算・取得価額の算定・勘定科目の判断は会計ツール／税理士側で行ってください。Cryptact カスタムファイルは Action の値が未確認のため、出力未実装です。
+
 ### systemd で常駐
 
 ```bash

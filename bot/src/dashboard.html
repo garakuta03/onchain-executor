@@ -57,6 +57,7 @@ svg {display:block; width:100%; height:232px; overflow:visible}
 svg text {fill:var(--muted); font:16px system-ui,sans-serif}
 .grid {stroke:var(--line)}
 .target {stroke:var(--ink); stroke-width:2; stroke-dasharray:6 4}
+#send-history td {padding-block:7px}
 @media(max-width:960px) {.cards {grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:700px) {
   main {padding:14px}
@@ -64,12 +65,12 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
   section,article,.banner {padding:16px}
   .banner {gap:4px 12px}
   th,td {padding:10px 3px}
-  #recent table,#recent tbody,#recent tr {display:block}
-  #recent thead {display:none}
-  #recent tr {border-top:1px solid var(--line); padding:10px 0}
-  #recent td {display:flex; justify-content:space-between; gap:12px; padding:4px 0; border:0; text-align:right}
-  #recent td::before {content:attr(data-label); color:var(--muted); flex:none}
-  #recent tr:nth-child(n+6) {display:none}
+  :is(#recent,#send-history) table,:is(#recent,#send-history) tbody,:is(#recent,#send-history) tr {display:block}
+  :is(#recent,#send-history) thead {display:none}
+  :is(#recent,#send-history) tr {border-top:1px solid var(--line); padding:10px 0}
+  :is(#recent,#send-history) td {display:flex; justify-content:space-between; gap:12px; padding:4px 0; border:0; text-align:right}
+  :is(#recent,#send-history) td::before {content:attr(data-label); color:var(--muted); flex:none}
+  :is(#recent,#send-history) tr:nth-child(n+6) {display:none}
 }
 </style>
 <main>
@@ -90,6 +91,8 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
     </section>
     <section>
       <div class="heading"><h2>送信の記録</h2><p>直近100件の送信判断から集計</p></div>
+      <p id="month"></p>
+      <div id="send-history"></div>
       <div class="columns" id="sending"></div>
     </section>
     <section id="recent"><h2>直近の機会</h2><div id="history"></div></section>
@@ -199,6 +202,13 @@ function render(data) {
   byId("cards").innerHTML = cards(data);
   byId("classes").innerHTML = table(["分類","件数","想定利益"], data.liquidations.map(row =>
     [row.name, number(row.count)+"件", row.count ? money(row.profit_usd) : none]), [1,2]);
+  const m = data.send.month;
+  byId("month").textContent = m ?
+    `今月の集計 ・ 本番 ${number(m.live_sent)}件（成功 ${number(m.success)}件、失敗 ${number(m.reverted)}件、結果不明 ${number(m.unknown)}件） ・ 記録のみ ${number(m.shadow_would_send)}件 ・ 推定純利益 ${money(m.estimated_profit_usd)}` : "";
+  byId("send-history").innerHTML = data.send.available ? table(
+    ["時刻（JST）","プロトコル","状態","理由","推定粗利益","推定ガス代","取引ハッシュ"],
+    data.send.recent.map(r => [time(r.created_ms),r.protocol,r.status,r.reason ?? "—",
+      money(r.gross_usd),money(r.gas_usd),r.tx_hash ?? "—"]), [4,5]) : "";
   byId("sending").innerHTML = sending(data.send);
   byId("history").innerHTML = table(["時刻","プロトコル","借り手","想定純利益","結果"], data.recent.map(row =>
     [time(row.opened_ms),row.protocol,row.borrower,money(row.best_net_usd),row.result]), [3]);

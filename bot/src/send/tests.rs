@@ -163,6 +163,22 @@ use alloy::{
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
+pub(super) fn actions(dir: &std::path::Path) -> Result<Vec<Value>> {
+    let mut entries = Vec::new();
+    for file in std::fs::read_dir(dir.join("logs"))? {
+        let path = file?.path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
+            for line in std::fs::read_to_string(path)?.lines() {
+                let v: Value = serde_json::from_str(line)?;
+                if v["actor"] == "send" {
+                    entries.push(v);
+                }
+            }
+        }
+    }
+    Ok(entries)
+}
+
 #[tokio::test]
 async fn fork_lifecycle() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("fork-send-{}", crate::stats::now_ms()));
@@ -315,8 +331,25 @@ async fn fork_lifecycle() -> Result<()> {
     let (kind, text) = alerts.try_recv()?;
     assert_eq!(kind, Kind::Failed);
     assert!(text.contains(&format!("Send {id} ")));
-    let log = std::fs::read_dir(dir.join("logs"))?.next().unwrap()?.path();
-    assert!(std::fs::read_to_string(log)?.contains("balance_above_200_usd"));
+    let logs = actions(&dir)?;
+    assert!(logs.iter().any(|v| v["action"] == "balance_above_200_usd"));
+    let events: Vec<_> = logs
+        .iter()
+        .filter_map(|v| v["input"]["status"].as_str())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "Pending", "Unknown", "Skipped", "Released", "Pending", "Reverted", "Pending",
+            "Released", "Pending", "Success", "Pending", "Reverted"
+        ]
+    );
+    let last = &logs.last().unwrap()["input"];
+    assert_eq!(last["gas_used"], 50000);
+    assert_eq!(last["id"], id);
+    assert_eq!(last["borrower"], "0x0000…0000");
+    assert_eq!(last["tx_hash"].as_str().unwrap().len(), 66);
+    assert!(last["failed_gas_usd"].is_number());
     for file in std::fs::read_dir(&dir)?.chain(std::fs::read_dir(dir.join("logs"))?) {
         let path = file?.path();
         if !path.is_file() {
@@ -356,6 +389,10 @@ async fn stop_and_unreadable_history_fail_closed() -> Result<()> {
     );
     let report = crate::stats::recent_sends(&store, 20)?;
     assert_eq!(report["skip_counts"]["stop_file"], 1);
+    let logs = actions(&dir)?;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["input"]["reason"], "stop_file");
+    assert_eq!(logs[0]["input"]["status"], "Skipped");
     assert_eq!(report["sends"][0]["mode"], "shadow");
     assert_eq!(alerts.try_recv()?.0, Kind::Stop);
     std::fs::remove_file(&stop)?;

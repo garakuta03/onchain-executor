@@ -159,8 +159,33 @@ struct Recent {
     limit: Option<u32>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Year {
+    year: u16,
+}
+
 #[tool_router]
 impl Reports {
+    #[tool(
+        description = "Monthly send totals and column definitions for a JST year. USD figures are decision-time estimates.",
+        annotations(read_only_hint = true)
+    )]
+    async fn export_sends_summary(
+        &self,
+        Parameters(Year { year }): Parameters<Year>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if !(1000..=9999).contains(&year) {
+            return Err(ErrorData::invalid_params(
+                "expected a four-digit year",
+                None,
+            ));
+        }
+        self.read("export_sends_summary", json!({"year":year}), move |store| {
+            stats::export::summary(store, year)
+        })
+        .await
+    }
+
     #[tool(
         description = "Read recent send decisions and skip counts by reason within this result.",
         annotations(read_only_hint = true)
@@ -354,7 +379,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_lists_exactly_five_tools_and_cannot_write() {
+    async fn mcp_lists_exactly_six_tools_and_cannot_write() {
         let dir = TestDir::new();
         Store::open(dir.db()).unwrap();
         let service = service(dir.db(), 8787, None);
@@ -378,6 +403,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "export_sends_summary",
                 "get_bot_health",
                 "get_daily_summary",
                 "get_miss_summary",
@@ -386,12 +412,23 @@ mod tests {
             ]
         );
         for name in names {
+            let args = if name == "export_sends_summary" {
+                json!({"year":2026})
+            } else {
+                json!({})
+            };
             let report = post(
                 &service,
                 json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
-                "params":{"name":name,"arguments":{}}}),
+                "params":{"name":name,"arguments":args}}),
             )
             .await;
+            if name == "export_sends_summary" {
+                let data = &report["result"]["structuredContent"]["data"];
+                assert_eq!(data["rows"].as_array().unwrap().len(), 12);
+                assert_eq!(data["rows"][0]["month"], "2026-01");
+                assert!(data["columns"]["estimated_profit_usd"].is_string());
+            }
             assert!(
                 !report["result"]["structuredContent"]["data"].is_null(),
                 "{report}"

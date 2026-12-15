@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    send::{arm, disarm, tests::candidate},
+    send::{
+        arm, disarm,
+        tests::{actions, candidate},
+    },
     stats,
 };
 use alloy::sol_types::SolValue;
@@ -276,6 +279,20 @@ async fn arming_limits_resimulation_and_health() -> Result<()> {
     assert_eq!(rows["sends"][0]["reason"], "simulation_failed");
     assert_eq!(h.rpc.lock().unwrap().broadcasts, 0);
     assert_eq!(h.rpc.lock().unwrap().calls, 2);
+    let logs = actions(&h.dir)?;
+    let states: Vec<_> = logs
+        .iter()
+        .filter(|v| v["action"] == "live_arm")
+        .map(|v| v["input"]["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["armed", "expired", "armed", "disarmed", "armed"]);
+    assert_eq!(
+        logs.iter()
+            .filter(|v| v["input"]["status"] == "Shadow")
+            .count(),
+        1
+    );
+    assert!(!logs.iter().any(|v| v.to_string().contains("://")));
     let outputs = format!("{} {view} {rows}", serde_json::to_string(&health)?);
     for secret in ["rpc-token".to_string(), format!("{:x}", h.key.to_bytes())] {
         assert!(!outputs.contains(&secret));
@@ -357,6 +374,15 @@ async fn pending_without_receipt_requires_manual_release_even_if_nonce_passed() 
         );
     }
     store.release_send(id)?;
+    let logs = actions(&h.dir)?;
+    for status in ["Pending", "Unknown", "Released"] {
+        assert_eq!(
+            logs.iter()
+                .filter(|v| v["input"]["id"] == id && v["input"]["status"] == status)
+                .count(),
+            1
+        );
+    }
     let _sender = h.open(Notifier::default()).await?;
     assert!(!stats::health(&store, now_ms())?.send.disabled);
     Ok(())

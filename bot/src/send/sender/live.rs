@@ -223,6 +223,9 @@ impl Live {
         let mut previous = self.last_arm.lock().unwrap_or_else(|err| err.into_inner());
         // The entire armed window may have elapsed between two candidates.
         if !armed && (previous.1 || (until.is_some() && previous.0 != until)) {
+            if let Some(t) = until.filter(|&t| t <= now) {
+                arm::log(&self.path.with_file_name("logs"), "expired", Some(t));
+            }
             notifier.notify(Kind::ArmExpired, "Live sending disarmed or expired");
         }
         *previous = (until, armed);
@@ -281,10 +284,7 @@ impl Sender {
             && who == signer
             && !matches!(self.check(id, false).await, Ok(Some(_)))
         {
-            db.execute(
-                "UPDATE sends SET status='Unknown' WHERE id=? AND status='Pending'",
-                [id],
-            )?;
+            records::unknown(&db, &self.logger, id)?;
         }
         let chain = self.chain.as_ref().unwrap();
         let nonce = chain.nonce().await?;

@@ -1356,7 +1356,7 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let mut terminate = termination_signal()?;
     let notifier = Notifier::start(cfg.webhook);
     let stop_file = cfg.state_dir.join("STOP");
-    let sender = match cfg.send.0 {
+    let mut sender = match cfg.send.0 {
         crate::send::SendMode::Off => None,
         crate::send::SendMode::Live => Some(
             crate::send::Sender::live(
@@ -1374,6 +1374,9 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         ),
         crate::send::SendMode::Fork => anyhow::bail!("fork is test-only"),
     };
+    if let Some(sender) = &mut sender {
+        sender.logger = runtime.logger.clone();
+    }
     runtime.store.connection().execute(
         "INSERT OR REPLACE INTO send_runtime VALUES(1,?)",
         [cfg.send.0.as_str()],

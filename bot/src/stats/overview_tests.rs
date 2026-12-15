@@ -107,6 +107,12 @@ fn daily_counts_and_recent_rows_cross_jst_midnight() {
     assert_eq!(data.liquidations[1].count, 1);
     assert_eq!(data.liquidations[1].profit_usd, Some(12.5));
     assert_eq!(data.send.would_send, 1);
+    assert_eq!(data.send.recent.len(), 2);
+    assert_eq!(data.send.recent[0].reason, Some("粗利益が少ない"));
+    assert_eq!(
+        serde_json::to_value(&data.send.month).unwrap()["shadow_would_send"],
+        1
+    );
     assert_eq!(data.send.skips["粗利益が少ない"], 1);
 }
 
@@ -123,4 +129,28 @@ fn latency_counts_a_height_once_if_any_sample_is_fast() {
     let result = window(&db, 0, 4).unwrap();
     assert_eq!(result.blocks, 3);
     assert_eq!(result.ratio, Some(2.0 / 3.0));
+}
+
+#[test]
+fn send_history_limits_after_filtering_and_abbreviates_hashes() -> Result<()> {
+    let store = Store::open(":memory:")?;
+    for n in 1..=115 {
+        let mode = if n > 12 { "fork" } else { "live" };
+        store.connection().execute(
+            "INSERT INTO sends(mode,created_ms,block,protocol,borrower,debt,collateral,repay,gas_price,status,estimated_gas,tx_hash)
+             VALUES(?,?,1,'<script>',zeroblob(20),X'01',X'02','1','1','Success',1,zeroblob(32))",
+            params![mode,n],
+        )?;
+    }
+    let data = overview(&store, 54_000_100)?;
+    assert_eq!(data.send.recent.len(), 10);
+    assert_eq!(data.send.recent[0].created_ms, 12);
+    assert_eq!(data.send.recent[9].created_ms, 3);
+    assert_eq!(data.send.recent[0].protocol, UNKNOWN);
+    assert_eq!(
+        data.send.recent[0].tx_hash.as_deref(),
+        Some("0x000000…0000")
+    );
+    assert_eq!(serde_json::to_value(data.send.month)?["success"], 12);
+    Ok(())
 }

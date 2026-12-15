@@ -39,6 +39,7 @@ pub enum Submitted {
     Sent { id: i64, tx_hash: B256 },
 }
 pub struct Sender {
+    pub(crate) logger: Logger,
     notifier: Notifier,
     db: PathBuf,
     stop: PathBuf,
@@ -215,14 +216,9 @@ impl Sender {
 
     fn report(&self, kind: Kind, id: i64, borrower: Address) {
         if self.notifier.enabled() {
-            let addr = format!("{borrower:#x}");
             self.notifier.notify(
                 kind,
-                &format!(
-                    "Send {id} {kind:?} borrower {}…{}",
-                    &addr[..6],
-                    &addr[addr.len() - 4..]
-                ),
+                &format!("Send {id} {kind:?} borrower {}", records::short(borrower)),
             );
         }
     }
@@ -230,6 +226,7 @@ impl Sender {
     pub fn shadow(db: &Path, stop_file: &Path, limits: Limits) -> Result<Self> {
         Store::open(db)?;
         Ok(Self {
+            logger: Logger::new(&db.with_file_name("logs"), vec![]),
             db: db.into(),
             stop: stop_file.into(),
             limits,
@@ -361,16 +358,43 @@ impl Sender {
         }))
     }
 
+    fn log_decision(
+        &self,
+        c: &Candidate,
+        mode: SendMode,
+        id: Option<i64>,
+        skip: Option<Skip>,
+        tx: Option<(u64, B256)>,
+    ) {
+        // A zero id means the INSERT suppressed a duplicate decision.
+        if id == Some(0) {
+            return;
+        }
+        self.logger.log(
+            "send",
+            "decision",
+            json!({
+                "id": id,
+                "mode": mode.as_str(),
+                "block": c.state_block,
+                "protocol": c.protocol.as_str(),
+                "borrower": records::short(c.borrower),
+                "status": format!("{:?}", records::decision_status(mode, skip)),
+                "reason": skip.map(Skip::as_str),
+                "nonce": tx.map(|t| t.0),
+                "tx_hash": tx.map(|t| t.1),
+                "gas_used": null,
+                "estimated_gas": c.gas_used,
+                "gross_usd": c.gross_usd,
+                "gas_usd": c.gas_usd,
+                "failed_gas_usd": null,
+            }),
+            None,
+        );
+    }
+
     pub async fn submit(&self, mut c: Candidate, head_block: u64) -> Result<Submitted> {
         let start = Instant::now();
-        let mut db = match Connection::open_with_flags(
-            &self.db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        ) {
-            Ok(db) => db,
-            Err(_) => return Ok(Submitted::Skipped(Skip::Unavailable)),
-        };
-        db.busy_timeout(Duration::from_millis(200))?;
         let mode = if self.live.is_some() {
             SendMode::Live
         } else if self.chain.is_some() {
@@ -378,6 +402,18 @@ impl Sender {
         } else {
             SendMode::Shadow
         };
+        let unavailable = |c: &Candidate| {
+            self.log_decision(c, mode, None, Some(Skip::Unavailable), None);
+            Ok(Submitted::Skipped(Skip::Unavailable))
+        };
+        let mut db = match Connection::open_with_flags(
+            &self.db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        ) {
+            Ok(db) => db,
+            Err(_) => return unavailable(&c),
+        };
+        db.busy_timeout(Duration::from_millis(200))?;
         // Never hold a SQLite writer lock across RPC. Repeat the gate in the
         // reservation transaction, including STOP, expiry and replacement price.
         let mut simulation = None;
@@ -426,7 +462,7 @@ impl Sender {
         let (chain, id, raw, tx_hash) = {
             let tx = match db.transaction_with_behavior(TransactionBehavior::Immediate) {
                 Ok(t) => t,
-                Err(_) => return Ok(Submitted::Skipped(Skip::Unavailable)),
+                Err(_) => return unavailable(&c),
             };
             let now = now_ms();
             // Keep the final gate read and reservation in one writer transaction.
@@ -446,12 +482,13 @@ impl Sender {
             let id = match record(&tx, &c, now, mode, decision.err()) {
                 Ok(id) => id,
                 Err(_) if decision == Err(Skip::Unavailable) => {
-                    return Ok(Submitted::Skipped(Skip::Unavailable));
+                    return unavailable(&c);
                 }
                 Err(err) => return Err(err),
             };
             if let Err(reason) = decision {
                 tx.commit()?;
+                self.log_decision(&c, mode, Some(id), Some(reason), None);
                 match reason {
                     Skip::Stop => self.notifier.notify(Kind::Stop, "STOP file present"),
                     Skip::DailyLoss => self.notifier.notify(Kind::DailyLoss, "Daily loss limit"),
@@ -467,6 +504,7 @@ impl Sender {
             }
             let Some((f, nonce)) = prepared else {
                 tx.commit()?;
+                self.log_decision(&c, mode, Some(id), None, None);
                 return Ok(Submitted::Shadow);
             };
             // Sign the exact transaction checked by eth_call. Fork tests keep
@@ -489,6 +527,7 @@ impl Sender {
                 ],
             )?;
             tx.commit()?;
+            self.log_decision(&c, mode, Some(id), None, Some((nonce, hash)));
             (f, id, raw, hash)
         };
         let result = chain
@@ -509,10 +548,7 @@ impl Sender {
             c.borrower,
         );
         if self.live.is_some() && result.is_err() {
-            db.execute(
-                "UPDATE sends SET status='Unknown' WHERE id=? AND status='Pending'",
-                [id],
-            )?;
+            records::unknown(&db, &self.logger, id)?;
         }
         result?;
         Ok(Submitted::Sent { id, tx_hash })
@@ -587,6 +623,7 @@ impl Sender {
             ],
         )?;
         ensure!(changed == 1, "send already resolved");
+        records::outcome(&db, &self.logger, id, status);
         self.report(
             if status == Status::Success {
                 Kind::Success
@@ -611,11 +648,7 @@ impl Sender {
             Ok(result) if result.is_ok() || self.live.is_none() => result,
             _ => {
                 ensure!(self.chain.is_some(), "signing transport required");
-                let changed = Connection::open(&self.db)?.execute(
-                    "UPDATE sends SET status='Unknown' WHERE id=? AND status IN ('Pending','Unknown')",
-                    [id],
-                )?;
-                ensure!(changed == 1, "send already resolved");
+                records::unknown(&Connection::open(&self.db)?, &self.logger, id)?;
                 self.notifier
                     .notify(Kind::Unknown, &format!("Send {id} Unknown"));
                 Ok(Status::Unknown)

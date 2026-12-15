@@ -136,6 +136,12 @@ fn label(code: &str) -> &'static str {
         "OutOfScope" => "対象外",
         "Unresolved" => "結果不明",
         "Pending" => "判定待ち",
+        "Shadow" => "記録のみ",
+        "Skipped" => "見送り",
+        "Success" => "成功",
+        "Reverted" => "失敗",
+        "Unknown" => "結果不明",
+        "Released" => "解除済み",
         "off" => "無効",
         "shadow" => "記録のみ",
         "live" => "本番",
@@ -200,7 +206,20 @@ impl From<OpportunityRow> for Opportunity {
 }
 
 #[derive(Serialize)]
+struct SendRow {
+    created_ms: i64,
+    protocol: &'static str,
+    status: &'static str,
+    reason: Option<&'static str>,
+    gross_usd: Option<f64>,
+    gas_usd: Option<f64>,
+    tx_hash: Option<String>,
+}
+
+#[derive(Serialize)]
 struct Sending {
+    recent: Vec<SendRow>,
+    month: Option<export::Month>,
     live: bool,
     armed: bool,
     armed_until_ms: Option<u64>,
@@ -218,29 +237,52 @@ struct Sending {
     in_flight: bool,
 }
 
-fn sending(store: &Store, send: SendHealth) -> Result<Sending> {
+fn sending(store: &Store, send: SendHealth, day: &str) -> Result<Sending> {
     let limits = Limits::default();
     let mut would_send = 0;
     let mut skips = BTreeMap::new();
     let available = store.connection().table_exists(None, "sends")?;
+    let mut recent = Vec::new();
     if available {
-        let records = recent_sends(store, 100)?;
-        for row in records["sends"]
-            .as_array()
-            .expect("recent_sends returns an array")
-        {
-            if row["mode"] != "shadow" && row["mode"] != "live" {
-                continue;
-            }
-            if row["status"] == "Shadow" {
+        let mut stmt = store.connection().prepare(
+            "SELECT created_ms,protocol,status,reason,gross_usd,gas_usd,tx_hash
+             FROM sends WHERE mode IN ('live','shadow') ORDER BY id DESC LIMIT 100",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let status = row.get::<_, String>(2)?;
+            let reason = row.get::<_, Option<String>>(3)?.as_deref().map(label);
+            if status == "Shadow" {
                 would_send += 1;
             }
-            if let Some(reason) = row["reason"].as_str() {
-                *skips.entry(label(reason)).or_default() += 1
+            if let Some(reason) = reason {
+                *skips.entry(reason).or_default() += 1;
+            }
+            if recent.len() < 10 {
+                let tx_hash = row
+                    .get::<_, Option<Vec<u8>>>(6)?
+                    .filter(|b| b.len() == 32)
+                    .map(|b| {
+                        let hash = alloy::primitives::hex::encode_prefixed(b);
+                        format!("{}…{}", &hash[..8], &hash[62..])
+                    });
+                recent.push(SendRow {
+                    created_ms: row.get(0)?,
+                    protocol: label(&row.get::<_, String>(1)?),
+                    status: label(&status),
+                    reason,
+                    gross_usd: row.get(4)?,
+                    gas_usd: row.get(5)?,
+                    tx_hash,
+                });
             }
         }
     }
     Ok(Sending {
+        recent,
+        month: available
+            .then(|| export::current_month(store, day))
+            .transpose()?,
         live: send.mode == "live",
         armed: send.armed,
         armed_until_ms: send.armed_until_ms,
@@ -314,7 +356,7 @@ pub fn overview(store: &Store, now_ms: u64) -> Result<Overview> {
         opportunities,
         liquidations,
         nodereal: h.nodereal_usage,
-        send: sending(store, h.send)?,
+        send: sending(store, h.send, &day)?,
         recent: recent(store, 20)?
             .into_iter()
             .map(Opportunity::from)

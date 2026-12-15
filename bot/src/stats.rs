@@ -1,5 +1,6 @@
 //! Read-only summaries over the watcher and matcher records.
 
+pub mod export;
 mod overview;
 pub use overview::{Overview, Window, hourly_latency, overview};
 
