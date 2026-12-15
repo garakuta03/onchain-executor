@@ -357,7 +357,7 @@ pub fn daily(store: &Store, from: &str, to: &str) -> Result<Vec<DailyRow>> {
                 (?3 IS NULL OR o.closed_block > ?3 OR EXISTS (
                     SELECT 1 FROM gaps g
                     WHERE g.reason IN ('downtime', 'restart')
-                      AND g.to_block >= o.first_block AND g.from_block <= o.closed_block
+                      AND g.to_block > o.first_block AND g.from_block < o.closed_block
                 ) OR EXISTS (
                     SELECT 1 FROM gaps g
                     WHERE g.reason IN ('downtime', 'restart')
@@ -941,7 +941,10 @@ mod tests {
         assert_eq!(row.opportunity_borrowers, 4);
         assert_eq!(row.closed_without_liquidation, 2);
         assert_eq!(row.unknown_outcome, 2);
-        store.record_gap(55000020, 55000021, 25, 25, "restart").unwrap();
+        // An episode reopened right after a restart was tracked from its start.
+        store.record_gap(55000018, 55000019, 20, 22, "restart").unwrap();
+        assert_eq!(counts(), (2, 2));
+        store.record_gap(55000020, 55000021, 24, 24, "restart").unwrap();
         store.record_eligible(protocol, reliable, 31, 55000040).unwrap();
         assert_eq!(counts(), (1, 3));
         assert!(
