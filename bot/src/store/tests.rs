@@ -436,17 +436,26 @@ fn matcher_migration_requeues_classification_using_a_closed_opportunity() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-
 #[test]
 fn pending_health_index_migrates_in_place_and_preserves_usage_and_events() {
     let dir = std::env::temp_dir().join(format!("final-fix-migration-{}", std::process::id()));
     let db = dir.join("bot.sqlite");
-    let event = ActualLiquidation { block_time_ms: 50, ..actual() };
+    let event = ActualLiquidation {
+        block_time_ms: 50,
+        ..actual()
+    };
     {
         let store = Store::open(&db).unwrap();
-        store.conn.execute_batch("DROP INDEX IF EXISTS pending_actual_by_time; DROP TABLE nodereal_usage;").unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP INDEX IF EXISTS pending_actual_by_time; DROP TABLE nodereal_usage;",
+            )
+            .unwrap();
         store.insert_actual(&event).unwrap();
-        store.add_rpc_usage("1970-01-01", "archive:eth_call", 15).unwrap();
+        store
+            .add_rpc_usage("1970-01-01", "archive:eth_call", 15)
+            .unwrap();
         store.set_cursor(crate::matcher::CURSOR, 50).unwrap();
         store.set_cursor(crate::matcher::OBSERVED, 75).unwrap();
         let health = crate::stats::health(&store, event.block_time_ms + 500).unwrap();
@@ -458,19 +467,39 @@ fn pending_health_index_migrates_in_place_and_preserves_usage_and_events() {
     }
     for _ in 0..2 {
         let store = Store::open(&db).unwrap();
-        assert_eq!(store.pending_actuals().unwrap().as_slice(), std::slice::from_ref(&event));
+        assert_eq!(
+            store.pending_actuals().unwrap().as_slice(),
+            std::slice::from_ref(&event)
+        );
         assert_eq!(store.month_archive_calls("1970-01-02").unwrap(), 15);
         for (used, remaining) in [(123, 9_999_877), (10_000_001, 0)] {
             store.save_nodereal_usage(used, 1234).unwrap();
-            let usage = crate::stats::health(&store, 2000).unwrap().nodereal_usage.unwrap();
-            assert_eq!((usage.used_cu, usage.remaining_cu, usage.fetched_at_ms), (used, remaining, 1234));
-            assert!(crate::stats::health(&store, 31 * 86_400_000).unwrap().nodereal_usage.is_none());
+            let usage = crate::stats::health(&store, 2000)
+                .unwrap()
+                .nodereal_usage
+                .unwrap();
+            assert_eq!(
+                (usage.used_cu, usage.remaining_cu, usage.fetched_at_ms),
+                (used, remaining, 1234)
+            );
+            assert!(
+                crate::stats::health(&store, 31 * 86_400_000)
+                    .unwrap()
+                    .nodereal_usage
+                    .is_none()
+            );
         }
-        assert!(store.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_index_list('actual_liquidations')
+        assert!(
+            store
+                .conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_index_list('actual_liquidations')
              WHERE name = 'pending_actual_by_time' AND partial = 1)",
-            [], |row| row.get::<_, bool>(0)
-        ).unwrap());
+                    [],
+                    |row| row.get::<_, bool>(0)
+                )
+                .unwrap()
+        );
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

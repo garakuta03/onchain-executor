@@ -1,6 +1,8 @@
 //! Read-only summaries over the watcher and matcher records.
 
+mod near;
 mod overview;
+pub use near::{NearList, Outlook, near, outlook};
 pub use overview::{Overview, Window, hourly_latency, overview};
 
 use crate::{log::utc_day, store::Store};

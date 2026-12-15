@@ -912,13 +912,32 @@ async fn midblock_simulation_revert_without_data_evicts_the_route() {
 async fn automatic_trial_skips_cached_debt_but_tries_the_other_debt() {
     let trace = std::sync::Arc::new(std::sync::Mutex::new(Trace::default()));
     let rpc = automatic_rpc(trace, false);
-    let contracts = Contracts { venus_code: Bytes::new(), aave_code: Bytes::new() };
+    let contracts = Contracts {
+        venus_code: Bytes::new(),
+        aave_code: Bytes::new(),
+    };
     let mut account = automatic_account(Protocol::Venus);
     let unsupported = fixture_address(17);
-    account.position.debts.push((unsupported, U256::from(5000), 5000.0));
+    account
+        .position
+        .debts
+        .push((unsupported, U256::from(5000), 5000.0));
     let mut cache = TrialCache::default();
     cache.excluded_debts.insert(unsupported);
-    let records = trial(&rpc, &contracts, &account, At::LiveBlock(100), None, 0, &mut cache).await;
+    let records = trial(
+        &rpc,
+        &contracts,
+        &account,
+        At::LiveBlock(100),
+        None,
+        0,
+        &mut cache,
+    )
+    .await;
     assert!(!records.is_empty());
-    assert!(records.iter().all(|record| record.debt == fixture_address(11) && record.error.is_none()));
+    assert!(
+        records
+            .iter()
+            .all(|record| record.debt == fixture_address(11) && record.error.is_none())
+    );
 }

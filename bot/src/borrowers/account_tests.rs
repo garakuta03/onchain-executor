@@ -247,7 +247,10 @@ async fn many_accounts_use_a_handful_of_requests() {
             debt_usd: 500.0
         })
     ));
-    assert_eq!(requests(&rpc) - before, keys.len().div_ceil(HEAVY_LIMIT) as u64);
+    assert_eq!(
+        requests(&rpc) - before,
+        keys.len().div_ceil(HEAVY_LIMIT) as u64
+    );
 }
 
 fn deadline() -> tokio::time::Instant {
@@ -430,34 +433,45 @@ async fn initial_account_chunks_finish_in_order_and_light_batches_stop_at_500() 
 async fn screening_reads_debt_and_assets_without_loading_positions() {
     let low_debt = Address::with_last_byte(10);
     let rpc = fake_with("screening", move |request, calls| async move {
-        let results = calls.into_iter().map(|call| {
-            let selector = &call.callData[..4];
-            assert_ne!(selector, VToken::getAccountSnapshotCall::SELECTOR);
-            assert_ne!(selector, AaveDataProvider::getUserReserveDataCall::SELECTOR);
-            if selector == Venus::getAccountLiquidityCall::SELECTOR {
-                let call = Venus::getAccountLiquidityCall::abi_decode(&call.callData).unwrap();
-                assert_ne!(call.borrower, low_debt);
-            }
-            if selector == VToken::borrowBalanceStoredCall::SELECTOR {
-                let call = VToken::borrowBalanceStoredCall::abi_decode(&call.callData).unwrap();
-                let amount = if call.borrower == low_debt { 0u64 } else { 250_000_000 };
-                return TestResult {
-                    success: true,
-                    returnData: U256::from(amount).abi_encode().into(),
-                };
-            }
-            reply(call)
-        }).collect();
+        let results = calls
+            .into_iter()
+            .map(|call| {
+                let selector = &call.callData[..4];
+                assert_ne!(selector, VToken::getAccountSnapshotCall::SELECTOR);
+                assert_ne!(selector, AaveDataProvider::getUserReserveDataCall::SELECTOR);
+                if selector == Venus::getAccountLiquidityCall::SELECTOR {
+                    let call = Venus::getAccountLiquidityCall::abi_decode(&call.callData).unwrap();
+                    assert_ne!(call.borrower, low_debt);
+                }
+                if selector == VToken::borrowBalanceStoredCall::SELECTOR {
+                    let call = VToken::borrowBalanceStoredCall::abi_decode(&call.callData).unwrap();
+                    let amount = if call.borrower == low_debt {
+                        0u64
+                    } else {
+                        250_000_000
+                    };
+                    return TestResult {
+                        success: true,
+                        returnData: U256::from(amount).abi_encode().into(),
+                    };
+                }
+                reply(call)
+            })
+            .collect();
         response(&request, results)
     });
     let borrower = Address::with_last_byte(9);
     let readings = screen_accounts(
-        &rpc, &[
+        &rpc,
+        &[
             (Protocol::Venus, borrower),
             (Protocol::Aave, borrower),
             (Protocol::Venus, low_debt),
-        ], 42, deadline(),
-    ).await;
+        ],
+        42,
+        deadline(),
+    )
+    .await;
     let venus = readings[0].as_ref().unwrap();
     let aave = readings[1].as_ref().unwrap();
     assert_eq!(venus.assets, vec![ASSET]);
@@ -473,7 +487,10 @@ async fn screening_reads_debt_and_assets_without_loading_positions() {
 
 #[tokio::test]
 async fn batch_failures_only_split_for_execution_or_size_errors() {
-    let keys = [(Protocol::Venus, Address::with_last_byte(10)), (Protocol::Venus, Address::with_last_byte(11))];
+    let keys = [
+        (Protocol::Venus, Address::with_last_byte(10)),
+        (Protocol::Venus, Address::with_last_byte(11)),
+    ];
     for (message, expected) in [
         ("rate limit exceeded", 1),
         ("invalid response", 1),
@@ -497,7 +514,11 @@ async fn batch_failures_only_split_for_execution_or_size_errors() {
         });
         let readings = load_health(&rpc, &keys, 42, deadline()).await;
         assert_eq!(requests(&rpc), expected, "{message}");
-        assert_eq!(readings.iter().all(Result::is_ok), expected == 3, "{message}");
+        assert_eq!(
+            readings.iter().all(Result::is_ok),
+            expected == 3,
+            "{message}"
+        );
     }
 }
 
@@ -513,14 +534,22 @@ async fn price_deadline_retains_successes_before_a_split_times_out() {
         }
         let data = &calls[0].callData;
         if data.starts_with(&VenusOracle::getUnderlyingPriceCall::SELECTOR)
-            && VenusOracle::getUnderlyingPriceCall::abi_decode(data).unwrap().vToken == slow
+            && VenusOracle::getUnderlyingPriceCall::abi_decode(data)
+                .unwrap()
+                .vToken
+                == slow
         {
             std::future::pending::<()>().await;
         }
         response(&request, calls.into_iter().map(reply).collect())
     });
-    let results = load_prices_until(&rpc, &[(Protocol::Venus, fast), (Protocol::Venus, slow)],
-        42, Some(tokio::time::Instant::now() + std::time::Duration::from_millis(100))).await;
+    let results = load_prices_until(
+        &rpc,
+        &[(Protocol::Venus, fast), (Protocol::Venus, slow)],
+        42,
+        Some(tokio::time::Instant::now() + std::time::Duration::from_millis(100)),
+    )
+    .await;
     assert!(results[0].is_ok());
     assert_eq!(results[1].as_ref().unwrap_err().0, slow);
 }

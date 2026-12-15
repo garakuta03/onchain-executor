@@ -185,11 +185,14 @@ struct LogState {
 
 impl Logger {
     pub fn new(dir: &Path, secrets: Vec<String>) -> Self {
-        Self(Arc::new(LogState {
-            dir: dir.into(),
-            secrets: secret_parts(&secrets),
-            write: Mutex::new(()),
-        }), None)
+        Self(
+            Arc::new(LogState {
+                dir: dir.into(),
+                secrets: secret_parts(&secrets),
+                write: Mutex::new(()),
+            }),
+            None,
+        )
     }
 
     pub(crate) fn background(dir: &Path, secrets: Vec<String>) -> io::Result<Self> {
@@ -197,16 +200,32 @@ impl Logger {
         let (send, receive) = mpsc::channel::<Entry>();
         let thread = {
             let logger = logger.clone();
-            thread::Builder::new().name("bot-jsonl".into()).spawn(move || {
-                for entry in receive {
-                    if logger.write_with_clock(|| entry.seconds, &entry.actor, &entry.action,
-                        entry.input, entry.error.as_deref()).is_err() {
-                        eprintln!("failed to write bot activity log");
+            thread::Builder::new()
+                .name("bot-jsonl".into())
+                .spawn(move || {
+                    for entry in receive {
+                        if logger
+                            .write_with_clock(
+                                || entry.seconds,
+                                &entry.actor,
+                                &entry.action,
+                                entry.input,
+                                entry.error.as_deref(),
+                            )
+                            .is_err()
+                        {
+                            eprintln!("failed to write bot activity log");
+                        }
                     }
-                }
-            })?
+                })?
         };
-        Ok(Self(logger.0, Some(Arc::new(Writer { send: Some(send), thread: Some(thread) }))))
+        Ok(Self(
+            logger.0,
+            Some(Arc::new(Writer {
+                send: Some(send),
+                thread: Some(thread),
+            })),
+        ))
     }
 
     pub fn log(&self, actor: &str, action: &str, input: Value, error: Option<&str>) {
@@ -217,8 +236,13 @@ impl Logger {
                 .as_secs()
         };
         if let Some(writer) = &self.1 {
-            let entry = Entry { seconds: clock(), actor: actor.into(), action: action.into(),
-                input, error: error.map(str::to_owned) };
+            let entry = Entry {
+                seconds: clock(),
+                actor: actor.into(),
+                action: action.into(),
+                input,
+                error: error.map(str::to_owned),
+            };
             if writer.send.as_ref().unwrap().send(entry).is_err() {
                 eprintln!("bot activity log writer stopped");
             }
@@ -365,11 +389,22 @@ mod tests {
         let log = Logger::background(&dir, vec!["sensitive-value".into()]).unwrap();
         let clone = log.clone();
         for index in 0..64 {
-            clone.log("rpc", "eth_call", json!({"sequence": index, "secret": "sensitive-value"}), None);
+            clone.log(
+                "rpc",
+                "eth_call",
+                json!({"sequence": index, "secret": "sensitive-value"}),
+                None,
+            );
         }
         drop(clone);
         drop(log);
-        let day = utc_day(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() / 86_400);
+        let day = utc_day(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                / 86_400,
+        );
         let lines = fs::read_to_string(dir.join(format!("{day}.jsonl"))).unwrap();
         assert_eq!(lines.lines().count(), 64);
         assert!(!lines.contains("sensitive-value"));
