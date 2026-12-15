@@ -81,12 +81,12 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
     <section id="near">
       <div class="heading"><h2>清算に近い口座</h2><p id="near-note"></p></div>
       <div id="near-list"></div>
-      <p>HF が 1 を下回ると清算できます。下落率は目安で、担保と借入の組み合わせで変わります。</p>
+      <p>HF が 1 を下回ると清算できます。清算ラインの手前の口座を先に、清算可能な口座を後に並べます。下落率は目安で、担保と借入の組み合わせで変わります。</p>
     </section>
     <section>
       <div class="heading"><h2>発火見込み（1日あたりの平均）</h2><p id="outlook-note"></p></div>
       <div id="outlook"></div>
-      <p>過去の実績です。清算は相場が動くと固まって起きるため、この通りに起きるとは限りません。</p>
+      <p>過去の実績です。起動の時点で清算可能だった口座は数えません。清算は相場が動くと固まって起きるため、この通りに起きるとは限りません。</p>
     </section>
     <section>
       <div class="heading"><h2>450ミリ秒以内に判定できた割合</h2><p>直近24時間 ・ 破線は目標の90%</p></div>
@@ -208,7 +208,7 @@ function near(list) {
   byId("near-note").innerHTML = (list.stale ? `<strong class="bad">更新が止まっています</strong>　` : "") + notes.join(" ・ ");
   byId("near-list").innerHTML = table(["プロトコル","借り手","HF","借入額","資産","下落の目安","確認"],
     list.accounts.map(a => [a.protocol, a.borrower, a.health.toFixed(4), money(a.debt_usd),
-      a.assets.join(" / ") || unavailable, a.drop_percent.toFixed(1)+"%", time(a.checked_ms)]), [2,3,5]);
+      a.assets.join(" / ") || unavailable, a.health < 1 ? "清算可能" : a.drop_percent.toFixed(1)+"%", time(a.checked_ms)]), [2,3,5]);
 }
 
 function outlook(data) {

@@ -46,6 +46,8 @@ pub struct Outlook {
     pub protocols: Vec<ProtocolOutlook>,
 }
 
+const PROFITABLE: &str = "SELECT count(DISTINCT borrower) FROM trials
+     WHERE protocol = ?1 AND finished_ms BETWEEN ?2 AND ?3 AND net_usd > 0";
 const STALE_MS: u64 = 30_000;
 const WINDOW_MS: u64 = 7 * DAY_MS;
 
@@ -71,7 +73,7 @@ pub fn near(store: &Store, now_ms: u64, limit: u32) -> Result<NearList> {
     let rows = query(
         store,
         "SELECT protocol, borrower, health, debt_usd, assets, checked_ms FROM near_accounts
-         ORDER BY health, protocol, borrower LIMIT ?1",
+         ORDER BY health < 1, health, protocol, borrower LIMIT ?1",
         [limit],
         |r| {
             Ok((
@@ -154,8 +156,13 @@ pub fn outlook(store: &Store, now_ms: u64) -> Result<Outlook> {
         protocols.push(ProtocolOutlook {
             protocol,
             eligible: rate(count(
+                // Found during warmup means it was already eligible, not newly so.
                 "SELECT count(DISTINCT borrower) FROM opportunities
-                 WHERE protocol = ?1 AND opened_ms BETWEEN ?2 AND ?3",
+                 WHERE protocol = ?1 AND opened_ms BETWEEN ?2 AND ?3
+                   AND borrower NOT IN (
+                       SELECT o.borrower FROM gaps AS g JOIN opportunities AS o
+                         ON o.opened_ms BETWEEN g.from_ms AND g.to_ms
+                       WHERE g.reason = 'warmup' AND g.to_ms >= ?2 AND o.protocol = ?1)",
                 protocol,
             )?),
             liquidated: rate(count(
@@ -167,11 +174,7 @@ pub fn outlook(store: &Store, now_ms: u64) -> Result<Outlook> {
                          AND a.block_time_ms BETWEEN g.from_ms AND g.to_ms)",
                 protocol,
             )?),
-            profitable: rate(count(
-                "SELECT count(DISTINCT borrower) FROM trials
-                 WHERE protocol = ?1 AND finished_ms BETWEEN ?2 AND ?3 AND net_usd > 0",
-                protocol,
-            )?),
+            profitable: rate(count(PROFITABLE, protocol)?),
         });
     }
     Ok(Outlook {

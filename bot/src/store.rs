@@ -1035,6 +1035,6 @@ CREATE TABLE IF NOT EXISTS near_snapshot (
 CREATE TABLE IF NOT EXISTS asset_symbols (
     protocol TEXT NOT NULL, asset BLOB NOT NULL, symbol TEXT NOT NULL, PRIMARY KEY (protocol, asset)
 );
-CREATE INDEX IF NOT EXISTS profitable_trials ON trials (finished_ms) WHERE net_usd > 0;
+CREATE INDEX IF NOT EXISTS profitable_trials ON trials (protocol, finished_ms) WHERE net_usd > 0;
 CREATE TABLE IF NOT EXISTS cursors (name TEXT PRIMARY KEY NOT NULL, block INTEGER NOT NULL);
 ";

@@ -253,7 +253,7 @@ impl Reports {
     }
 
     #[tool(
-        description = "Read borrowers close to liquidation (health factor under 1.10, debt of at least 500 USD), lowest first. stale means the watcher stopped updating the list; drop_percent is a rough guide to the price move left.",
+        description = "Read borrowers close to liquidation (health factor under 1.10, debt of at least 500 USD), lowest first, with accounts already under 1 listed after those still above it. stale means the watcher stopped updating the list; drop_percent is a rough guide to the price move left.",
         annotations(read_only_hint = true)
     )]
     async fn list_near_liquidations(
@@ -276,7 +276,7 @@ impl Reports {
     }
 
     #[tool(
-        description = "Read how often accounts became liquidatable, were liquidated within scope, and simulated a profit: per-day averages over up to the last seven days of uptime. Not a probability.",
+        description = "Read how often accounts became liquidatable while watched (those already eligible at startup are excluded), were liquidated within scope, and simulated a profit: per-day averages over up to the last seven days of uptime. Not a probability.",
         annotations(read_only_hint = true)
     )]
     async fn get_liquidation_outlook(&self) -> Result<CallToolResult, ErrorData> {

@@ -141,3 +141,66 @@ fn outlook_has_no_average_under_one_hour() {
         Some(0.0)
     );
 }
+
+#[test]
+fn accounts_still_approaching_come_before_those_already_under_one() {
+    let db = Store::open(":memory:").unwrap();
+    db.replace_near(
+        &[row(1, 0.8), row(2, 1.05), row(3, 1.0), row(4, 0.99)],
+        1000,
+        false,
+    )
+    .unwrap();
+    let order: Vec<_> = near(&db, 1000, 20)
+        .unwrap()
+        .accounts
+        .iter()
+        .map(|a| a.health)
+        .collect();
+    assert_eq!(order, [1.0, 1.05, 0.8, 0.99]);
+}
+
+#[test]
+fn accounts_already_eligible_during_warmup_are_not_newly_eligible() {
+    let db = Store::open(":memory:").unwrap();
+    db.connection()
+        .execute(
+            "INSERT INTO block_timings VALUES (1,0,0,0,1000), (2,0,0,0,9000)",
+            [],
+        )
+        .unwrap();
+    db.record_gap(1000, 2000, None, None, "warmup").unwrap();
+    db.record_gap(5000, 6000, None, None, "warmup").unwrap();
+    // 1 was found during the first warmup and reopened later; 2 became eligible while watching.
+    for (borrower, at, closed) in [
+        (1_u8, 1500, Some(1)),
+        (1, 5500, Some(1)),
+        (1, 7000, None),
+        (2, 8000, None),
+    ] {
+        db.connection()
+            .execute(
+                "INSERT INTO opportunities VALUES ('Venus',?1,1,1,?2,?3)",
+                rusqlite::params![[borrower; 20], at, closed],
+            )
+            .unwrap();
+    }
+    assert_eq!(outlook(&db, 9000).unwrap().protocols[0].eligible.count, 1);
+}
+
+#[test]
+fn profitable_trials_are_read_through_the_time_index() {
+    let db = Store::open(":memory:").unwrap();
+    let plan = query(
+        &db,
+        &format!("EXPLAIN QUERY PLAN {PROFITABLE}"),
+        params!["Venus", 0, 1],
+        |r| r.get::<_, String>(3),
+    )
+    .unwrap()
+    .join(" ");
+    assert!(
+        plan.contains("profitable_trials") && plan.contains("finished_ms>"),
+        "{plan}"
+    );
+}
