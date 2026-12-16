@@ -99,6 +99,8 @@ const FOLLOW_OVERLAP: u64 = 3;
 
 #[derive(Clone, Copy)]
 struct ReadStats {
+    price_ms: u64,
+    health_ms: u64,
     near: usize,
     selected: usize,
     failed: usize,
@@ -1125,29 +1127,41 @@ impl Runtime {
     ) -> Result<(Vec<Job>, ReadStats)> {
         let at = now_ms();
         let block = head.number;
-        let (moved, prices, price_failures) = self
-            .prices(block, price_deadline(Instant::now(), deadline), prices)
-            .await?;
+        // Price moves only reorder reads once the near tier outgrows one block, so
+        // the accounts are chosen first and read while the prices are in flight.
         let (near, count) = {
-            let mut state = self.schedule.borrow_mut();
-            state.invalidate_prices(&moved, block, at);
+            let state = self.schedule.borrow();
             let count = state.near.len();
-            (
-                state.hot(near_limit(
-                    count,
-                    deadline.saturating_duration_since(Instant::now()),
-                )),
-                count,
-            )
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            (state.hot(near_limit(count, remaining)), count)
         };
+        let price_cutoff = price_deadline(Instant::now(), deadline);
+        let (priced, (readings, health_ms)) = tokio::join!(
+            async {
+                let started = Instant::now();
+                let result = self.prices(block, price_cutoff, prices).await;
+                (result, elapsed_ms(started))
+            },
+            async {
+                let started = Instant::now();
+                let readings = borrowers::load_health(&self.rpc, &near, block, deadline).await;
+                (readings, elapsed_ms(started))
+            },
+        );
+        let (result, price_ms) = priced;
+        let (moved, prices, price_failures) = result?;
+        self.schedule
+            .borrow_mut()
+            .invalidate_prices(&moved, block, at);
         let mut stats = ReadStats {
+            price_ms,
+            health_ms,
             near: count,
             selected: near.len(),
             failed: 0,
             prices,
             price_failures,
         };
-        let readings = borrowers::load_health(&self.rpc, &near, block, deadline).await;
         let mut candidates = Vec::new();
         for (key, reading) in near.into_iter().zip(readings) {
             let (debt, assets, dirty) = {
@@ -1274,7 +1288,7 @@ async fn process(
             "block",
             json!({
                 "block": head.number, "recv_delay_ms": recv_delay_ms,
-                "judge_ms": judge_ms, "near": stats.near, "selected": stats.selected, "failed": stats.failed,
+                "judge_ms": judge_ms, "price_ms": stats.price_ms, "health_ms": stats.health_ms, "near": stats.near, "selected": stats.selected, "failed": stats.failed,
                 "prices": stats.prices, "price_failures": stats.price_failures,
                 "trial_candidates": trial_candidates, "trial_offered": trial_offered,
                 "trial_pending": trial_pending, "trial_running": trial_running,
@@ -1983,6 +1997,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn judge_reads_prices_and_accounts_concurrently() -> Result<()> {
+        let logger = Logger::new(&std::env::temp_dir().join("judge-concurrent"), Vec::new());
+        let mut runtime = Runtime::new(Path::new(":memory:"), logger.clone(), None)?;
+        let starts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = starts.clone();
+        runtime.rpc = Rpc::fake_async(logger, move |_| {
+            seen.lock().unwrap().push(Instant::now());
+            async {
+                time::sleep(Duration::from_millis(80)).await;
+                json!({"jsonrpc": "2.0", "error": {"code": -32000, "message": "unavailable"}})
+            }
+        });
+        let key = (Protocol::Venus, Address::with_last_byte(1));
+        runtime.schedule.borrow_mut().record(
+            key,
+            now_ms(),
+            41,
+            Screen {
+                health: 1.05,
+                debt_usd: 600.0,
+                assets: vec![],
+            },
+        );
+        let (_, stats) = runtime
+            .judge_block(
+                &head(42, now_ms()),
+                Instant::now() + Duration::from_secs(1),
+                &mut PriceWatch::default(),
+            )
+            .await?;
+        let starts = starts.lock().unwrap();
+        assert!(starts.len() >= 2);
+        assert!(starts[1] - starts[0] < Duration::from_millis(40));
+        assert!(stats.price_ms >= 80 && stats.health_ms >= 80);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn judge_uses_only_public_rpc_even_when_archive_is_configured() {
         let logger = Logger::new(&std::env::temp_dir().join("task7-judge-rpc"), Vec::new());
         let mut runtime = Runtime::new(Path::new(":memory:"), logger.clone(), None).unwrap();
@@ -2102,6 +2154,8 @@ mod tests {
             .record_degraded(
                 &head(15, started + 3),
                 ReadStats {
+                    price_ms: 0,
+                    health_ms: 0,
                     near: 20,
                     selected: 10,
                     failed: 8,
