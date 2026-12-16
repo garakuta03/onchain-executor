@@ -29,6 +29,9 @@ use tokio::{
 const CAPACITY: usize = 32;
 const CONCURRENCY: usize = 2;
 const TIMEOUT: Duration = Duration::from_secs(3);
+/// A position whose every pair grosses less than this is left alone for a while.
+const MIN_WORTH_USD: f64 = 1.0;
+const DUST_REST_MS: u64 = 300_000;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Job {
@@ -224,7 +227,7 @@ impl Queue {
             }
             Outcome::Unavailable => 3_000,
             Outcome::NoSupportedDebt => 10_000,
-            Outcome::Dust => 300_000,
+            Outcome::Dust => DUST_REST_MS,
         };
         policy.until = now + delay;
         policy.price_retry_at = if position_only {
@@ -452,8 +455,20 @@ async fn with_timeout(
     })
 }
 
+fn rest_entry(job: Job, records: &[TrialRecord]) -> serde_json::Value {
+    let max_profit_usd = records
+        .iter()
+        .filter_map(|record| record.profit_usd)
+        .reduce(f64::max);
+    json!({"state_block": job.block, "protocol": job.key.0.as_str(), "borrower": job.key.1,
+        "max_profit_usd": max_profit_usd, "rest_ms": DUST_REST_MS})
+}
+
 fn outcome(records: &[TrialRecord]) -> Outcome {
-    if best(records).is_some_and(|record| record.net_usd.unwrap_or_default() > 0.0) {
+    let tiny = |record: &TrialRecord| record.profit_usd.is_some_and(|usd| usd < MIN_WORTH_USD);
+    if !records.is_empty() && records.iter().all(tiny) {
+        Outcome::Dust
+    } else if best(records).is_some_and(|record| record.net_usd.unwrap_or_default() > 0.0) {
         Outcome::Profitable
     } else {
         Outcome::Unprofitable
@@ -520,6 +535,9 @@ pub(super) async fn run(
                 }
                 store.insert_trial_batch(&records)?;
                 store.add_trial_ms(job.block, elapsed)?;
+                if matches!(outcome, Outcome::Dust) {
+                    log(logger, "trial_rest", rest_entry(job, &records), None);
+                }
                 trials.update(|queue| {
                     let retired = queue.retired.contains(&job.key);
                     queue.finish(job, outcome, now_ms());
@@ -556,6 +574,39 @@ mod tests {
             price: 0,
             position: 0,
         }
+    }
+
+    #[test]
+    fn tiny_gross_profit_rests_the_account_only_when_every_pair_was_priced() {
+        let record = |profit: Option<f64>| {
+            let mut record = failed(job(1, 1, 600.0), 1000, "x".into());
+            record.error = profit.is_none().then(|| "quote failed".into());
+            record.profit_usd = profit;
+            record.net_usd = profit.map(|p| p - 0.1);
+            record
+        };
+        assert!(matches!(
+            outcome(&[record(Some(0.003)), record(Some(0.99))]),
+            Outcome::Dust
+        ));
+        assert!(matches!(outcome(&[record(Some(1.0))]), Outcome::Profitable));
+        assert!(matches!(
+            outcome(&[record(Some(0.003)), record(None)]),
+            Outcome::Unprofitable
+        ));
+        assert!(matches!(outcome(&[]), Outcome::Unprofitable));
+    }
+
+    #[test]
+    fn rest_entry_names_the_borrower_profit_and_duration() {
+        let mut record = failed(job(1, 7, 600.0), 1000, "x".into());
+        record.profit_usd = Some(0.25);
+        let entry = rest_entry(job(1, 7, 600.0), &[record]);
+        assert_eq!(entry["max_profit_usd"], 0.25);
+        assert_eq!(entry["rest_ms"], 300_000);
+        assert_eq!(entry["state_block"], 7);
+        assert_eq!(entry["protocol"], Protocol::Venus.as_str());
+        assert!(entry["borrower"].is_string());
     }
 
     #[test]
