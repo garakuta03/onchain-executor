@@ -2,6 +2,9 @@ x-service: &service
   image: onchain-executor:${BOT_TAG:-local}
   pull_policy: never
   network_mode: host
+  # An unset host variable leaves the mounted BOT_ENV_FILE in control.
+  environment:
+    - MIN_DEBT_USD
   user: "${BOT_UID:-1000}:${BOT_GID:-1000}"
   restart: unless-stopped
   init: true

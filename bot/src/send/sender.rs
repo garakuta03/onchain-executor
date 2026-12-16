@@ -175,7 +175,7 @@ impl Chain {
     }
 }
 
-fn gas_limit(estimate: u64) -> Result<u64> {
+pub(super) fn gas_limit(estimate: u64) -> Result<u64> {
     Ok(estimate.checked_mul(6).context("gas overflow")?.div_ceil(5))
 }
 
@@ -191,6 +191,15 @@ fn quantity(v: &Value) -> Result<u64> {
 // Keep the token amount integral even above the exact range of f64.
 pub(super) fn minimum(c: &Candidate) -> Result<U256> {
     let (n, d) = scaled_amount(c.profit, c.gas_usd, c.gross_usd)?;
+    // A successful transaction can consume more than its estimate. Cover
+    // every gas unit allowed by the transaction, rounding up in token units.
+    ensure!(c.gas_used > 0, "zero gas estimate");
+    let n = n
+        .checked_mul(U512::from(gas_limit(c.gas_used)?))
+        .context("minimum profit overflow")?;
+    let d = d
+        .checked_mul(U512::from(c.gas_used))
+        .context("minimum profit denominator overflow")?;
     let result = n.div_ceil(d);
     ensure!(result <= U512::from(U256::MAX), "minimum profit overflow");
     Ok(result.to())

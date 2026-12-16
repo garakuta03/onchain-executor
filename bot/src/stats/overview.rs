@@ -66,7 +66,7 @@ struct Status {
     reasons: Vec<String>,
 }
 
-fn status(h: &Health, ratio: Option<f64>) -> Status {
+fn status(h: &Health, ratio: Option<f64>, blocks: i64) -> Status {
     let mut reasons = Vec::new();
     let age = h
         .last_recorded_ms
@@ -103,7 +103,12 @@ fn status(h: &Health, ratio: Option<f64>) -> Status {
     if h.send.in_flight {
         reasons.push("結果待ちの送信があります".into());
     }
-    if !h.gap_count_by_reason.is_empty() {
+    // The judge records one gap per degraded height. Use the full hour,
+    // including missing heights, rather than the recent gaps shown in health.
+    if h.gap_count_by_reason
+        .iter()
+        .any(|(reason, &count)| reason != "judge_degraded" || count > blocks as usize / 20)
+    {
         reasons.push("直近1時間に記録の欠落があります".into());
     }
     let level = if critical {
@@ -134,7 +139,7 @@ fn label(code: &str) -> &'static str {
         "InTime" => "間に合った",
         "Late" => "遅れた",
         "Missed" => "見逃し",
-        "MidBlock" => "ブロック内",
+        "MidBlock" => "同じブロックで決着",
         "Unprofitable" => "赤字",
         "OutOfScope" => "対象外",
         "Unresolved" => "結果不明",
@@ -171,6 +176,7 @@ fn label(code: &str) -> &'static str {
 
 #[derive(Serialize)]
 struct Liquidation {
+    explanation: &'static str,
     name: &'static str,
     count: i64,
     profit_usd: Option<f64>,
@@ -367,6 +373,17 @@ pub fn overview(store: &Store, now_ms: u64) -> Result<Overview> {
         .into_iter()
         .map(|code| Liquidation {
             name: label(code),
+            explanation: match code {
+                "InTime" => "期限内の試算で黒字",
+                "Late" => "試算が期限に間に合わず",
+                "Missed" => "清算前に試算できず",
+                "MidBlock" => "直前のブロックでは清算不可",
+                "Unprofitable" => "期限内の試算で利益なし、または失敗",
+                "OutOfScope" => "銘柄や金額などが条件外",
+                "Unresolved" => "情報不足で判定できず",
+                "Pending" => "清算時の状況を確認中",
+                _ => UNKNOWN,
+            },
             count: counts.get(code).copied().unwrap_or_default(),
             profit_usd: profits.get(code).copied(),
         })
@@ -378,7 +395,7 @@ pub fn overview(store: &Store, now_ms: u64) -> Result<Overview> {
     }
     let data = Overview {
         now_ms,
-        status: status(&h, hour.ratio),
+        status: status(&h, hour.ratio, hour.blocks),
         hour,
         hours: hourly_at(store, 24, now_ms)?,
         borrowers: store.borrower_count(Protocol::Venus)? + store.borrower_count(Protocol::Aave)?,

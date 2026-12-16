@@ -65,7 +65,8 @@ svg {display:block; width:100%; height:232px; overflow:visible}
 svg text {fill:var(--muted); font:16px system-ui,sans-serif}
 .grid {stroke:var(--line)}
 .target {stroke:var(--ink); stroke-width:2; stroke-dasharray:6 4}
-#send-history td {padding-block:7px}
+#send-history td,#classes td {padding-block:7px}
+#classes small {margin-left:1em; color:var(--muted)}
 @media(max-width:960px) {.cards {grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:700px) {
   main {padding:14px}
@@ -74,6 +75,7 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
   summary span {display:block; margin-left:1.25em}
   .banner {gap:4px 12px}
   th,td {padding:10px 3px}
+  #classes small {display:block; margin-left:0; line-height:1.35}
   :is(#recent,#send-history,#near) table,:is(#recent,#send-history,#near) tbody,:is(#recent,#send-history,#near) tr {display:block}
   :is(#recent,#send-history,#near) thead {display:none}
   :is(#recent,#send-history,#near) tr {border-top:1px solid var(--line); padding:10px 0}
@@ -297,7 +299,7 @@ function render(data) {
   byId("cards").innerHTML = cards(data.send);
   summaries(data);
   byId("classes").innerHTML = table(["分類","件数","想定利益"], data.liquidations.map(row =>
-    [row.name, number(row.count)+"件", row.count ? money(row.profit_usd) : none]), [1,2]);
+    [escapeHtml(row.name)+"<small>"+escapeHtml(row.explanation)+"</small>", number(row.count)+"件", row.count ? money(row.profit_usd) : none]), [1,2]);
   const m = data.send.month;
   byId("month").textContent = m ?
     `今月の集計 ・ 本番 ${number(m.live_sent)}件（成功 ${number(m.success)}件、失敗 ${number(m.reverted)}件、結果不明 ${number(m.unknown)}件） ・ 記録のみ ${number(m.shadow_would_send)}件 ・ 推定純利益 ${money(m.estimated_profit_usd)}` : "";

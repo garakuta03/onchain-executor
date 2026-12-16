@@ -41,6 +41,7 @@ pub fn bind_addr(port: u16) -> SocketAddr {
 
 pub async fn serve(store_path: impl AsRef<Path>, port: u16) -> Result<()> {
     let contents = config::env_file()?;
+    config::init_floors(&contents)?;
     let tailnet = config::tailnet_host(&contents)?;
     let token = config::mcp_token(&contents)?.map(keccak256_uncached);
     drop(contents);
@@ -278,7 +279,7 @@ impl Reports {
     }
 
     #[tool(
-        description = "Read borrowers close to liquidation (health factor under 1.10, debt of at least 500 USD), in-scope first, then by health with accounts under 1 last within each group. Includes collateral, debt_assets, closeness and scope. stale means the watcher stopped updating the list; drop_percent is a rough guide to the price move left.",
+        description = "Read borrowers close to liquidation (health factor under 1.10, debt at or above MIN_DEBT_USD), in-scope first, then by health with accounts under 1 last within each group. Includes collateral, debt_assets, closeness and scope. stale means the watcher stopped updating the list; drop_percent is a rough guide to the price move left.",
         annotations(read_only_hint = true)
     )]
     async fn list_near_liquidations(

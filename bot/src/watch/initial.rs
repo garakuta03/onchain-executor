@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 pub(super) struct Hints {
     open: HashSet<Key>,
-    health: HashMap<Key, f64>,
+    health: HashMap<Key, (f64, f64)>,
 }
 
 impl Hints {
@@ -48,7 +48,7 @@ fn open_opportunities(store: &Store) -> Result<HashSet<Key>> {
     Ok(open)
 }
 
-fn near_health(store: &Store) -> Result<HashMap<Key, f64>> {
+fn near_health(store: &Store) -> Result<HashMap<Key, (f64, f64)>> {
     let mut stmt = store.connection().prepare(
         "SELECT protocol, borrower, health, debt_usd FROM near_accounts
          WHERE typeof(checked_ms) = 'integer' AND checked_ms >= 0",
@@ -62,7 +62,7 @@ fn near_health(store: &Store) -> Result<HashMap<Key, f64>> {
             && debt.is_finite()
             && judge::tier(h, debt) == Tier::Near
         {
-            health.insert(key, h);
+            health.insert(key, (h, debt));
         }
     }
     Ok(health)
@@ -87,21 +87,26 @@ impl Initial {
         keys.extend(aave.map(|address| (Protocol::Aave, address)));
 
         // Only reorder actual borrowers. Open opportunities lead, with the
-        // lowest known health first within each group. Stable ties interleave.
+        // largest debt then lowest health in each group. Stable ties interleave.
         let Hints { open, health } = hints;
         let mut priority = Vec::new();
         keys.retain(|key| {
             let eligible = open.contains(key);
             let h = health.get(key).copied();
             if eligible || h.is_some() {
-                priority.push((!eligible, h.unwrap_or(f64::INFINITY), *key));
+                let (health, debt) = h.unwrap_or((f64::INFINITY, 0.));
+                priority.push((!eligible, debt, health, *key));
                 false
             } else {
                 true
             }
         });
-        priority.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        let pending: VecDeque<_> = priority.into_iter().map(|(_, _, key)| key).collect();
+        priority.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        });
+        let pending: VecDeque<_> = priority.into_iter().map(|(_, _, _, key)| key).collect();
         keys.splice(..0, pending.iter().copied());
         Ok(Self {
             pending,
@@ -239,6 +244,17 @@ mod tests {
     }
 
     #[test]
+    fn larger_near_borrowers_lead_warmup() -> Result<()> {
+        let (store, keys) = borrowers()?;
+        let mut small = near(keys[0], 0.99);
+        small.debt_usd = 25.;
+        store.replace_near(&[small, near(keys[1], 1.01)], 10, true)?;
+        let mut initial = Initial::load(&store, Hints::capture(&store))?;
+        assert_eq!(initial.keys.next(), Some(keys[1]));
+        Ok(())
+    }
+
+    #[test]
     fn warming_hints_only_reorder_known_borrowers_by_health() -> Result<()> {
         let (store, keys) = borrowers()?;
         store.replace_near(
@@ -265,9 +281,15 @@ mod tests {
         let replace = |rows: Vec<NearRow>| store.replace_near(&rows, 10, false);
         replace(vec![near(keys[0], 1.01)])?;
         assert!(replace(vec![near(keys[1], 1.02); 2]).is_err());
-        assert_eq!(near_health(&store)?, HashMap::from([(keys[0], 1.01)]));
+        assert_eq!(
+            near_health(&store)?,
+            HashMap::from([(keys[0], (1.01, 500.))])
+        );
         replace(vec![near(keys[1], 1.02)])?;
-        assert_eq!(near_health(&store)?, HashMap::from([(keys[1], 1.02)]));
+        assert_eq!(
+            near_health(&store)?,
+            HashMap::from([(keys[1], (1.02, 500.))])
+        );
         replace(vec![])?;
         assert!(near_health(&store)?.is_empty());
         Ok(())
@@ -280,7 +302,7 @@ mod tests {
             "",
             "INSERT INTO near_accounts VALUES ('Aave', X'01', 1, 500, X'', 1),
              ('Aave', CAST(zeroblob(19) || X'04' AS BLOB), 'bad', 500, X'', 1),
-             ('Venus', CAST(zeroblob(19) || X'02' AS BLOB), 0.9, 499, X'', 1),
+             ('Venus', CAST(zeroblob(19) || X'02' AS BLOB), 0.9, 19, X'', 1),
              ('Venus', CAST(zeroblob(19) || X'03' AS BLOB), 1.10, 500, X'', 1)",
             "DROP TABLE near_accounts",
             "DROP TABLE opportunities",
@@ -317,7 +339,7 @@ mod tests {
             initial.update_progress(&runtime, &schedule, 1, started);
             assert_eq!(initial.prioritised(), 1);
         }
-        assert_eq!(near_health(store)?, HashMap::from([(failed, 1.02)]));
+        assert_eq!(near_health(store)?, HashMap::from([(failed, (1.02, 500.))]));
         assert_eq!(seen[0], failed);
         seen.sort();
         assert_eq!(

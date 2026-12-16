@@ -294,7 +294,7 @@ async fn gas_failure_and_failed_subcalls_are_retried_to_singletons() {
 #[test]
 fn full_watch_fits_one_round_with_gas_headroom() {
     assert_eq!((HEAVY_LIMIT, MAX_CONCURRENT), (80, 8));
-    assert!(455usize.div_ceil(HEAVY_LIMIT) <= MAX_CONCURRENT);
+    assert!(600usize.div_ceil(HEAVY_LIMIT) <= MAX_CONCURRENT);
 }
 
 #[tokio::test]
@@ -439,10 +439,6 @@ async fn screening_reads_debt_and_assets_without_loading_positions() {
                 let selector = &call.callData[..4];
                 assert_ne!(selector, VToken::getAccountSnapshotCall::SELECTOR);
                 assert_ne!(selector, AaveDataProvider::getUserReserveDataCall::SELECTOR);
-                if selector == Venus::getAccountLiquidityCall::SELECTOR {
-                    let call = Venus::getAccountLiquidityCall::abi_decode(&call.callData).unwrap();
-                    assert_ne!(call.borrower, low_debt);
-                }
                 if selector == Pool::getUserConfigurationCall::SELECTOR {
                     // Reserve 0 is collateral only. Reserve 2 is borrowed.
                     return TestResult {
@@ -488,11 +484,11 @@ async fn screening_reads_debt_and_assets_without_loading_positions() {
     assert_eq!(aave.assets, vec![RESERVE_ZERO, ASSET]);
     assert_eq!(aave.debt_assets, vec![ASSET]);
     assert_eq!(aave.debt_usd, 500.0);
-    let ignored = readings[2].as_ref().unwrap();
-    assert_eq!(ignored.debt_usd, 100.0);
-    assert_eq!(ignored.health, f64::INFINITY);
-    assert_eq!(ignored.assets, vec![ASSET]);
-    assert!(ignored.debt_assets.is_empty());
+    let small = readings[2].as_ref().unwrap();
+    assert_eq!(small.debt_usd, 100.0);
+    assert!((small.health - 0.4).abs() < 0.001);
+    assert_eq!(small.assets, vec![ASSET]);
+    assert!(small.debt_assets.is_empty());
 }
 
 #[tokio::test]

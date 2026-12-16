@@ -32,14 +32,14 @@ fn boundaries() {
     for (c, skip) in [
         (
             Candidate {
-                gross_usd: 24.99,
+                gross_usd: 0.99,
                 ..candidate()
             },
             Skip::Gross,
         ),
         (
             Candidate {
-                gas_usd: 2.5025,
+                gas_usd: 12.51,
                 ..candidate()
             },
             Skip::Gas,
@@ -364,7 +364,7 @@ async fn fork_lifecycle() -> Result<()> {
 }
 #[test]
 fn min_profit_rounds_up() {
-    assert_eq!(sender::minimum(&candidate()).unwrap(), U256::from(11));
+    assert_eq!(sender::minimum(&candidate()).unwrap(), U256::from(13));
 }
 
 #[tokio::test]
@@ -430,4 +430,34 @@ async fn stop_and_unreadable_history_fail_closed() -> Result<()> {
     let report = crate::stats::recent_sends(&store, 1)?;
     assert_eq!(report["skip_counts"], json!({"unavailable":1}));
     Ok(())
+}
+
+#[test]
+fn small_send_covers_the_full_gas_limit_even_with_relaxed_settings() {
+    let mut c = candidate();
+    c.gross_usd = 1.;
+    c.gas_usd = 0.5;
+    c.profit = U256::from(3);
+    let x = Context {
+        head_block: 10,
+        ..Default::default()
+    };
+    assert_eq!(gate(&Limits::default(), &c, &x), Ok(()));
+    assert_eq!(sender::minimum(&c).unwrap(), U256::from(2));
+    c.gas_usd = 0.85;
+    let limits = Limits {
+        max_gas_ratio: 2.,
+        ..Default::default()
+    };
+    assert_eq!(gate(&limits, &c, &x), Err(Skip::Gas));
+}
+
+#[test]
+fn minimum_accounts_for_the_last_fractional_gas_unit() {
+    let mut c = candidate();
+    c.gas_used = 6;
+    c.profit = U256::from(100);
+    c.gross_usd = 1.;
+    c.gas_usd = 0.5;
+    assert_eq!(sender::minimum(&c).unwrap(), U256::from(67));
 }

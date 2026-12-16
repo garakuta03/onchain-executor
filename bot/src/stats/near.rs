@@ -61,10 +61,15 @@ const WINDOW_MS: u64 = 7 * DAY_MS;
 const IN_SCOPE: &str = "対象";
 
 fn scope(protocol: &str, debt_usd: f64, support: &[Option<bool>]) -> &'static str {
-    let bonus = if protocol == "Venus" { 0.10 } else { 0.05 };
+    // Venus pays half of its 10% incentive to the treasury.
+    let bonus = match protocol {
+        "Venus" | "Aave" => 0.05,
+        _ => return "確認中",
+    };
+    let floors = crate::config::floors();
     if !support.is_empty() && support.iter().all(|s| *s == Some(false)) {
         "対象外: 非対応の銘柄"
-    } else if debt_usd * 0.5 * bonus < crate::send::Limits::default().min_gross_usd {
+    } else if debt_usd < floors.debt || debt_usd * 0.5 * bonus < floors.gross {
         "対象外: 利益が少ない"
     } else if !support.contains(&Some(true)) {
         "確認中"

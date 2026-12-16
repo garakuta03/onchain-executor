@@ -29,8 +29,6 @@ use tokio::{
 const CAPACITY: usize = 32;
 const CONCURRENCY: usize = 2;
 const TIMEOUT: Duration = Duration::from_secs(3);
-/// A position whose every pair grosses less than this is left alone for a while.
-const MIN_WORTH_USD: f64 = 1.0;
 const DUST_REST_MS: u64 = 300_000;
 
 #[derive(Clone, Copy, Debug)]
@@ -127,10 +125,14 @@ struct Queue {
 
 impl Queue {
     fn priority(&self, a: &Job, b: &Job) -> std::cmp::Ordering {
-        (!self.policies.contains_key(&a.key))
-            .cmp(&!self.policies.contains_key(&b.key))
+        a.debt
+            .total_cmp(&b.debt)
+            .then_with(|| {
+                self.policies
+                    .contains_key(&b.key)
+                    .cmp(&self.policies.contains_key(&a.key))
+            })
             .then_with(|| a.block.cmp(&b.block))
-            .then_with(|| a.debt.total_cmp(&b.debt))
             .then_with(|| a.key.cmp(&b.key))
     }
 
@@ -180,11 +182,13 @@ impl Queue {
         if self.running.len() == CONCURRENCY {
             return None;
         }
-        let job = *self.pending.values().max_by(|a, b| self.priority(a, b))?;
         // Keep a slot available for the first trial of a newly eligible account.
-        if self.running.len() == CONCURRENCY - 1 && self.policies.contains_key(&job.key) {
-            return None;
-        }
+        let first_only = self.running.len() == CONCURRENCY - 1;
+        let job = *self
+            .pending
+            .values()
+            .filter(|job| !first_only || !self.policies.contains_key(&job.key))
+            .max_by(|a, b| self.priority(a, b))?;
         self.pending.remove(&job.key);
         self.running.insert(job.key, job.block);
         let policy = self.policies.get(&job.key);
@@ -378,7 +382,11 @@ async fn execute(
         .pop()
         .unwrap();
         let account = match account {
-            Ok(account) if account.debt_usd >= 500.0 && account.health < 1.0 => account,
+            Ok(account)
+                if account.debt_usd >= crate::config::floors().debt && account.health < 1.0 =>
+            {
+                account
+            }
             Ok(_) => return (Outcome::Unavailable, Vec::new()),
             Err((_, error)) => return (Outcome::Unavailable, vec![failed(job, started, error)]),
         };
@@ -433,7 +441,10 @@ async fn execute(
 }
 
 fn is_dust(position: &Position) -> bool {
-    position.collaterals.iter().all(|&(_, _, usd)| usd < 500.0)
+    position
+        .collaterals
+        .iter()
+        .all(|&(_, _, usd)| usd < crate::config::floors().debt)
 }
 
 fn no_pair(job: Job, started: u64, position: &Position) -> Option<TrialRecord> {
@@ -473,7 +484,10 @@ fn rest_entry(job: Job, records: &[TrialRecord]) -> serde_json::Value {
 
 fn outcome(records: &[TrialRecord]) -> Outcome {
     let tiny = |record: &TrialRecord| {
-        !record.partial_quote && record.profit_usd.is_some_and(|usd| usd < MIN_WORTH_USD)
+        !record.partial_quote
+            && record
+                .profit_usd
+                .is_some_and(|usd| usd < crate::config::floors().gross)
     };
     if !records.is_empty() && records.iter().all(tiny) {
         Outcome::Dust
@@ -632,31 +646,31 @@ mod tests {
     }
 
     #[test]
-    fn queue_is_bounded_prioritizes_newest_then_largest_and_runs_one_per_account() {
+    fn queue_is_bounded_prioritizes_largest_then_newest_and_runs_one_per_account() {
         let mut queue = Queue::default();
         for id in 1..=CAPACITY as u8 {
             assert!(queue.offer(job(id, 40, 500.0), 1000));
         }
-        assert!(queue.offer(job(51, 41, 4000.0), 1000));
+        assert!(queue.offer(job(51, 40, 4000.0), 1000));
         assert!(queue.offer(job(52, 41, 3000.0), 1000));
         assert_eq!(queue.pending.len(), CAPACITY);
         let first = queue.take().unwrap().0;
-        assert_eq!(first.key, job(51, 41, 4000.0).key);
+        assert_eq!(first.key, job(51, 40, 4000.0).key);
         assert!(!queue.offer(job(51, 42, 4000.0), 1000));
         assert_eq!(queue.take().unwrap().0.key, job(52, 41, 3000.0).key);
         assert!(queue.take().is_none());
         assert_eq!(queue.minimum_block(), 40);
-        assert_eq!(failed(first, 1000, "timeout".into()).state_block, 41);
+        assert_eq!(failed(first, 1000, "timeout".into()).state_block, 40);
     }
 
     #[test]
-    fn backoff_grows_and_new_accounts_skip_the_retry_queue() {
+    fn backoff_grows_and_equal_size_new_accounts_skip_the_retry_queue() {
         let mut queue = Queue::default();
         let a = job(1, 1, 2000.0);
         queue.finish(a, Outcome::Unprofitable, 1000);
         assert!(!queue.offer(a, 3999));
         assert!(queue.offer(a, 4000));
-        let new = job(2, 1, 600.0);
+        let new = job(2, 1, 2000.0);
         assert!(queue.offer(new, 4000));
         assert_eq!(queue.take().unwrap().0.key, new.key);
         queue.finish(new, Outcome::Profitable, 4000);
@@ -700,8 +714,8 @@ mod tests {
         let mut position = Position::default();
         assert!(is_dust(&position));
         position.collaterals = vec![
-            (Address::ZERO, U256::ONE, 300.0),
-            (Address::with_last_byte(1), U256::ONE, 499.99),
+            (Address::ZERO, U256::ONE, 10.0),
+            (Address::with_last_byte(1), U256::ONE, 19.99),
         ];
         assert!(is_dust(&position));
         let mut queue = Queue::default();
@@ -710,7 +724,7 @@ mod tests {
         assert!(!queue.offer(Job { price: 1, ..j }, 300_999));
         assert!(queue.offer(j, 301_000));
         assert!(queue.take().unwrap().1.is_none());
-        position.collaterals[1].2 = 500.0;
+        position.collaterals[1].2 = 20.0;
         assert!(!is_dust(&position));
         queue.finish(j, Outcome::Dust, 301_100);
         assert!(queue.offer(Job { position: 1, ..j }, 301_101));

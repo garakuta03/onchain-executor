@@ -14,6 +14,63 @@ pub const WS_URL: &str = "wss://bsc-rpc.publicnode.com";
 pub const MCP_HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
 pub const DEFAULT_MCP_PORT: u16 = 8787;
 
+// Each executable loads one immutable set before starting workers. The dashboard
+// and MCP also need these two numbers, without loading live signing credentials.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Floors {
+    pub debt: f64,
+    pub gross: f64,
+}
+
+const DEFAULT_DEBT_USD: f64 = 20.;
+static FLOORS: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
+
+pub(crate) fn floors() -> Floors {
+    FLOORS.get().copied().unwrap_or_else(|| Floors {
+        debt: DEFAULT_DEBT_USD,
+        gross: Limits::default().min_gross_usd,
+    })
+}
+
+fn number(contents: &str, name: &str, default: f64) -> io::Result<f64> {
+    let Some(value) = server_setting(contents, name)?.filter(|v| !v.is_empty()) else {
+        return Ok(default);
+    };
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n >= 0.)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {name}")))
+}
+
+fn parse_floors(contents: &str) -> io::Result<Floors> {
+    let debt = number(contents, "MIN_DEBT_USD", DEFAULT_DEBT_USD)?;
+    if debt <= 0. {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid MIN_DEBT_USD",
+        ));
+    }
+    Ok(Floors {
+        debt,
+        gross: number(
+            contents,
+            "SEND_MIN_GROSS_USD",
+            Limits::default().min_gross_usd,
+        )?,
+    })
+}
+
+pub(crate) fn init_floors(contents: &str) -> io::Result<()> {
+    let parsed = parse_floors(contents)?;
+    if *FLOORS.get_or_init(|| parsed) != parsed {
+        return Err(io::Error::other(
+            "restart required to change liquidation floors",
+        ));
+    }
+    Ok(())
+}
+
 pub struct Config {
     /// Poll an HTTP endpoint for block heads next to the subscription.
     pub head_poll: bool,
@@ -45,8 +102,12 @@ impl Config {
             .then(|| crate::send::LiveConfig::parse(&contents))
             .transpose()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{err:#}")))?;
+        let head_poll = run && head_poll(&contents)?;
+        if run {
+            init_floors(&contents)?;
+        }
         Ok(Self {
-            head_poll: run && head_poll(&contents)?,
+            head_poll,
             live,
             webhook: server_setting(&contents, "WEBHOOK_URL")?
                 .map(crate::notify::Webhook::parse)
@@ -315,25 +376,36 @@ fn send_settings(contents: &str, run: bool) -> io::Result<(SendMode, Limits)> {
         _ => return Err(invalid("SEND_MODE")),
     };
     let mut l = Limits::default();
-    let number = |name: &str, default: f64| -> io::Result<f64> {
-        let Some(value) = server_setting(contents, name)?.filter(|v| !v.is_empty()) else {
-            return Ok(default);
-        };
-        value
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite() && *n >= 0.)
-            .ok_or_else(|| invalid(name))
-    };
     if mode == SendMode::Live {
-        l.max_repay_usd = number("SEND_MAX_REPAY_USD", l.max_repay_usd)?;
-        l.max_gas_gwei = number("SEND_MAX_GAS_GWEI", l.max_gas_gwei)?;
+        l.max_repay_usd = number(contents, "SEND_MAX_REPAY_USD", l.max_repay_usd)?;
+        l.max_gas_gwei = number(contents, "SEND_MAX_GAS_GWEI", l.max_gas_gwei)?;
     }
-    l.min_gross_usd = number("SEND_MIN_GROSS_USD", l.min_gross_usd)?;
-    l.max_gas_ratio = number("SEND_MAX_GAS_PERCENT", l.max_gas_ratio * 100.)? / 100.;
-    l.daily_loss_usd = number("SEND_DAILY_LOSS_USD", l.daily_loss_usd)?;
+    l.min_gross_usd = parse_floors(contents)?.gross;
+    l.max_gas_ratio = number(contents, "SEND_MAX_GAS_PERCENT", l.max_gas_ratio * 100.)? / 100.;
+    l.daily_loss_usd = number(contents, "SEND_DAILY_LOSS_USD", l.daily_loss_usd)?;
     if let Some(n) = server_setting(contents, "SEND_MAX_FAILURES")?.filter(|v| !v.is_empty()) {
         l.max_failures = n.parse().map_err(|_| invalid("SEND_MAX_FAILURES"))?;
     }
     Ok((mode, l))
+}
+
+#[test]
+fn debt_floor_is_positive_and_finite() {
+    assert_eq!(
+        parse_floors("").unwrap(),
+        Floors {
+            debt: 20.,
+            gross: 1.
+        }
+    );
+    assert_eq!(
+        parse_floors("MIN_DEBT_USD=7.5\nSEND_MIN_GROSS_USD=2").unwrap(),
+        Floors {
+            debt: 7.5,
+            gross: 2.
+        }
+    );
+    for value in ["0", "-1", "NaN", "inf", "-inf", "abc"] {
+        assert!(send_settings(&format!("MIN_DEBT_USD={value}"), true).is_err());
+    }
 }

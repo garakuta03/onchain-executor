@@ -491,7 +491,7 @@ async fn screen_venus(calls: &Calls<'_>, borrower: Address) -> Result<Screen> {
         .filter_map(|(&asset, &debt)| (debt > 0.0).then_some(asset))
         .collect();
     let debt_usd = f64::from(vai) / 1e18 + debts.into_iter().sum::<f64>();
-    let health = if debt_usd >= 500.0 {
+    let health = if debt_usd >= crate::config::floors().debt {
         let liquidity = venus_liquidity(calls, borrower).await?;
         venus_health_with_debt(liquidity.liquidity, liquidity.shortfall, debt_usd * 1e18)
     } else {
