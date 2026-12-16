@@ -255,6 +255,8 @@ def main():
         px = prices({t for e in rows for t in (e["debt"], e["collateral"]) if t}, hour * 3600 + 1800)
         for e in rows:
             e["usd"] = e["amount"] * px[e["debt"]] if e["debt"] in px else None
+            if e["usd"] is not None and e["usd"] > 1e9:  # 偽のトークンや壊れた価格は数えない
+                e["usd"] = None
             known = e["usd"] is not None and e["collateral"] in px and e["seized"] is not None
             e["gross"] = e["seized"] * px[e["collateral"]] - e["usd"] if known else None
 
