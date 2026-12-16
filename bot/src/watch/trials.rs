@@ -342,6 +342,7 @@ fn failed(job: Job, started: u64, error: String) -> TrialRecord {
         gas_price: 0,
         net_usd: None,
         error: Some(error),
+        partial_quote: false,
     }
 }
 
@@ -460,12 +461,20 @@ fn rest_entry(job: Job, records: &[TrialRecord]) -> serde_json::Value {
         .iter()
         .filter_map(|record| record.profit_usd)
         .reduce(f64::max);
-    json!({"state_block": job.block, "protocol": job.key.0.as_str(), "borrower": job.key.1,
+    // No records means the collateral check rested it before anything was quoted.
+    let reason = if records.is_empty() {
+        "small_collateral"
+    } else {
+        "tiny_profit"
+    };
+    json!({"reason": reason, "state_block": job.block, "protocol": job.key.0.as_str(), "borrower": job.key.1,
         "max_profit_usd": max_profit_usd, "rest_ms": DUST_REST_MS})
 }
 
 fn outcome(records: &[TrialRecord]) -> Outcome {
-    let tiny = |record: &TrialRecord| record.profit_usd.is_some_and(|usd| usd < MIN_WORTH_USD);
+    let tiny = |record: &TrialRecord| {
+        !record.partial_quote && record.profit_usd.is_some_and(|usd| usd < MIN_WORTH_USD)
+    };
     if !records.is_empty() && records.iter().all(tiny) {
         Outcome::Dust
     } else if best(records).is_some_and(|record| record.net_usd.unwrap_or_default() > 0.0) {
@@ -535,16 +544,18 @@ pub(super) async fn run(
                 }
                 store.insert_trial_batch(&records)?;
                 store.add_trial_ms(job.block, elapsed)?;
-                if matches!(outcome, Outcome::Dust) {
-                    log(logger, "trial_rest", rest_entry(job, &records), None);
-                }
-                trials.update(|queue| {
+                let rest = matches!(outcome, Outcome::Dust);
+                let retired = trials.update(|queue| {
                     let retired = queue.retired.contains(&job.key);
                     queue.finish(job, outcome, now_ms());
                     if !retired {
                         queue.policies.entry(job.key).or_default().debt_exclusions = exclusions;
                     }
+                    retired
                 });
+                if rest && !retired {
+                    log(logger, "trial_rest", rest_entry(job, &records), None);
+                }
                 caches.push(cache);
                 log(logger, "trial_job", json!({"state_block": job.block,
                     "protocol": job.key.0.as_str(), "borrower": job.key.1,
@@ -595,6 +606,12 @@ mod tests {
             Outcome::Unprofitable
         ));
         assert!(matches!(outcome(&[]), Outcome::Unprofitable));
+        let mut partial = record(Some(0.003));
+        partial.partial_quote = true;
+        assert!(matches!(
+            outcome(&[record(Some(0.003)), partial]),
+            Outcome::Unprofitable
+        ));
     }
 
     #[test]
@@ -604,6 +621,11 @@ mod tests {
         let entry = rest_entry(job(1, 7, 600.0), &[record]);
         assert_eq!(entry["max_profit_usd"], 0.25);
         assert_eq!(entry["rest_ms"], 300_000);
+        assert_eq!(entry["reason"], "tiny_profit");
+        assert_eq!(
+            rest_entry(job(1, 7, 600.0), &[])["reason"],
+            "small_collateral"
+        );
         assert_eq!(entry["state_block"], 7);
         assert_eq!(entry["protocol"], Protocol::Venus.as_str());
         assert!(entry["borrower"].is_string());

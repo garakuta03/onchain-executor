@@ -100,7 +100,7 @@ impl Intake {
             self.poll_alive_ms = Some(head.received_ms);
         }
         let input = json!({
-            "block": head.number, "source": source.as_str(), "recv_delay_ms":
+            "block": head.number, "hash": head.hash, "source": source.as_str(), "recv_delay_ms":
             i128::from(head.received_ms) - i128::from(head.block_time_ms),
         });
         let previous = self.tracker.last;
@@ -163,8 +163,9 @@ impl Intake {
         retry_ms: u64,
     ) -> Result<()> {
         let recent = |at: u64| detected.saturating_sub(at) <= COVER_MS;
-        let covered = self.poll_alive_ms.is_some_and(recent)
-            && self.tracker.last.is_some_and(|(_, at)| recent(at));
+        let head_at = self.tracker.last.map(|(_, at)| at);
+        let poll_at = self.poll_alive_ms;
+        let covered = poll_at.is_some_and(recent) && head_at.is_some_and(recent);
         if !covered {
             let from = self
                 .outage
@@ -181,7 +182,9 @@ impl Intake {
         log(
             &runtime.logger,
             "head_disconnect",
-            json!({"retry_ms": retry_ms, "covered": covered}),
+            json!({"retry_ms": retry_ms, "covered": covered, "detected_ms": detected,
+                "head_age_ms": head_at.map(|at| detected.saturating_sub(at)),
+                "poll_age_ms": poll_at.map(|at| detected.saturating_sub(at))}),
             Some(reason),
         );
         Ok(())
@@ -438,6 +441,66 @@ mod tests {
             intake.accept(&runtime, arrival, &latest, None)?;
         }
         assert_eq!(disconnects(&runtime), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_covered_loss_is_still_recorded_once_polling_stops_too() -> Result<()> {
+        let (runtime, mut intake, latest, _seen) = setup();
+        for arrival in [
+            Arrival::Head(head(42, 10_000, 1), Source::Ws),
+            Arrival::Head(head(43, 10_450, 2), Source::Poll),
+            down(10_550),
+            down(13_050),
+        ] {
+            intake.accept(&runtime, arrival, &latest, None)?;
+        }
+        assert_eq!(disconnects(&runtime), 1);
+        let from: i64 = runtime.store.connection().query_row(
+            "SELECT from_ms FROM gaps WHERE reason='head_disconnect'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(from, 10_450);
+        Ok(())
+    }
+
+    #[test]
+    fn head_and_disconnect_logs_carry_what_is_needed_to_trace_them() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("head-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime = Runtime::new(Path::new(":memory:"), Logger::new(&dir, Vec::new()), None)?;
+        let (latest, _seen) = watch::channel(None);
+        let mut intake = Intake::new(1);
+        for arrival in [
+            Arrival::Head(head(42, 10_000, 1), Source::Poll),
+            Arrival::Head(head(42, 10_040, 2), Source::Ws),
+            down(10_550),
+        ] {
+            intake.accept(&runtime, arrival, &latest, None)?;
+        }
+        let mut lines = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                for line in std::fs::read_to_string(path)?.lines() {
+                    lines.push(serde_json::from_str::<serde_json::Value>(line)?);
+                }
+            }
+        }
+        let input = |action: &str| {
+            lines
+                .iter()
+                .find(|line| line["action"] == action)
+                .map(|line| line["input"].clone())
+                .unwrap()
+        };
+        assert_eq!(input("head")["hash"], json!(B256::with_last_byte(1)));
+        assert_eq!(input("head_late")["hash"], json!(B256::with_last_byte(2)));
+        assert_eq!(input("head_disconnect")["detected_ms"], 10_550);
+        assert_eq!(input("head_disconnect")["head_age_ms"], 550);
+        assert_eq!(input("head_disconnect")["poll_age_ms"], 550);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

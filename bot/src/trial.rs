@@ -537,6 +537,7 @@ impl Attempt<'_> {
             gas_price,
             net_usd: None,
             error: None,
+            partial_quote: false,
         }
     }
 
@@ -1007,6 +1008,7 @@ impl Attempt<'_> {
         let partial = &partial_paths;
         let mut computed = stream::iter(work.into_iter().enumerate())
             .map(|(index, (mut rec, pricing, key))| async move {
+                rec.partial_quote = key.is_some_and(|key| partial.contains_key(&key));
                 let result = match key {
                     None => self.simulate(&mut rec, Bytes::new(), Some(pricing)).await,
                     Some(key) => match paths.get(&key).or_else(|| partial.get(&key)) {

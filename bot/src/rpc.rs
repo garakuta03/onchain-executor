@@ -255,9 +255,8 @@ impl Rpc {
 
     /// One request to the first endpoint: no retry and no failover.
     pub(crate) async fn call_once(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        self.logged_attempt(0, method, &params, json!({"endpoint": 0}))
-            .await
-            .0
+        let input = json!({"endpoint": 0, "block": params.get(0)});
+        self.logged_attempt(0, method, &params, input).await.0
     }
 
     pub(crate) async fn call_heavy_batch(&self, params: Value) -> Result<Value, RpcError> {

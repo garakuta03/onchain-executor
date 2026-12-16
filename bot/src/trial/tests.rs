@@ -812,6 +812,7 @@ async fn dropped_rpc_path_allows_this_trial_but_does_not_cache_the_route() {
     let records = fixture.trial(100).await;
     assert_eq!(records.len(), 3);
     assert!(records.iter().all(|r| r.error.is_none()));
+    assert!(records.iter().any(|r| r.partial_quote));
     assert!(fixture.cache.paths.is_empty());
     {
         let mut trace = fixture.trace.lock().unwrap();
@@ -819,7 +820,9 @@ async fn dropped_rpc_path_allows_this_trial_but_does_not_cache_the_route() {
         trace.drop_quote = false;
         trace.quotes.clear();
     }
-    assert!(best(&fixture.trial(101).await).is_some());
+    let complete = fixture.trial(101).await;
+    assert!(best(&complete).is_some());
+    assert!(complete.iter().all(|r| !r.partial_quote));
     assert_eq!(fixture.trace.lock().unwrap().quotes.len(), 4);
     assert_eq!(fixture.cache.paths.len(), 1);
 }

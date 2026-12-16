@@ -70,6 +70,7 @@ fn same_actual_is_counted_once() {
 
 fn trial() -> TrialRecord {
     TrialRecord {
+        partial_quote: false,
         path: Default::default(),
         protocol: Protocol::Venus,
         borrower: Address::ZERO,

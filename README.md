@@ -93,7 +93,7 @@ bot/target/release/bot backfill
 
 `bot run` は publicnode の WebSocket を購読し、同時に BlockRazor へ `eth_getBlockByNumber` を問い合わせます(次のブロックが出る頃だけ)。同じ番号は先に届いた方を使います。`.env` の `HEAD_POLL=off` で問い合わせを止められます。問い合わせが失敗したときは 60 秒休み、WebSocket はそのまま使います。
 
-操作ログには次を残します。`head`(受け付けたブロックと `source`)、`head_late`(後から届いた方)、`head_poll`(停止と再開)、`head_disconnect`(`covered: true` は問い合わせで受信が続き、欠落にしなかった切断)、`start`(起動時の `head_poll`)、`block`(判定の内訳 `price_ms`・`health_ms`)、`trial_rest`(粗利益が $1 未満で 5 分休ませた口座)。
+操作ログには次を残します。`head`(受け付けたブロックと `source`)、`head_late`(後から届いた方)、`head_poll`(停止と再開)、`head_disconnect`(`covered: true` は問い合わせで受信が続き、欠落にしなかった切断)、`start`(起動時の `head_poll`)、`block`(判定の内訳 `price_ms`・`health_ms`)、`trial_rest`(5 分休ませた口座。`reason` は `tiny_profit`=全ペアの粗利益が $1 未満、`small_collateral`=担保が $500 未満)。
 
 ### 送信判断の記録
 
