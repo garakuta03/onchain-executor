@@ -8,8 +8,9 @@ fn e18(value: u64) -> U256 {
 fn tiers() {
     assert_eq!(tier(1.09, 1000.0), Tier::Near);
     assert_eq!(tier(1.10, 1000.0), Tier::Far);
-    assert_eq!(tier(0.90, 499.0), Tier::Ignored);
-    assert_eq!(tier(0.90, 500.0), Tier::Near);
+    assert_eq!(tier(0.90, f64::NAN), Tier::Ignored);
+    assert_eq!(tier(0.90, 19.99), Tier::Ignored);
+    assert_eq!(tier(0.90, 20.0), Tier::Near);
 }
 
 #[test]

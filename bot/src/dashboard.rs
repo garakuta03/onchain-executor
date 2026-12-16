@@ -25,7 +25,10 @@ fn bind_addr(port: u16) -> SocketAddrV4 {
 }
 
 pub async fn serve(path: PathBuf, port: u16) -> Result<()> {
-    let tailnet = config::tailnet_host(&config::env_file()?)?;
+    let contents = config::env_file()?;
+    config::init_floors(&contents)?;
+    let tailnet = config::tailnet_host(&contents)?;
+    drop(contents);
     let listener = TcpListener::bind(bind_addr(port)).await?;
     let port = listener.local_addr()?.port();
     axum::serve(

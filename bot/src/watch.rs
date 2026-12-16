@@ -21,6 +21,7 @@ use heads::receive_heads;
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
+    cmp::Reverse,
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Arc,
@@ -135,10 +136,11 @@ struct Schedule {
     watch: WatchList,
     by_asset: HashMap<Key, HashSet<Key>>,
     near: BTreeSet<(u64, Key)>,
+    by_debt: BTreeSet<(Reverse<u64>, u64, Key)>,
     urgent: BTreeSet<(u64, Key)>,
-    priority_urgent: BTreeSet<(u64, u64, Key)>,
+    priority_urgent: BTreeSet<(Reverse<u64>, u64, Key)>,
     screened_at: HashMap<Key, u64>,
-    priority: HashMap<Key, u64>,
+    priority: HashMap<Key, Reverse<u64>>,
     versions: HashMap<Key, (u64, u64)>,
     dirty: HashMap<Key, (u64, u64)>,
     far: BTreeSet<(u64, Key)>,
@@ -210,11 +212,15 @@ impl Schedule {
             assets: Vec::new(),
             unknown: false,
         });
-        self.near.remove(&(entry.last_checked_ms, key));
+        if self.near.remove(&(entry.last_checked_ms, key)) {
+            self.by_debt
+                .remove(&(self.priority[&key], entry.last_checked_ms, key));
+        }
         if let Some(old) = self.far_at.remove(&key) {
             self.far.remove(&(old, key));
         }
-        if screen.debt_usd < 400.0 {
+        // Keep the 20% buffer for price moves across the debt floor.
+        if screen.debt_usd < 0.8 * crate::config::floors().debt {
             screen.assets.clear();
         }
         if entry.assets != screen.assets {
@@ -228,8 +234,9 @@ impl Schedule {
             }
             entry.assets = screen.assets;
         }
-        if screen.debt_usd >= 500.0 {
-            self.priority.insert(key, screen.health.max(0.0).to_bits());
+        if screen.debt_usd >= crate::config::floors().debt {
+            self.priority
+                .insert(key, Reverse(screen.debt_usd.to_bits()));
         } else {
             self.priority.remove(&key);
         }
@@ -245,6 +252,7 @@ impl Schedule {
                     .insert(key, (screen.health, screen.debt_usd, at));
                 self.debt_assets.insert(key, screen.debt_assets);
                 self.near.insert((at, key));
+                self.by_debt.insert((self.priority[&key], at, key));
             }
             Tier::Far | Tier::Ignored => {
                 self.readings.remove(&key);
@@ -309,15 +317,42 @@ impl Schedule {
     }
 
     fn hot(&self, limit: usize) -> Vec<Key> {
-        self.near.iter().take(limit).map(|&(_, key)| key).collect()
+        // Under overload reserve one eighth for the oldest readings. Both
+        // indexes are updated incrementally, so we never sort the full watchlist.
+        let reserve = if self.near.len() > limit {
+            limit / 8
+        } else {
+            0
+        };
+        let mut keys: Vec<_> = self
+            .by_debt
+            .iter()
+            .take(limit - reserve)
+            .map(|&(_, _, key)| key)
+            .collect();
+        if reserve > 0 {
+            let selected: HashSet<_> = keys.iter().copied().collect();
+            keys.extend(
+                self.near
+                    .iter()
+                    .map(|&(_, key)| key)
+                    .filter(|key| !selected.contains(key))
+                    .take(reserve),
+            );
+        }
+        keys
     }
 
     fn rotate(&mut self, key: Key, at: u64) {
         if let Some(entry) = self.watch.get_mut(&key) {
-            self.near.remove(&(entry.last_checked_ms, key));
+            if self.near.remove(&(entry.last_checked_ms, key)) {
+                self.by_debt
+                    .remove(&(self.priority[&key], entry.last_checked_ms, key));
+            }
             entry.last_checked_ms = at;
             if entry.tier == Tier::Near {
                 self.near.insert((at, key));
+                self.by_debt.insert((self.priority[&key], at, key));
             }
         }
     }
@@ -688,7 +723,7 @@ struct Runtime {
 
 impl Runtime {
     fn new(db: &Path, logger: Logger, archive_url: Option<String>) -> Result<Self> {
-        let public = || Rpc::public(PUBLIC_RPC_URLS.map(str::to_owned).to_vec(), logger.clone());
+        let public = Rpc::public(PUBLIC_RPC_URLS.map(str::to_owned).to_vec(), logger.clone());
         let archive = archive_url
             .map(|url| {
                 Store::open(db).map(|store| Rpc::metered_archive(url, logger.clone(), store))
@@ -696,13 +731,13 @@ impl Runtime {
             .transpose()?;
         Ok(Self {
             head_rpc: None,
-            rpc: public(),
             background: Background {
-                public: public(),
+                public: public.public_peer(),
                 archive,
             },
             store: Store::open(db)?,
-            trial_rpc: Arc::new(public()),
+            trial_rpc: Arc::new(public.public_peer()),
+            rpc: public,
             logger,
             schedule: RefCell::default(),
             usage: RefCell::default(),
@@ -1038,7 +1073,7 @@ impl Runtime {
     }
 
     fn candidate(&self, key: Key, screen: &Screen, head: &Head) -> Result<Option<Job>> {
-        if screen.debt_usd < 500.0 || screen.health >= 1.0 {
+        if judge::tier(screen.health, screen.debt_usd) != Tier::Near || screen.health >= 1.0 {
             self.store.close_opportunity(key.0, key.1, head.number)?;
             trials::record_drop(&self.store, self.trials.recovered(key))?;
             return Ok(None);
@@ -1754,7 +1789,7 @@ mod tests {
         for hidden in [
             screen(f64::NAN, 900.0),
             screen(1.2, 900.0),
-            screen(1.02, 499.0),
+            screen(1.02, 19.99),
         ] {
             schedule.observe(key, &hidden, 300);
             assert!(schedule.near_rows().is_empty());
@@ -1774,7 +1809,7 @@ mod tests {
             10,
             Screen {
                 health: 1.2,
-                debt_usd: 499.0,
+                debt_usd: 19.99,
                 assets: vec![asset],
                 debt_assets: Vec::new(),
             },
@@ -2043,6 +2078,31 @@ mod tests {
     }
 
     #[test]
+    fn large_debts_lead_even_when_small_accounts_are_older() {
+        let mut schedule = Schedule::default();
+        for n in 1..=10 {
+            let key = (Protocol::Aave, Address::with_last_byte(n));
+            schedule.record(
+                key,
+                n.into(),
+                1,
+                Screen {
+                    health: 1.01,
+                    debt_usd: 20. * f64::from(n),
+                    assets: Vec::new(),
+                    debt_assets: Vec::new(),
+                },
+            );
+        }
+        assert_eq!(schedule.hot(1)[0].1, Address::with_last_byte(10));
+        assert!(
+            schedule
+                .hot(8)
+                .contains(&(Protocol::Aave, Address::with_last_byte(1)))
+        );
+    }
+
+    #[test]
     fn rotating_failed_near_reads_moves_them_back_without_leaking_far_entries() {
         let mut schedule = Schedule::default();
         let [first, second, far] =
@@ -2084,15 +2144,15 @@ mod tests {
     }
 
     #[test]
-    fn price_moves_skip_dust_and_prioritize_unhealthy_eligible_accounts() {
+    fn price_moves_skip_dust_and_prioritize_larger_eligible_accounts() {
         let mut schedule = Schedule::default();
         let asset = Address::with_last_byte(42);
         let [dust, close, safer, urgent] =
             [1, 2, 3, 4].map(|id| (Protocol::Aave, Address::with_last_byte(id)));
         for (key, debt_usd, health) in [
-            (dust, 399.0, 0.8),
-            (close, 400.0, 0.7),
-            (safer, 600.0, 1.2),
+            (dust, 15.9, 0.8),
+            (close, 16.0, 0.7),
+            (safer, 100.0, 0.8),
             (urgent, 500.0, 0.9),
         ] {
             schedule.record(
@@ -2113,7 +2173,7 @@ mod tests {
             schedule.background_batch(2, &mut std::iter::empty()),
             vec![urgent, safer, close]
         );
-        assert_eq!(schedule.hot(10), vec![urgent]);
+        assert_eq!(schedule.hot(10), vec![urgent, safer]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -69,6 +69,35 @@ impl std::error::Error for RpcError {}
 type TestResponse =
     Box<dyn Fn(Value) -> futures_util::future::BoxFuture<'static, Value> + Send + Sync>;
 
+#[derive(Default)]
+struct Routing {
+    cooldowns: BTreeMap<String, BTreeMap<usize, Instant>>,
+    head: Option<AnnouncedHead>,
+    // A missing height is evidence only for that height and newer reads.
+    missing: BTreeMap<usize, (u64, Instant)>,
+}
+
+struct AnnouncedHead {
+    block: u64,
+    endpoint: usize,
+    reads: usize,
+}
+
+fn pinned_block(method: &str, params: &Value) -> Option<u64> {
+    let index = match method {
+        "eth_call"
+        | "eth_estimateGas"
+        | "eth_getBalance"
+        | "eth_getCode"
+        | "eth_getTransactionCount" => 1,
+        "eth_getStorageAt" => 2,
+        "eth_getBlockByNumber" => 0,
+        _ => return None,
+    };
+    let tag = params.get(index)?.as_str()?.strip_prefix("0x")?;
+    u64::from_str_radix(tag, 16).ok()
+}
+
 pub struct Rpc {
     urls: Vec<String>,
     pub(crate) multicall_metadata: crate::borrowers::multicall::MetadataCache,
@@ -78,7 +107,7 @@ pub struct Rpc {
     client: reqwest::Client,
     logger: Logger,
     usage: Mutex<BTreeMap<String, u64>>,
-    cooldowns: Mutex<BTreeMap<String, BTreeMap<usize, Instant>>>,
+    routing: Arc<Mutex<Routing>>,
     archive: bool,
     archive_budget: Option<(Mutex<crate::store::Store>, bool)>,
     matcher_budget_denials: AtomicU64,
@@ -102,13 +131,51 @@ impl Rpc {
                 .expect("failed to initialize RPC HTTP client"),
             logger,
             usage: Mutex::new(BTreeMap::new()),
-            cooldowns: Mutex::default(),
+            routing: Default::default(),
             archive: false,
             archive_budget: None,
             matcher_budget_denials: AtomicU64::new(0),
             empty_log_chunks: AtomicU64::new(0),
             next_batch_endpoint: AtomicU64::new(0),
         }
+    }
+
+    // Keep worker connection pools and concurrency limits independent while
+    // sharing availability, head affinity and rate limits for the same URLs.
+    pub(crate) fn public_peer(&self) -> Self {
+        Self {
+            routing: self.routing.clone(),
+            ..Self::public(self.urls.clone(), self.logger.clone())
+        }
+    }
+
+    pub(crate) fn note_head(&self, endpoint: usize, block: u64) {
+        let mut routing = self.routing.lock().unwrap();
+        if routing
+            .missing
+            .get(&endpoint)
+            .is_some_and(|&(height, _)| height <= block)
+        {
+            routing.missing.remove(&endpoint);
+        }
+        if routing.head.as_ref().is_none_or(|head| block > head.block) {
+            routing.head = Some(AnnouncedHead {
+                block,
+                endpoint,
+                reads: 0,
+            });
+        }
+    }
+
+    fn pinned_start(&self, block: u64, fallback: usize) -> usize {
+        let mut routing = self.routing.lock().unwrap();
+        let Some(head) = routing.head.as_mut().filter(|h| h.block == block) else {
+            return fallback;
+        };
+        // Prefer the announcing node for the first price and health requests.
+        // Then distribute even ordinary calls across the pool, including trials.
+        head.reads += 1;
+        (head.endpoint + head.reads.saturating_sub(2)) % self.urls.len()
     }
 
     #[cfg(test)]
@@ -267,8 +334,8 @@ impl Rpc {
 
     fn endpoint_order(&self, method: &str, start: usize, now: Instant) -> Vec<usize> {
         let order = (start..self.urls.len()).chain(0..start);
-        let cooldowns = self.cooldowns.lock().unwrap();
-        let Some(deadlines) = cooldowns.get(method) else {
+        let routing = self.routing.lock().unwrap();
+        let Some(deadlines) = routing.cooldowns.get(method) else {
             return order.collect();
         };
         let ready: Vec<_> = order
@@ -289,15 +356,40 @@ impl Rpc {
         start: usize,
     ) -> Result<(Value, Duration), RpcError> {
         let mut elapsed = Duration::ZERO;
+        let block = pinned_block(method, &params).filter(|_| !self.archive && self.urls.len() > 1);
+        let start = block.map_or(start, |height| self.pinned_start(height, start));
         let value = call_with_failover(
             self.urls.len(),
             self.archive_heavy(method),
             || self.endpoint_order(method, start, Instant::now()),
             async |endpoint| {
+                if let Some(height) = block
+                    && self
+                        .routing
+                        .lock()
+                        .unwrap()
+                        .missing
+                        .get(&endpoint)
+                        .is_some_and(|&(missing, until)| {
+                            height >= missing && Instant::now() < until
+                        })
+                {
+                    // Preserve the normal single lag retry if all nodes are behind.
+                    return Err(RpcError::Lagging);
+                }
                 let (result, duration) = self
                     .logged_attempt(endpoint, method, &params, json!({"endpoint": endpoint}))
                     .await;
                 elapsed += duration;
+                if let Some(height) = block
+                    && matches!(result, Err(RpcError::Lagging))
+                {
+                    self.routing
+                        .lock()
+                        .unwrap()
+                        .missing
+                        .insert(endpoint, (height, Instant::now() + LAG_RETRY_DELAY));
+                }
                 result
             },
         )
@@ -365,9 +457,10 @@ impl Rpc {
         let elapsed = start.elapsed();
         if let Err(failure) = &result {
             if !self.archive && matches!(failure.error, RpcError::Rate | RpcError::Transport) {
-                self.cooldowns
+                self.routing
                     .lock()
                     .unwrap()
+                    .cooldowns
                     .entry(method.to_owned())
                     .or_default()
                     .insert(endpoint, Instant::now() + ENDPOINT_COOLDOWN);
@@ -880,6 +973,71 @@ mod tests {
         assert_eq!(rpc.usage(), vec![("eth_getBlockByNumber".to_owned(), 1)]);
     }
 
+    fn logged_endpoints(dir: &std::path::Path) -> Vec<u64> {
+        let path = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .unwrap();
+        let contents = std::fs::read_to_string(path).unwrap();
+        contents
+            .lines()
+            .map(|line| {
+                let entry: Value = serde_json::from_str(line).unwrap();
+                entry["input"]["endpoint"].as_u64().unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn first_pinned_reads_follow_announcer_then_share_load_and_fail_over() {
+        let dir = std::env::temp_dir().join(format!("bot-rpc-head-{}", std::process::id()));
+        let attempts = AtomicU64::new(0);
+        let mut rpc = Rpc::fake(Logger::new(&dir, vec![]), move |_| {
+            if attempts.fetch_add(1, Ordering::Relaxed) == 4 {
+                json!({"error": {"message": "too many requests"}})
+            } else {
+                json!({"result": "0x"})
+            }
+        });
+        rpc.urls = vec!["a".into(), "b".into(), "c".into()];
+        let peer = rpc.public_peer();
+        peer.note_head(0, 42);
+        let params = json!([{}, "0x2a"]);
+        for _ in 0..4 {
+            rpc.call_timed_from("eth_call", params.clone(), 1)
+                .await
+                .unwrap();
+        }
+        peer.note_head(0, 43);
+        rpc.call("eth_call", json!([{}, "0x2b"])).await.unwrap();
+        rpc.call("eth_call", json!([{}, "0x2b"])).await.unwrap();
+        assert_eq!(logged_endpoints(&dir), [0, 0, 1, 2, 0, 1, 1]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lagging_endpoint_is_skipped_only_for_recent_missing_heights() {
+        let attempts = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("bot-rpc-pinned-{}", std::process::id()));
+        let mut rpc = Rpc::fake(Logger::new(&dir, vec![]), move |_| {
+            match attempts.fetch_add(1, Ordering::Relaxed) {
+                0 => json!({"error": {"message": "block not found: 0x2a"}}),
+                _ => json!({"result": "0x"}),
+            }
+        });
+        rpc.urls = vec!["a".into(), "b".into()];
+        let params = json!([{}, "0x2a"]);
+        rpc.call("eth_call", params.clone()).await.unwrap();
+        rpc.call("eth_call", params).await.unwrap();
+        rpc.call("eth_call", json!([{}, "0x29"])).await.unwrap();
+        rpc.call("eth_call", json!([{}, "latest"])).await.unwrap();
+        rpc.note_head(0, 42);
+        rpc.call("eth_call", json!([{}, "0x2a"])).await.unwrap();
+        assert_eq!(logged_endpoints(&dir), [0, 1, 1, 0, 0, 0]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn cooldown_skips_only_the_rejecting_method_and_preserves_history_quorum() {
         for message in [
@@ -943,19 +1101,7 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(rpc.call_heavy_batch(json!([])).await.unwrap(), "0x");
         }
-        let path = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-            .unwrap();
-        let contents = std::fs::read_to_string(path).unwrap();
-        let endpoints: Vec<_> = contents
-            .lines()
-            .map(|line| {
-                let entry: Value = serde_json::from_str(line).unwrap();
-                entry["input"]["endpoint"].as_u64().unwrap()
-            })
-            .collect();
+        let endpoints = logged_endpoints(&dir);
         assert_eq!(endpoints, [0, 1, 2, 2, 0]);
         std::fs::remove_dir_all(dir).unwrap();
     }

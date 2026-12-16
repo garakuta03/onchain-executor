@@ -12,22 +12,25 @@ fn status_boundaries_and_priority() {
         .unwrap();
     let mut h = health(&db, 40000).unwrap();
     h.send.consecutive_failures = 2;
-    assert_eq!(status(&h, Some(0.9)).level, "正常");
-    assert_eq!(status(&h, Some(0.89999)).level, "注意");
+    assert_eq!(status(&h, Some(0.9), 20).level, "正常");
+    assert_eq!(status(&h, Some(0.89999), 20).level, "注意");
     h.send.in_flight = true;
-    assert_eq!(status(&h, Some(1.)).level, "注意");
+    assert_eq!(status(&h, Some(1.), 20).level, "注意");
     h.send.in_flight = false;
     h.send.stop_file = true;
-    assert_eq!(status(&h, Some(1.)).level, "異常");
+    assert_eq!(status(&h, Some(1.), 20).level, "異常");
     h.send.stop_file = false;
     h.send.consecutive_failures = 3;
-    assert_eq!(status(&h, Some(1.)).level, "異常");
+    assert_eq!(status(&h, Some(1.), 20).level, "異常");
     assert_eq!(
-        status(&health(&db, 40001).unwrap(), Some(0.89)).level,
+        status(&health(&db, 40001).unwrap(), Some(0.89), 20).level,
         "異常"
     );
     db.record_gap(1, 2, None, None, "restart").unwrap();
-    assert_eq!(status(&health(&db, 40000).unwrap(), Some(1.)).level, "注意");
+    assert_eq!(
+        status(&health(&db, 40000).unwrap(), Some(1.), 20).level,
+        "注意"
+    );
 }
 
 #[test]
@@ -201,4 +204,41 @@ fn today_counts_only_live_sends_since_jst_midnight() -> Result<()> {
     let s = overview(&db, 54_000_100)?.send;
     assert_eq!((s.today_sent, s.today_success, s.today_reverted), (3, 1, 1));
     Ok(())
+}
+
+#[test]
+fn judge_gap_warning_is_strictly_above_five_percent() {
+    let db = Store::open(":memory:").unwrap();
+    for block in 1..=20 {
+        db.connection()
+            .execute("INSERT INTO block_timings VALUES (?1,0,0,0,10000)", [block])
+            .unwrap();
+    }
+    let warns = || {
+        overview(&db, 11000)
+            .unwrap()
+            .status
+            .reasons
+            .iter()
+            .any(|reason| reason == "直近1時間に記録の欠落があります")
+    };
+    db.record_gap(9000, 9500, Some(1), Some(1), "judge_degraded")
+        .unwrap();
+    assert!(!warns());
+    db.record_gap(9500, 9900, Some(2), Some(2), "judge_degraded")
+        .unwrap();
+    assert!(warns());
+    db.connection().execute("DELETE FROM gaps", []).unwrap();
+    db.record_gap(9000, 9500, 1, 1, "sweep_degraded").unwrap();
+    assert!(warns());
+}
+
+#[test]
+fn class_rows_explain_the_result() {
+    let db = Store::open(":memory:").unwrap();
+    let data = serde_json::to_value(overview(&db, 10000).unwrap()).unwrap();
+    assert_eq!(label("MidBlock"), "同じブロックで決着");
+    for row in data["liquidations"].as_array().unwrap() {
+        assert!(!row["explanation"].as_str().unwrap().is_empty());
+    }
 }

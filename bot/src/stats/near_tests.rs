@@ -214,10 +214,10 @@ fn scope_checks_flash_loans_before_protocol_profit_thresholds() {
     let yes = Some(true);
     let no = Some(false);
     assert_eq!(scope("Aave", 999., &[no, no]), "対象外: 非対応の銘柄");
-    assert_eq!(scope("Aave", 999., &[yes]), "対象外: 利益が少ない");
-    assert_eq!(scope("Aave", 1000., &[no, yes]), "対象");
-    assert_eq!(scope("Venus", 500., &[yes]), "対象");
-    assert_eq!(scope("Venus", 499., &[yes]), "対象外: 利益が少ない");
+    assert_eq!(scope("Aave", 39.99, &[yes]), "対象外: 利益が少ない");
+    assert_eq!(scope("Aave", 40., &[no, yes]), "対象");
+    assert_eq!(scope("Venus", 40., &[yes]), "対象");
+    assert_eq!(scope("Venus", 39.99, &[yes]), "対象外: 利益が少ない");
     assert_eq!(scope("Venus", 500., &[]), "確認中");
     assert_eq!(scope("Venus", 500., &[no, None]), "確認中");
 }

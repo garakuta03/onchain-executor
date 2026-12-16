@@ -91,8 +91,14 @@ pub fn classify(facts: &Facts) -> (Class, String) {
         (Class::OutOfScope, "unsupported debt asset")
     } else if facts.is_vai {
         (Class::OutOfScope, "VAI")
-    } else if facts.repay_usd.is_some_and(|repay| repay < 500.0) {
-        (Class::OutOfScope, "repay below $500")
+    } else if facts
+        .repay_usd
+        .is_some_and(|repay| repay < crate::config::floors().debt)
+    {
+        return (
+            Class::OutOfScope,
+            format!("repay below ${}", crate::config::floors().debt),
+        );
     } else if facts.forced {
         (Class::OutOfScope, "forced liquidation without shortfall")
     } else if facts.repay_usd.is_none() || facts.eligible_at_prev.is_none() {
@@ -248,7 +254,10 @@ async fn read_facts(archive: &Rpc, store: &mut Store, actual: &ActualLiquidation
     ensure!(!raw_price.is_zero(), "missing repay asset price");
     facts.repay_usd =
         Some(f64::from(actual.repay) * f64::from(raw_price) / scale / 10_f64.powi(decimals.into()));
-    if facts.repay_usd.is_some_and(|repay| repay < 500.0) {
+    if facts
+        .repay_usd
+        .is_some_and(|repay| repay < crate::config::floors().debt)
+    {
         return Ok(facts);
     }
     facts.eligible_at_prev = Some(match actual.protocol {
@@ -942,7 +951,7 @@ mod tests {
             asset_supported: true,
             is_vai: true,
             forced: false,
-            repay_usd: Some(499.99),
+            repay_usd: Some(19.99),
             eligible_at_prev: Some(false),
             deadline_ms: 10,
             trials: vec![],
@@ -951,7 +960,7 @@ mod tests {
         assert_eq!(classify(&facts).0, Class::OutOfScope);
         facts.is_vai = false;
         assert_eq!(classify(&facts).0, Class::OutOfScope);
-        facts.repay_usd = Some(500.0);
+        facts.repay_usd = Some(20.0);
         facts.asset_supported = false;
         assert_eq!(classify(&facts).0, Class::OutOfScope);
         facts.asset_supported = true;
@@ -965,7 +974,7 @@ mod tests {
         facts.eligible_at_prev = Some(true);
         facts.repay_usd = None;
         assert_eq!(classify(&facts).0, Class::Pending);
-        facts.repay_usd = Some(500.0);
+        facts.repay_usd = Some(20.0);
         facts.trials.clear();
         assert_eq!(classify(&facts).0, Class::Missed);
         facts.trials.push(record(2, 11, -1.0));

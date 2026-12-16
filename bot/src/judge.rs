@@ -55,7 +55,7 @@ pub fn aave_health(health_factor: U256) -> f64 {
 }
 
 pub fn tier(health: f64, debt_usd: f64) -> Tier {
-    if debt_usd < 500.0 {
+    if !debt_usd.is_finite() || debt_usd < crate::config::floors().debt {
         Tier::Ignored
     } else if health < 1.10 {
         Tier::Near

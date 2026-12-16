@@ -69,6 +69,9 @@ fn close_limit_matches_phase1_cases() {
 #[test]
 fn dust_is_avoided() {
     for (debt, limit, repay, expected) in [
+        (20, 20, 10, 20),
+        (20, 10, 10, 0),
+        (1, 1, 1, 1),
         (3000, 1500, 1500, 1500),
         (2500, 2500, 1875, 2500),
         (2500, 1800, 1800, 1500),

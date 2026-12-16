@@ -96,6 +96,12 @@ impl Intake {
         blocks: Option<&broadcast::Sender<u64>>,
     ) -> Result<()> {
         let logger = &runtime.logger;
+        // PUBLIC_RPC_URLS uses BlockRazor for polling and publicnode for WS.
+        let endpoint = match source {
+            Source::Poll => 0,
+            Source::Ws => 2,
+        };
+        runtime.rpc.note_head(endpoint, head.number);
         if source == Source::Poll {
             self.poll_alive_ms = Some(head.received_ms);
         }

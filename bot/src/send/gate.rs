@@ -16,8 +16,8 @@ impl Default for Limits {
         Self {
             max_repay_usd: 2000.,
             max_gas_gwei: 3.,
-            min_gross_usd: 25.,
-            max_gas_ratio: 0.1,
+            min_gross_usd: 1.,
+            max_gas_ratio: 0.5,
             daily_loss_usd: 5.,
             max_failures: 3,
             max_block_lag: 2,
@@ -103,7 +103,10 @@ pub fn gate(l: &Limits, c: &Candidate, x: &Context) -> Result<(), Skip> {
     if c.gross_usd < l.min_gross_usd {
         return Err(Skip::Gross);
     }
-    if c.gas_usd > c.gross_usd * l.max_gas_ratio {
+    let gas_limit = super::sender::gas_limit(c.gas_used).map_err(|_| Skip::Unavailable)?;
+    if c.gas_usd > c.gross_usd * l.max_gas_ratio
+        || c.gas_usd * gas_limit as f64 >= c.gross_usd * c.gas_used as f64
+    {
         return Err(Skip::Gas);
     }
     if x.failed_gas_usd + c.gas_usd * 1.2 > l.daily_loss_usd {
