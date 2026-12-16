@@ -915,6 +915,7 @@ mod tests {
 
     fn record(block: u64, finish: u64, net: f64) -> TrialRecord {
         TrialRecord {
+            partial_quote: false,
             path: Default::default(),
             protocol: Protocol::Aave,
             borrower: Address::ZERO,

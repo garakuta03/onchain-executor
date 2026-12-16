@@ -253,6 +253,12 @@ impl Rpc {
         (self.next_batch_endpoint.fetch_add(1, Ordering::Relaxed) % self.urls.len() as u64) as usize
     }
 
+    /// One request to the first endpoint: no retry and no failover.
+    pub(crate) async fn call_once(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let input = json!({"endpoint": 0, "block": params.get(0)});
+        self.logged_attempt(0, method, &params, input).await.0
+    }
+
     pub(crate) async fn call_heavy_batch(&self, params: Value) -> Result<Value, RpcError> {
         self.call_timed_from("eth_call", params, self.batch_start())
             .await
@@ -858,6 +864,20 @@ mod tests {
             &std::env::temp_dir().join(format!("bot-rpc-{}-{test}", std::process::id())),
             vec![],
         )
+    }
+
+    #[tokio::test]
+    async fn call_once_returns_null_without_retry() {
+        let logger = crate::log::Logger::new(&std::env::temp_dir().join("call-once"), Vec::new());
+        let rpc = super::Rpc::fake(
+            logger,
+            |_| serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+        );
+        let result = rpc
+            .call_once("eth_getBlockByNumber", serde_json::json!(["0x1", false]))
+            .await;
+        assert_eq!(result, Ok(serde_json::Value::Null));
+        assert_eq!(rpc.usage(), vec![("eth_getBlockByNumber".to_owned(), 1)]);
     }
 
     #[tokio::test]

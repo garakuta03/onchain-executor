@@ -67,6 +67,8 @@ pub struct TrialRecord {
     pub gas_price: u128,
     pub net_usd: Option<f64>,
     pub error: Option<String>,
+    /// The route came from a quote with some candidate paths missing. Not stored.
+    pub partial_quote: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,6 +319,7 @@ impl Store {
                 gas_price: row.get_ref(11)?.as_str()?.parse()?,
                 net_usd: row.get(12)?,
                 error: row.get(13)?,
+                partial_quote: false,
             });
         }
         Ok(records)

@@ -1,3 +1,4 @@
+mod heads;
 mod history;
 mod initial;
 mod trials;
@@ -16,6 +17,7 @@ use crate::{
 use alloy::primitives::{Address, U256};
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, future::join_all};
+use heads::receive_heads;
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
@@ -99,6 +101,8 @@ const FOLLOW_OVERLAP: u64 = 3;
 
 #[derive(Clone, Copy)]
 struct ReadStats {
+    price_ms: u64,
+    health_ms: u64,
     near: usize,
     selected: usize,
     failed: usize,
@@ -124,111 +128,6 @@ fn price_deadline(now: Instant, deadline: Instant) -> Instant {
 
 fn skipped_block(previous: u64, claimed: u64) -> bool {
     previous > claimed
-}
-
-async fn receive_heads(
-    runtime: &Runtime,
-    latest: watch::Sender<Latest>,
-    blocks: Option<broadcast::Sender<u64>>,
-) -> Result<()> {
-    let store = &runtime.store;
-    let logger = &runtime.logger;
-    let mut tracker = HeadTracker::default();
-    let mut sequence = 0u64;
-    let mut backoff = Duration::from_secs(1);
-    let mut outage = None;
-    loop {
-        let started = now_ms();
-        let disconnect = {
-            let stream = subscribe_observed(WS_URL, "newHeads", || {
-                runtime.rpc.count_request("eth_subscribe")
-            });
-            tokio::pin!(stream);
-            let mut deadline = Instant::now() + Duration::from_millis(STALL_MS);
-            loop {
-                let value = match time::timeout_at(deadline, stream.next()).await {
-                    Ok(Some(Ok(value))) => value,
-                    Ok(Some(Err(error))) => break error.to_string(),
-                    Ok(None) => break "subscription ended".into(),
-                    Err(_) => break "head silence for five seconds".into(),
-                };
-                let head = match Head::parse(&value, now_ms()) {
-                    Ok(head) => head,
-                    Err(error) => {
-                        log(logger, "invalid_head", json!({}), Some(&error.to_string()));
-                        continue;
-                    }
-                };
-                let previous = tracker.last;
-                match tracker.on_head(&head) {
-                    HeadEvent::Stale => continue,
-                    HeadEvent::Gap { from, to } => {
-                        store.record_gap(
-                            previous.unwrap().1,
-                            head.received_ms,
-                            from,
-                            to,
-                            "missing_heads",
-                        )?;
-                        log(
-                            logger,
-                            "missing_heads",
-                            json!({"from": from, "to": to}),
-                            None,
-                        );
-                    }
-                    _ => {}
-                }
-                if let Some(from) = outage.take() {
-                    store.record_gap(
-                        from,
-                        head.received_ms.max(from),
-                        None,
-                        None,
-                        "head_disconnect",
-                    )?;
-                }
-                deadline = Instant::now() + Duration::from_millis(STALL_MS);
-                backoff = Duration::from_secs(1);
-                sequence += 1;
-                log(
-                    logger,
-                    "head",
-                    json!({
-                        "block": head.number, "recv_delay_ms":
-                        i128::from(head.received_ms) - i128::from(head.block_time_ms),
-                    }),
-                    None,
-                );
-                if sequence == 1 {
-                    runtime.start_head(&head)?;
-                } else if sequence.is_multiple_of(4) && !runtime.warmed.get() {
-                    runtime.extend_warmup(head.number, head.received_ms)?;
-                }
-                if let Some(blocks) = &blocks {
-                    let _ = blocks.send(head.number);
-                }
-                let received = head.received_ms;
-                if let Some((old_sequence, old)) = latest.send_replace(Some((sequence, head)))
-                    && skipped_block(old_sequence, runtime.claimed.get())
-                {
-                    runtime.record_skipped(&old, received)?;
-                }
-            }
-        };
-        let detected = now_ms();
-        let from = outage.unwrap_or_else(|| tracker.last.map_or(started, |(_, received)| received));
-        store.record_gap(from.min(detected), detected, None, None, "head_disconnect")?;
-        outage = Some(detected);
-        log(
-            logger,
-            "head_disconnect",
-            json!({"retry_ms": backoff.as_millis()}),
-            Some(&disconnect),
-        );
-        time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
-    }
 }
 
 #[derive(Default)]
@@ -764,6 +663,8 @@ struct Background {
 
 struct Runtime {
     rpc: Rpc,
+    /// Polled for block heads next to the subscription; `None` turns polling off.
+    head_rpc: Option<Rpc>,
     background: Background,
     store: Store,
     logger: Logger,
@@ -785,6 +686,7 @@ impl Runtime {
             })
             .transpose()?;
         Ok(Self {
+            head_rpc: None,
             rpc: public(),
             background: Background {
                 public: public(),
@@ -932,6 +834,7 @@ impl Runtime {
         for rpc in std::iter::once(&self.rpc)
             .chain(std::iter::once(&self.background.public))
             .chain(std::iter::once(self.trial_rpc.as_ref()))
+            .chain(self.head_rpc.iter())
             .chain(probes.iter().map(|(_, rpc)| rpc))
         {
             for (method, count) in rpc.usage() {
@@ -1125,29 +1028,41 @@ impl Runtime {
     ) -> Result<(Vec<Job>, ReadStats)> {
         let at = now_ms();
         let block = head.number;
-        let (moved, prices, price_failures) = self
-            .prices(block, price_deadline(Instant::now(), deadline), prices)
-            .await?;
+        // Price moves only reorder reads once the near tier outgrows one block, so
+        // the accounts are chosen first and read while the prices are in flight.
         let (near, count) = {
-            let mut state = self.schedule.borrow_mut();
-            state.invalidate_prices(&moved, block, at);
+            let state = self.schedule.borrow();
             let count = state.near.len();
-            (
-                state.hot(near_limit(
-                    count,
-                    deadline.saturating_duration_since(Instant::now()),
-                )),
-                count,
-            )
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            (state.hot(near_limit(count, remaining)), count)
         };
+        let price_cutoff = price_deadline(Instant::now(), deadline);
+        let (priced, (readings, health_ms)) = tokio::join!(
+            async {
+                let started = Instant::now();
+                let result = self.prices(block, price_cutoff, prices).await;
+                (result, elapsed_ms(started))
+            },
+            async {
+                let started = Instant::now();
+                let readings = borrowers::load_health(&self.rpc, &near, block, deadline).await;
+                (readings, elapsed_ms(started))
+            },
+        );
+        let (result, price_ms) = priced;
+        let (moved, prices, price_failures) = result?;
+        self.schedule
+            .borrow_mut()
+            .invalidate_prices(&moved, block, at);
         let mut stats = ReadStats {
+            price_ms,
+            health_ms,
             near: count,
             selected: near.len(),
             failed: 0,
             prices,
             price_failures,
         };
-        let readings = borrowers::load_health(&self.rpc, &near, block, deadline).await;
         let mut candidates = Vec::new();
         for (key, reading) in near.into_iter().zip(readings) {
             let (debt, assets, dirty) = {
@@ -1274,7 +1189,7 @@ async fn process(
             "block",
             json!({
                 "block": head.number, "recv_delay_ms": recv_delay_ms,
-                "judge_ms": judge_ms, "near": stats.near, "selected": stats.selected, "failed": stats.failed,
+                "judge_ms": judge_ms, "price_ms": stats.price_ms, "health_ms": stats.health_ms, "near": stats.near, "selected": stats.selected, "failed": stats.failed,
                 "prices": stats.prices, "price_failures": stats.price_failures,
                 "trial_candidates": trial_candidates, "trial_offered": trial_offered,
                 "trial_pending": trial_pending, "trial_running": trial_running,
@@ -1454,7 +1369,10 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     crate::send::disarm(&cfg.state_dir)?;
     let logger = Logger::background(&cfg.log_dir, cfg.archive_rpc_url.iter().cloned().collect())?;
     let db = cfg.state_dir.join("bot.sqlite");
-    let runtime = Runtime::new(&db, logger, cfg.archive_rpc_url.clone())?;
+    let mut runtime = Runtime::new(&db, logger, cfg.archive_rpc_url.clone())?;
+    runtime.head_rpc = cfg
+        .head_poll
+        .then(|| Rpc::public(vec![PUBLIC_RPC_URLS[0].to_owned()], runtime.logger.clone()));
     let run_id = history::start(&runtime.store, cfg.send)?;
     for protocol in PROTOCOLS {
         runtime
@@ -1560,7 +1478,12 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let writer = tokio::task::spawn_blocking(move || {
         history::write(&db_history, history_rx, &history_logger);
     });
-    log(&runtime.logger, "start", json!({}), None);
+    log(
+        &runtime.logger,
+        "start",
+        json!({"head_poll": cfg.head_poll}),
+        None,
+    );
     // Capture both hints before receive_heads closes opportunities or publish_near
     // replaces the prior run’s accounts. Only the full borrower scan runs concurrently.
     let started = Instant::now();
@@ -1629,6 +1552,7 @@ mod tests {
             send: (crate::send::SendMode::Live, crate::send::Limits::default()),
             live: None,
             webhook: None,
+            head_poll: false,
             archive_rpc_url: None,
             nodereal_account_api_key: None,
         };
@@ -1983,6 +1907,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn judge_reads_prices_and_accounts_concurrently() -> Result<()> {
+        let logger = Logger::new(&std::env::temp_dir().join("judge-concurrent"), Vec::new());
+        let mut runtime = Runtime::new(Path::new(":memory:"), logger.clone(), None)?;
+        let starts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = starts.clone();
+        runtime.rpc = Rpc::fake_async(logger, move |_| {
+            seen.lock().unwrap().push(Instant::now());
+            async {
+                time::sleep(Duration::from_millis(80)).await;
+                json!({"jsonrpc": "2.0", "error": {"code": -32000, "message": "unavailable"}})
+            }
+        });
+        let key = (Protocol::Venus, Address::with_last_byte(1));
+        runtime.schedule.borrow_mut().record(
+            key,
+            now_ms(),
+            41,
+            Screen {
+                health: 1.05,
+                debt_usd: 600.0,
+                assets: vec![],
+            },
+        );
+        let (_, stats) = runtime
+            .judge_block(
+                &head(42, now_ms()),
+                Instant::now() + Duration::from_secs(1),
+                &mut PriceWatch::default(),
+            )
+            .await?;
+        let starts = starts.lock().unwrap();
+        assert!(starts.len() >= 2);
+        assert!(starts[1] - starts[0] < Duration::from_millis(40));
+        assert!(stats.price_ms >= 80 && stats.health_ms >= 80);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn judge_uses_only_public_rpc_even_when_archive_is_configured() {
         let logger = Logger::new(&std::env::temp_dir().join("task7-judge-rpc"), Vec::new());
         let mut runtime = Runtime::new(Path::new(":memory:"), logger.clone(), None).unwrap();
@@ -2102,6 +2064,8 @@ mod tests {
             .record_degraded(
                 &head(15, started + 3),
                 ReadStats {
+                    price_ms: 0,
+                    health_ms: 0,
                     near: 20,
                     selected: 10,
                     failed: 8,
