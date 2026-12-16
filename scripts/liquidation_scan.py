@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """BSC の清算をイベントの形から一括で拾い、サービスごとに集計する(読み取りだけ)。
 
+受け取る担保を金庫の現金で引き出せるかを必ず確認する(清算の直前の時点)。
+担保を DEX で売れるかは確認しないので、対応する前に別に確かめる。
+
 使い方: scripts/liquidation_scan.py [--days 7] [--min-usd 50] [--json out.json]
 
 アーカイブ RPC の URL は環境変数 BSC_ARCHIVE_RPC_URL か .env から読み、表示しない。
@@ -15,6 +18,11 @@ TOPICS = {
     "0x8246cc71ab01533b5bebc672a636df812f10637ad720797319d5741d5ebb3962": "euler",  # Liquidate(address,address,address,uint256,uint256)
 }
 SEL = {
+    "exchangeRateStored": "0x182df0f5",
+    "getCash": "0x3b1d21a2",
+    "cash": "0x961be391",
+    "balanceOf": "0x70a08231",
+    "getReserveData": "0x35ea6a75",
     "symbol": "0x95d89b41",
     "comptroller": "0x5fe3b567",
     "underlying": "0x6f307dc3",
@@ -141,13 +149,26 @@ def decode(rpc, markets, log):
     f = [t[2:] for t in log["topics"][1:]] + words(log["data"])
     e = {"kind": kind, "root": root, "market": emitter, "block": block, "tx": log["transactionHash"],
          "index": int(log["transactionIndex"], 16), "debt": debt, "amount": None,
-         "collateral": None, "seized": None, "prev": None}
+         "collateral": None, "seized": None, "prev": None, "stuck": None}
     if kind == "compound":
         e["amount"] = num(f[2])
+        # 受け取った担保の持ち分を、金庫の現金で引き出せるか(罠の確認)
+        share = addr(f[3])
+        token = rpc.call(share, "underlying")
+        rate = rpc.call(share, "exchangeRateStored", block=before)
+        cash = rpc.call(share, "getCash", block=before)
+        if rate:
+            underlying = num(f[4]) * num(rate[0]) // 10**18
+            e.update(collateral=addr(token[0]) if token else WBNB, seized=underlying)
+            e["stuck"] = num(cash[0]) < underlying if cash else None
         w = rpc.call(root, "getAccountLiquidity", arg(addr(f[1])), before)
         e["prev"] = num(w[2]) > 0 if w else None
     elif kind == "aave":
         e.update(debt=addr(f[1]), collateral=addr(f[0]), amount=num(f[3]), seized=num(f[4]))
+        reserve = rpc.call(emitter, "getReserveData", arg(e["collateral"]), before)
+        if reserve and len(reserve) > 8:
+            held = rpc.call(e["collateral"], "balanceOf", arg(addr(reserve[8])), before)
+            e["stuck"] = num(held[0]) < e["seized"] if held else None
         w = rpc.call(emitter, "getUserAccountData", arg(addr(f[2])), before)
         e["prev"] = num(w[5]) < 10**18 if w else None
     elif kind == "euler":
@@ -157,6 +178,8 @@ def decode(rpc, markets, log):
         assets = rpc.call(vault, "convertToAssets", f[4], hex(block))
         if token and assets:
             e.update(collateral=addr(token[0]), seized=num(assets[0]))
+            cash = rpc.call(vault, "cash", block=before)
+            e["stuck"] = num(cash[0]) < num(assets[0]) if cash else None
         w = rpc.call(emitter, "checkLiquidation", arg(addr(f[0])) + arg(addr(f[1])) + arg(vault), before)
         e["prev"] = num(w[0]) > 0 if w else None
     else:  # morpho 系(Lista など)
@@ -164,7 +187,7 @@ def decode(rpc, markets, log):
         p = rpc.call(emitter, "idToMarketParams", market_id)
         if not p:
             return None
-        e.update(debt=addr(p[0]), collateral=addr(p[1]), amount=num(f[3]), seized=num(f[5]))
+        e.update(debt=addr(p[0]), collateral=addr(p[1]), amount=num(f[3]), seized=num(f[5]), stuck=False)
         w = rpc.call(emitter, "isHealthy", "".join(p[:5]) + market_id + arg(addr(borrower)), before)
         e["prev"] = num(w[0]) == 0 if w else None
     return e
@@ -232,21 +255,24 @@ def main():
         groups[(e["kind"], e["root"])].append(e)
     print(f"ブロック {start}〜{head}({args.days} 日)、清算 {len(events)} 件、対象外の形 {skipped} 件、"
           f"価格不明 {sum(e['usd'] is None for e in events)} 件、RPC {rpc.calls} 回")
-    print(f"大口 = 返済 {args.min_usd:g} ドル以上。前 = 直前のブロックから清算できた、同 = 同じブロックで決着")
+    print(f"大口 = 返済 {args.min_usd:g} ドル以上。担保を引き出せないものは利益に数えない。前 = 直前のブロックから清算できた、同 = 同じブロックで決着")
     for (kind, root), rows in sorted(groups.items(), key=lambda kv: -sum(e["usd"] or 0 for e in kv[1])):
         big = [e for e in rows if (e["usd"] or 0) >= args.min_usd]
-        early = [e for e in big if e["prev"] is True]
+        stuck = [e for e in big if e["stuck"]]
+        early = [e for e in big if e["prev"] is True and e["stuck"] is False]
         winners = collections.Counter(e["to"] for e in big)
         print(f"\n{kind} {root} {label(rpc, kind, root)}".rstrip())
         print(f"  全 {len(rows)} 件、返済計 {sum(e['usd'] or 0 for e in rows):,.0f} ドル、"
               f"入札経由 {sum(e['to'] == ATLAS for e in rows)} 件")
         print(f"  大口 {len(big)} 件: 前 {len(early)}、同 {sum(e['prev'] is False for e in big)}、"
               f"不明 {sum(e['prev'] is None for e in big)}")
+        print(f"  大口の担保: 引き出せない {len(stuck)} 件、確認できない {sum(e['stuck'] is None for e in big)} 件"
+              f"{'  ※罠の疑い' if stuck else ''}")
         if big:
             print(f"  大口の呼び先 {len(winners)} 種、最多 {winners.most_common(1)[0][1]} 件")
         if early:
             gross = sum(e["gross"] for e in early if e["gross"] is not None)
-            print(f"  前の大口: 返済計 {sum(e['usd'] for e in early):,.0f} ドル、担保との差額計 {gross:,.0f} ドル"
+            print(f"  前で引き出せる大口: 返済計 {sum(e['usd'] for e in early):,.0f} ドル、担保との差額計 {gross:,.0f} ドル"
                   f"(差額不明 {sum(e['gross'] is None for e in early)} 件)")
     if args.json:
         pathlib.Path(args.json).write_text(json.dumps(events))
