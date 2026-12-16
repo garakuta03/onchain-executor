@@ -182,6 +182,7 @@ mod tests {
             health,
             debt_usd: 500.0,
             assets: vec![],
+            debt_assets: Vec::new(),
             checked_ms: 10,
         }
     }
@@ -191,6 +192,7 @@ mod tests {
             health,
             debt_usd,
             assets: vec![],
+            debt_assets: Vec::new(),
         }
     }
 

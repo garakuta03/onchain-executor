@@ -145,6 +145,7 @@ struct Schedule {
     far_at: HashMap<Key, u64>,
     /// Latest health, USD debt and check time for the near tier only.
     readings: HashMap<Key, (f64, f64, u64)>,
+    debt_assets: HashMap<Key, Vec<Address>>,
     /// Time and number of the last judged block.
     judged: Option<(u64, u64)>,
 }
@@ -242,10 +243,12 @@ impl Schedule {
             Tier::Near => {
                 self.readings
                     .insert(key, (screen.health, screen.debt_usd, at));
+                self.debt_assets.insert(key, screen.debt_assets);
                 self.near.insert((at, key));
             }
             Tier::Far | Tier::Ignored => {
                 self.readings.remove(&key);
+                self.debt_assets.remove(&key);
                 if entry.tier == Tier::Far {
                     self.schedule_far(key, at + 300_000 + judge::far_jitter(key.1));
                 }
@@ -297,6 +300,7 @@ impl Schedule {
                         health,
                         debt_usd,
                         assets: entry.assets.clone(),
+                        debt_assets: self.debt_assets.get(&key).cloned().unwrap_or_default(),
                         checked_ms,
                     }
                 })
@@ -576,6 +580,10 @@ async fn retry_archive(
     unreachable!()
 }
 
+fn flash_loan_supported(config: U256) -> bool {
+    config.bit(56) && !config.bit(60) && config.bit(63)
+}
+
 fn venus_reading(liquidity: U256, shortfall: U256, debt_usd: f64, assets: Vec<Address>) -> Screen {
     let health = if debt_usd == 0.0 {
         f64::INFINITY
@@ -586,6 +594,7 @@ fn venus_reading(liquidity: U256, shortfall: U256, debt_usd: f64, assets: Vec<Ad
         health,
         debt_usd,
         assets,
+        debt_assets: Vec::new(),
     }
 }
 
@@ -874,6 +883,39 @@ impl Runtime {
         };
         self.store
             .replace_near(&rows, updated_ms, !self.warmed.get())?;
+        // Resolve flash-loan support only on the background publisher. Failed
+        // reads leave no cache entry, so the next snapshot retries them.
+        let state = crate::trial::State {
+            rpc: &self.background.public,
+            at: crate::trial::At::Block(block),
+        };
+        let debts: HashSet<_> = rows
+            .iter()
+            .flat_map(|row| row.debt_assets.iter().map(|&asset| (row.protocol, asset)))
+            .collect();
+        // Bound the work per snapshot even when the RPC is unavailable.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for (protocol, market) in debts {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if self.store.asset_support(protocol, market)?.is_some() {
+                continue;
+            }
+            let lookup = async {
+                let asset = state.underlying(protocol, market).await?;
+                state
+                    .read(
+                        crate::abi::AAVE_POOL,
+                        matcher::getConfigurationCall { asset },
+                    )
+                    .await
+            };
+            if let Ok(Ok(config)) = time::timeout(Duration::from_secs(1), lookup).await {
+                self.store
+                    .save_support(protocol, market, flash_loan_supported(config))?;
+            }
+        }
         let mut wanted = Vec::new();
         let mut seen = HashSet::new();
         for key in rows
@@ -1085,6 +1127,13 @@ impl Runtime {
                     health,
                     debt_usd,
                     assets,
+                    debt_assets: self
+                        .schedule
+                        .borrow()
+                        .debt_assets
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default(),
                 },
                 Ok(Health::Venus {
                     liquidity,
@@ -1673,6 +1722,17 @@ mod tests {
     }
 
     #[test]
+    fn flash_loans_require_active_unpaused_and_enabled_reserves() {
+        let active = U256::from(1_u64 << 56);
+        let paused = U256::from(1_u64 << 60);
+        let enabled = U256::from(1_u64 << 63);
+        assert!(flash_loan_supported(active | enabled));
+        assert!(!flash_loan_supported(active | paused | enabled));
+        assert!(!flash_loan_supported(enabled));
+        assert!(!flash_loan_supported(active));
+    }
+
+    #[test]
     fn near_rows_follow_the_latest_reading_of_near_accounts() {
         let mut schedule = Schedule::default();
         let key = (Protocol::Venus, Address::with_last_byte(1));
@@ -1680,13 +1740,17 @@ mod tests {
             health,
             debt_usd,
             assets: vec![Address::with_last_byte(2)],
+            debt_assets: Vec::new(),
         };
-        schedule.record(key, 100, 10, screen(1.05, 900.0));
+        let mut full = screen(1.05, 900.0);
+        full.debt_assets = full.assets.clone();
+        schedule.record(key, 100, 10, full);
         schedule.observe(key, &screen(1.02, 900.0), 200);
         let rows = schedule.near_rows();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].health, rows[0].checked_ms), (1.02, 200));
         assert_eq!(rows[0].assets, vec![Address::with_last_byte(2)]);
+        assert_eq!(rows[0].debt_assets, rows[0].assets);
         for hidden in [
             screen(f64::NAN, 900.0),
             screen(1.2, 900.0),
@@ -1712,6 +1776,7 @@ mod tests {
                 health: 1.2,
                 debt_usd: 499.0,
                 assets: vec![asset],
+                debt_assets: Vec::new(),
             },
         );
         schedule.invalidate_prices(&[(Protocol::Aave, asset)], 11, 200);
@@ -1735,6 +1800,7 @@ mod tests {
                 health: 0.99,
                 debt_usd: 510.0,
                 assets: vec![asset],
+                debt_assets: Vec::new(),
             },
         );
         assert_eq!(
@@ -1749,6 +1815,7 @@ mod tests {
                 health: 0.99,
                 debt_usd: 510.0,
                 assets: vec![asset],
+                debt_assets: Vec::new(),
             },
         );
         assert_eq!(schedule.hot(1), vec![borrower]);
@@ -1766,6 +1833,7 @@ mod tests {
                 health: 1.3,
                 debt_usd: 500.0,
                 assets: Vec::new(),
+                debt_assets: Vec::new(),
             },
         );
         let due = 301_000 + judge::far_jitter(borrower.1);
@@ -1801,6 +1869,7 @@ mod tests {
                 health: 1.01,
                 debt_usd: 600.0,
                 assets: Vec::new(),
+                debt_assets: Vec::new(),
             },
         );
         assert_eq!(
@@ -1841,6 +1910,7 @@ mod tests {
                     debt_usd: 500.0,
                     health: 1.0,
                     assets: vec![asset],
+                    debt_assets: Vec::new(),
                 },
             );
             schedule.record(
@@ -1851,6 +1921,7 @@ mod tests {
                     debt_usd: 0.0,
                     health: f64::INFINITY,
                     assets: vec![asset],
+                    debt_assets: Vec::new(),
                 },
             );
             assert!(schedule.watch[&key].assets.is_empty());
@@ -1928,6 +1999,7 @@ mod tests {
                 health: 1.05,
                 debt_usd: 600.0,
                 assets: vec![],
+                debt_assets: Vec::new(),
             },
         );
         let (_, stats) = runtime
@@ -1984,6 +2056,7 @@ mod tests {
                     health,
                     debt_usd: 700.0,
                     assets: Vec::new(),
+                    debt_assets: Vec::new(),
                 },
             );
         }
@@ -2030,6 +2103,7 @@ mod tests {
                     health,
                     debt_usd,
                     assets: vec![asset],
+                    debt_assets: Vec::new(),
                 },
             );
         }

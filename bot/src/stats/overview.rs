@@ -88,6 +88,9 @@ fn status(h: &Health, ratio: Option<f64>) -> Status {
         reasons.push("送信履歴の照合で本番送信を停止しました".into());
     }
     let critical = !reasons.is_empty();
+    if h.send.mode == "live" && !h.send.armed && !critical {
+        reasons.push("本番送信を再開するには武装してください".into());
+    }
     if h.send.balance_warning {
         reasons.push("起動時の署名用BNB残高が200ドルを超えています".into());
     }
@@ -221,6 +224,9 @@ struct SendRow {
 
 #[derive(Serialize)]
 struct Sending {
+    today_sent: i64,
+    today_success: i64,
+    today_reverted: i64,
     recent: Vec<SendRow>,
     month: Option<export::Month>,
     live: bool,
@@ -281,7 +287,21 @@ fn sending(store: &Store, send: SendHealth, day: &str) -> Result<Sending> {
             }
         }
     }
+    let (today_sent, today_success, today_reverted) = if available {
+        let (start, end) = bounds(store, day, day)?;
+        store.connection().query_row(
+            "SELECT count(*), count(*) FILTER (WHERE status='Success'), count(*) FILTER (WHERE status='Reverted')
+             FROM sends WHERE mode='live' AND created_ms>=? AND created_ms<?
+             AND status IN ('Pending','Success','Reverted','Unknown','Released')",
+            params![start, end], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+    } else {
+        (0, 0, 0)
+    };
     Ok(Sending {
+        today_sent,
+        today_success,
+        today_reverted,
         recent,
         month: available
             .then(|| export::current_month(store, day))

@@ -545,3 +545,42 @@ fn time_overview() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn near_debts_replace_atomically_and_support_survives_snapshots() -> Result<()> {
+    let db = Store::open(":memory:")?;
+    let asset = Address::repeat_byte(1);
+    let row = NearRow {
+        protocol: Protocol::Venus,
+        borrower: Address::repeat_byte(2),
+        health: 1.02,
+        debt_usd: 800.,
+        assets: vec![asset],
+        debt_assets: vec![asset],
+        checked_ms: 10,
+    };
+    assert_eq!(db.asset_support(Protocol::Venus, asset)?, None);
+    db.save_support(Protocol::Venus, asset, false)?;
+    db.save_support(Protocol::Aave, asset, true)?;
+    db.replace_near(std::slice::from_ref(&row), 10, false)?;
+    assert!(db.replace_near(&[row.clone(), row], 20, false).is_err());
+    let saved: Vec<u8> = db.connection().query_row(
+        "SELECT d.assets FROM near_debts d JOIN near_accounts USING(protocol,borrower)
+         JOIN near_snapshot ON updated_ms=10",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(saved, asset.as_slice());
+    db.replace_near(&[], 30, false)?;
+    let count: i64 = db
+        .connection()
+        .query_row("SELECT count(*) FROM near_debts", [], |r| r.get(0))?;
+    assert_eq!(count, 0);
+    assert_eq!(db.asset_support(Protocol::Venus, asset)?, Some(false));
+    assert_eq!(db.asset_support(Protocol::Aave, asset)?, Some(true));
+    db.connection().execute(
+        "INSERT INTO near_accounts VALUES ('Venus',zeroblob(20),1,500,X'',1)",
+        [],
+    )?;
+    Ok(())
+}

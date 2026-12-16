@@ -1,5 +1,7 @@
 //! Accounts close to liquidation and how often chances have appeared.
 use super::*;
+use rusqlite::OptionalExtension;
+use std::collections::{HashMap, hash_map::Entry};
 
 #[cfg(test)]
 #[path = "near_tests.rs"]
@@ -13,6 +15,10 @@ pub struct NearAccount {
     pub debt_usd: f64,
     pub drop_percent: f64,
     pub assets: Vec<String>,
+    pub debt_assets: Vec<String>,
+    pub collateral: Vec<String>,
+    pub closeness: &'static str,
+    pub scope: &'static str,
     pub checked_ms: u64,
 }
 
@@ -22,6 +28,7 @@ pub struct NearList {
     pub stale: bool,
     pub warming: bool,
     pub updated_ms: u64,
+    pub in_scope: u64,
     pub total: u64,
     pub accounts: Vec<NearAccount>,
 }
@@ -51,64 +58,175 @@ const PROFITABLE: &str = "SELECT count(DISTINCT borrower) FROM trials
 const STALE_MS: u64 = 30_000;
 const WINDOW_MS: u64 = 7 * DAY_MS;
 
+const IN_SCOPE: &str = "対象";
+
+fn scope(protocol: &str, debt_usd: f64, support: &[Option<bool>]) -> &'static str {
+    let bonus = if protocol == "Venus" { 0.10 } else { 0.05 };
+    if !support.is_empty() && support.iter().all(|s| *s == Some(false)) {
+        "対象外: 非対応の銘柄"
+    } else if debt_usd * 0.5 * bonus < crate::send::Limits::default().min_gross_usd {
+        "対象外: 利益が少ない"
+    } else if !support.contains(&Some(true)) {
+        "確認中"
+    } else {
+        IN_SCOPE
+    }
+}
+
+fn closeness(health: f64, drop: f64, range: Option<f64>) -> &'static str {
+    if health < 1.0 {
+        "清算可能"
+    } else {
+        match range {
+            None => "判断できません",
+            Some(width) if drop <= width + 1e-12 => "今日あり得る",
+            Some(_) => "まだ遠い",
+        }
+    }
+}
+
+fn price_range(store: &Store, protocol: &str, asset: &[u8; 20], now: u64) -> Result<Option<f64>> {
+    Ok(store
+        .connection()
+        .prepare_cached(
+            "SELECT (hi-lo)/hi*100 FROM (
+                SELECT min(CAST(price AS REAL)) lo, max(CAST(price AS REAL)) hi,
+                       max(observed_ms)-min(observed_ms) span
+                FROM price_history WHERE protocol=? AND asset=? AND observed_ms BETWEEN ? AND ?
+                  AND CAST(price AS REAL)>0
+             ) WHERE span>=?",
+        )?
+        .query_row(
+            params![
+                protocol,
+                asset,
+                i64::try_from(now.saturating_sub(DAY_MS))?,
+                i64::try_from(now)?,
+                (6 * HOUR_MS) as i64
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 pub fn near(store: &Store, now_ms: u64, limit: u32) -> Result<NearList> {
-    // A database written by an older watcher has none of these tables.
-    if !store.connection().table_exists(None, "near_snapshot")? {
+    let db = store.connection();
+    if !db.table_exists(None, "near_snapshot")? {
         return Ok(NearList::default());
     }
-    let Some((updated_ms, warming)) = query(
-        store,
-        "SELECT updated_ms, warming FROM near_snapshot",
-        [],
-        |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, bool>(1)?)),
-    )?
-    .pop() else {
+    let Some((updated_ms, warming)) = db
+        .query_row("SELECT updated_ms, warming FROM near_snapshot", [], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, bool>(1)?))
+        })
+        .optional()?
+    else {
         return Ok(NearList::default());
     };
-    let total = store
-        .connection()
-        .query_row("SELECT count(*) FROM near_accounts", [], |r| {
-            r.get::<_, i64>(0)
-        })? as u64;
-    let rows = query(
+    // Older watchers publish the same six columns without debt metadata.
+    let debts = if db.table_exists(None, "near_debts")? {
+        "SELECT n.*, d.assets FROM near_accounts n LEFT JOIN near_debts d USING(protocol,borrower)"
+    } else {
+        "SELECT *, NULL FROM near_accounts"
+    };
+    let mut support = HashMap::new();
+    if db.table_exists(None, "asset_support")? {
+        for (protocol, asset, supported) in query(
+            store,
+            "SELECT protocol,asset,supported FROM asset_support",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, [u8; 20]>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )? {
+            support
+                .entry(protocol)
+                .or_insert_with(HashMap::new)
+                .insert(asset, supported);
+        }
+    }
+    let mut rows = query(
         store,
-        "SELECT protocol, borrower, health, debt_usd, assets, checked_ms FROM near_accounts
-         ORDER BY health < 1, health, protocol, borrower LIMIT ?1",
-        [limit],
+        &format!("{debts} ORDER BY health < 1, health, protocol, borrower"),
+        [],
         |r| {
+            let protocol: String = r.get(0)?;
+            let debt_usd = r.get(3)?;
+            let debts = r.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default();
+            let flags: Vec<_> = debts
+                .as_chunks::<20>()
+                .0
+                .iter()
+                .map(|a| support.get(&protocol)?.get(a).copied())
+                .collect();
             Ok((
-                r.get::<_, String>(0)?,
+                scope(&protocol, debt_usd, &flags),
+                protocol,
                 r.get::<_, Vec<u8>>(1)?,
                 r.get::<_, f64>(2)?,
-                r.get::<_, f64>(3)?,
+                debt_usd,
                 r.get::<_, Vec<u8>>(4)?,
                 r.get::<_, i64>(5)? as u64,
+                debts,
             ))
         },
     )?;
-    let mut symbol = store.connection().prepare(
+    // Rank before limiting so the count and first page describe the whole snapshot.
+    rows.sort_by_key(|row| row.0 != IN_SCOPE);
+    let total = rows.len() as u64;
+    let in_scope = rows.iter().take_while(|row| row.0 == IN_SCOPE).count() as u64;
+    let mut symbol = db.prepare(
         "SELECT symbol FROM asset_symbols WHERE protocol = ?1 AND asset = ?2 AND symbol != ''",
     )?;
-    let mut accounts = Vec::with_capacity(rows.len());
-    for (protocol, borrower, health, debt_usd, assets, checked_ms) in rows {
-        let mut names = Vec::new();
-        for asset in assets.as_chunks::<20>().0 {
-            let mut found = symbol.query(params![protocol, asset])?;
-            names.push(match found.next()? {
-                Some(row) => row.get(0)?,
-                None => {
+    let has_history = db.table_exists(None, "price_history")?;
+    let mut ranges = HashMap::new();
+    let mut accounts = Vec::new();
+    for (scope, protocol, borrower, health, debt_usd, assets, checked_ms, debts) in
+        rows.into_iter().take(limit as usize)
+    {
+        let assets = assets.as_chunks::<20>().0;
+        let debts = debts.as_chunks::<20>().0;
+        let mut collateral: Vec<_> = assets.iter().filter(|a| !debts.contains(a)).collect();
+        if collateral.is_empty() {
+            collateral.extend(assets);
+        }
+        let mut range: Option<f64> = None;
+        for &asset in &collateral {
+            if !has_history || health < 1.0 {
+                break;
+            }
+            let cached = match ranges.entry((protocol.clone(), *asset)) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => *e.insert(price_range(store, &protocol, asset, now_ms)?),
+            };
+            if let Some(width) = cached {
+                range = Some(range.unwrap_or_default().max(width));
+            }
+        }
+        let mut name = |asset: &[u8; 20]| -> Result<String> {
+            Ok(symbol
+                .query_row(params![protocol, asset], |r| r.get(0))
+                .optional()?
+                .unwrap_or_else(|| {
                     let hex = alloy::primitives::hex::encode(asset);
                     format!("0x{}…", &hex[..4])
-                }
-            });
-        }
+                }))
+        };
+        let drop_percent = (100.0 * (1.0 - 1.0 / health)).max(0.0);
         accounts.push(NearAccount {
+            assets: assets.iter().map(&mut name).collect::<Result<_>>()?,
+            debt_assets: debts.iter().map(&mut name).collect::<Result<_>>()?,
+            collateral: collateral.into_iter().map(name).collect::<Result<_>>()?,
+            closeness: closeness(health, drop_percent, range),
+            scope,
             protocol,
             borrower: alloy::primitives::hex::encode_prefixed(borrower),
             health,
             debt_usd,
-            drop_percent: (100.0 * (1.0 - 1.0 / health)).max(0.0),
-            assets: names,
+            drop_percent,
             checked_ms,
         });
     }
@@ -118,6 +236,7 @@ pub fn near(store: &Store, now_ms: u64, limit: u32) -> Result<NearList> {
         warming,
         updated_ms,
         total,
+        in_scope,
         accounts,
     })
 }

@@ -165,6 +165,7 @@ fn near_accounts_reach_the_browser_without_full_addresses() {
             health: 1.0 + f64::from(n) / 1000.0,
             debt_usd: 900.0,
             assets: Vec::new(),
+            debt_assets: Vec::new(),
             checked_ms: 1,
         })
         .collect();
@@ -175,4 +176,29 @@ fn near_accounts_reach_the_browser_without_full_addresses() {
     assert_eq!(data["near"]["accounts"][0]["borrower"], "0x0101…0101");
     assert_eq!(data["outlook"]["protocols"][0]["protocol"], "Venus");
     assert!(!data.to_string().contains(&"01".repeat(20)));
+}
+
+#[test]
+fn today_counts_only_live_sends_since_jst_midnight() -> Result<()> {
+    let db = Store::open(":memory:")?;
+    for (mode, at, status) in [
+        ("live", 53_999_999, "Success"),
+        ("live", 54_000_000, "Success"),
+        ("live", 54_000_001, "Reverted"),
+        ("live", 54_000_002, "Pending"),
+        ("live", 54_000_003, "Skipped"),
+        ("live", 54_000_004, "Shadow"),
+        ("shadow", 54_000_005, "Shadow"),
+        ("fork", 54_000_006, "Success"),
+    ] {
+        db.connection().execute(
+            "INSERT INTO sends(mode,created_ms,block,protocol,borrower,debt,collateral,repay,
+                               gas_price,status,estimated_gas,failed_gas_usd)
+             VALUES(?,?,1,'Aave',zeroblob(20),X'01',X'02','1','1',?,1,?)",
+            params![mode, at, status, (status == "Reverted").then_some(0.5)],
+        )?;
+    }
+    let s = overview(&db, 54_000_100)?.send;
+    assert_eq!((s.today_sent, s.today_success, s.today_reverted), (3, 1, 1));
+    Ok(())
 }

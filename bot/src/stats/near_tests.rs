@@ -9,6 +9,7 @@ fn row(n: u8, health: f64) -> NearRow {
         health,
         debt_usd: 1000.0,
         assets: vec![Address::with_last_byte(100)],
+        debt_assets: Vec::new(),
         checked_ms: 5,
     }
 }
@@ -206,4 +207,79 @@ fn profitable_trials_are_read_through_the_time_index() {
         plan.contains("profitable_trials") && plan.contains("finished_ms>"),
         "{plan}"
     );
+}
+
+#[test]
+fn scope_checks_flash_loans_before_protocol_profit_thresholds() {
+    let yes = Some(true);
+    let no = Some(false);
+    assert_eq!(scope("Aave", 999., &[no, no]), "対象外: 非対応の銘柄");
+    assert_eq!(scope("Aave", 999., &[yes]), "対象外: 利益が少ない");
+    assert_eq!(scope("Aave", 1000., &[no, yes]), "対象");
+    assert_eq!(scope("Venus", 500., &[yes]), "対象");
+    assert_eq!(scope("Venus", 499., &[yes]), "対象外: 利益が少ない");
+    assert_eq!(scope("Venus", 500., &[]), "確認中");
+    assert_eq!(scope("Venus", 500., &[no, None]), "確認中");
+}
+
+#[test]
+fn collateral_range_excludes_debt_and_needs_six_hours_in_the_last_day() -> Result<()> {
+    let db = Store::open(":memory:")?;
+    let mut account = row(1, 1.25);
+    let debt = Address::repeat_byte(1);
+    let collateral = Address::repeat_byte(2);
+    account.assets.extend([debt, collateral]);
+    account.debt_assets.push(debt);
+    db.save_symbol(Protocol::Venus, debt, "USD")?;
+    db.save_symbol(Protocol::Venus, collateral, "BNB")?;
+    let now = 2 * DAY_MS;
+    db.replace_near(std::slice::from_ref(&account), now, false)?;
+    let price = |asset: Address, at: u64, value: &str| {
+        db.connection().execute(
+            "INSERT INTO price_history(protocol,asset,block,observed_ms,price) VALUES ('Venus',?,1,?,?)",
+            params![asset.as_slice(), at as i64, value],
+        )
+    };
+    price(debt, now - DAY_MS, "100")?;
+    price(debt, now, "10")?;
+    price(collateral, now - DAY_MS - 1, "1")?;
+    price(collateral, now + 1, "1")?;
+    price(collateral, now - 6 * HOUR_MS + 1, "100")?;
+    price(collateral, now, "90")?;
+    let first = near(&db, now, 1)?.accounts.remove(0);
+    assert_eq!(first.closeness, "判断できません");
+    assert_eq!(first.debt_assets, ["USD"]);
+    assert_eq!(first.collateral, ["0x0000…", "BNB"]);
+    price(collateral, now - 6 * HOUR_MS, "100")?;
+    assert_eq!(near(&db, now, 1)?.accounts[0].closeness, "まだ遠い");
+    // The largest qualifying range wins, regardless of collateral order.
+    price(account.assets[0], now - DAY_MS, "100")?;
+    price(account.assets[0], now, "80")?;
+    assert_eq!(near(&db, now, 1)?.accounts[0].closeness, "今日あり得る");
+    account.assets = vec![debt];
+    db.replace_near(&[account], now, false)?;
+    let fallback = near(&db, now, 1)?.accounts.remove(0);
+    assert_eq!(fallback.collateral, ["USD"]);
+    assert_eq!(fallback.closeness, "今日あり得る");
+    assert_eq!(closeness(0.99, 0., None), "清算可能");
+    Ok(())
+}
+
+#[test]
+fn scope_precedes_limit_and_old_snapshots_remain_readable() -> Result<()> {
+    let db = Store::open(":memory:")?;
+    let mut eligible = row(2, 1.08);
+    eligible.debt_assets = eligible.assets.clone();
+    db.save_support(Protocol::Venus, eligible.assets[0], true)?;
+    db.replace_near(&[row(1, 1.01), eligible], 1000, false)?;
+    let list = near(&db, 1000, 1)?;
+    assert_eq!((list.in_scope, list.total), (1, 2));
+    assert_eq!(list.accounts[0].health, 1.08);
+    assert_eq!(list.accounts[0].scope, "対象");
+    db.connection()
+        .execute_batch("DROP TABLE near_debts; DROP TABLE asset_support;")?;
+    let old = near(&db, 1000, 2)?;
+    assert_eq!(old.in_scope, 0);
+    assert_eq!(old.accounts[0].scope, "確認中");
+    Ok(())
 }

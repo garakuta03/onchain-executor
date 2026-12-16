@@ -411,6 +411,7 @@ async fn aave_account(
 /// Eligibility and oracle dependencies without reading collateral amounts or
 /// constructing positions.
 pub(crate) struct Screen {
+    pub debt_assets: Vec<Address>,
     pub health: f64,
     pub debt_usd: f64,
     pub assets: Vec<Address>,
@@ -483,7 +484,13 @@ async fn screen_venus(calls: &Calls<'_>, borrower: Address) -> Result<Screen> {
         Ok::<_, anyhow::Error>(f64::from(debt) * f64::from(price) / 1e36)
     }))
     .await;
-    let debt_usd = f64::from(vai) / 1e18 + debts.into_iter().sum::<Result<f64>>()?;
+    let debts = debts.into_iter().collect::<Result<Vec<_>>>()?;
+    let debt_assets = assets
+        .iter()
+        .zip(&debts)
+        .filter_map(|(&asset, &debt)| (debt > 0.0).then_some(asset))
+        .collect();
+    let debt_usd = f64::from(vai) / 1e18 + debts.into_iter().sum::<f64>();
     let health = if debt_usd >= 500.0 {
         let liquidity = venus_liquidity(calls, borrower).await?;
         venus_health_with_debt(liquidity.liquidity, liquidity.shortfall, debt_usd * 1e18)
@@ -493,6 +500,7 @@ async fn screen_venus(calls: &Calls<'_>, borrower: Address) -> Result<Screen> {
     Ok(Screen {
         health,
         debt_usd,
+        debt_assets,
         assets: if debt_usd > 0.0 { assets } else { Vec::new() },
     })
 }
@@ -505,6 +513,7 @@ async fn screen_aave(calls: &Calls<'_>, borrower: Address) -> Result<Screen> {
     )
     .await?;
     let mut assets = Vec::new();
+    let mut debt_assets = Vec::new();
     if !account.totalDebtBase.is_zero() {
         let configuration = read(
             calls,
@@ -514,16 +523,26 @@ async fn screen_aave(calls: &Calls<'_>, borrower: Address) -> Result<Screen> {
         .await?;
         let reserves = gather((0..128u16).filter_map(|id| {
             let bit = usize::from(id) * 2;
-            (configuration.bit(bit) || configuration.bit(bit + 1))
-                .then(|| metadata(calls, AAVE_POOL, Pool::getReserveAddressByIdCall { id }))
+            (configuration.bit(bit) || configuration.bit(bit + 1)).then_some(async move {
+                let asset =
+                    metadata(calls, AAVE_POOL, Pool::getReserveAddressByIdCall { id }).await?;
+                Ok::<_, anyhow::Error>((asset, configuration.bit(bit)))
+            })
         }))
         .await;
-        assets = reserves.into_iter().collect::<Result<_>>()?;
+        for reserve in reserves {
+            let (asset, borrowing) = reserve?;
+            assets.push(asset);
+            if borrowing {
+                debt_assets.push(asset);
+            }
+        }
     }
     Ok(Screen {
         health: aave_health(account.healthFactor),
         debt_usd: f64::from(account.totalDebtBase) / 1e8,
         assets,
+        debt_assets,
     })
 }
 

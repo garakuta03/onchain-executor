@@ -38,8 +38,16 @@ p,th,.note {color:var(--muted)}
 [hidden] {display:none !important}
 #stale {position:sticky; top:0; z-index:1; border:2px solid}
 .cards,.columns {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px}
-section,article {background:var(--panel); border:1px solid var(--line)}
-section {margin-top:16px}
+details,section,article {background:var(--panel); border:1px solid var(--line)}
+section,details {margin-top:16px}
+details {border-radius:16px; padding:14px 22px}
+#near-more {border:0; padding:0; margin-bottom:8px}
+summary {cursor:pointer; font-size:1.1rem; font-weight:700}
+summary span {font-size:1rem; font-weight:500; color:var(--muted); margin-left:.75em}
+details[open] summary {margin-bottom:14px; padding-bottom:10px; border-bottom:1px solid var(--line)}
+code {user-select:all}
+#cards .value {font-size:clamp(1.45rem,2.2vw,2rem)}
+#near-note {font-weight:600}
 .value {font-size:clamp(2rem,3vw,2.65rem); font-weight:750; line-height:1.25; margin:10px 0}
 .value span {font-size:1.1rem; margin-left:.3em}
 .empty {font-size:1.1rem; color:var(--muted); margin:12px 0}
@@ -62,7 +70,8 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
 @media(max-width:700px) {
   main {padding:14px}
   .cards,.columns {grid-template-columns:1fr; gap:12px}
-  section,article,.banner {padding:16px}
+  details,section,article,.banner {padding:16px}
+  summary span {display:block; margin-left:1.25em}
   .banner {gap:4px 12px}
   th,td {padding:10px 3px}
   :is(#recent,#send-history,#near) table,:is(#recent,#send-history,#near) tbody,:is(#recent,#send-history,#near) tr {display:block}
@@ -82,30 +91,40 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
     <section id="near">
       <div class="heading"><h2>清算に近い口座</h2><p id="near-note"></p></div>
       <div id="near-list"></div>
-      <p>HF が 1 を下回ると清算できます。清算ラインの手前の口座を先に、清算可能な口座を後に並べます。下落率は目安で、担保と借入の組み合わせで変わります。</p>
+      <details id="near-more" hidden><summary id="near-more-note"></summary><div id="near-rest"></div></details>
+      <p>対象でも取れるとは限りません。清算は入札で先に決まることが多いためです。</p>
     </section>
-    <section>
-      <div class="heading"><h2>発火見込み（1日あたりの平均）</h2><p id="outlook-note"></p></div>
+    <details>
+      <summary>発火見込み<span id="outlook-note"></span></summary>
       <div id="outlook"></div>
-      <p>過去の実績です。起動の時点で清算可能だった口座は数えません。清算は相場が動くと固まって起きるため、この通りに起きるとは限りません。</p>
-    </section>
-    <section>
-      <div class="heading"><h2>450ミリ秒以内に判定できた割合</h2><p>直近24時間 ・ 破線は目標の90%</p></div>
+      <p>過去の実績の1日あたりの平均です。起動の時点で清算可能だった口座は数えません。清算は相場が動くと固まって起きるため、この通りに起きるとは限りません。</p>
+    </details>
+    <details id="speed">
+      <summary>速度<span id="speed-note"></span></summary>
+      <p>450ミリ秒以内に判定できた割合 ・ 直近24時間 ・ 破線は目標の90%</p>
       <div id="chart"></div>
       <p id="range"></p>
-    </section>
-    <section>
-      <h2>今日の清算の内訳</h2>
+    </details>
+    <details id="liquidations">
+      <summary>今日の清算<span id="classes-note"></span></summary>
       <div id="classes"></div>
       <p>想定利益は金額が分かる清算の合計です。事後の試算も含みます。</p>
-    </section>
-    <section>
-      <div class="heading"><h2>送信の記録</h2><p>直近100件の送信判断から集計</p></div>
+    </details>
+    <details id="safety">
+      <summary>送信の記録と安全装置<span id="send-note"></span></summary>
       <p id="month"></p>
       <div id="send-history"></div>
+      <p>直近100件の送信判断から集計</p>
       <div class="columns" id="sending"></div>
-    </section>
-    <section id="recent"><h2>直近の機会</h2><div id="history"></div></section>
+    </details>
+    <details id="recent">
+      <summary>直近の機会<span id="recent-note"></span></summary>
+      <div id="history"></div>
+    </details>
+    <details id="usage">
+      <summary>監視の規模と使用量<span id="usage-note"></span></summary>
+      <div id="metrics" class="cards"></div>
+    </details>
   </div>
 </main>
 <script>
@@ -129,23 +148,54 @@ function card(title, value, note, tone = "") {
   return `<article><h3>${title}</h3><div class="${size} ${tone}">${value}</div><p>${note}</p></article>`;
 }
 
-function cards(data) {
-  const {hour, borrowers, opportunities, liquidations, nodereal, send} = data;
+function stopped(s) {
+  return s.disabled || s.stop_file || s.failures >= s.failure_limit || s.failed_gas_usd >= s.gas_limit_usd;
+}
+
+function cards(s) {
+  let ready;
+  if (stopped(s)) {
+    ready = card("送れる状態", "送信停止中", s.stop_file ? "停止ファイルがあります" : "送信の安全装置を確認してください", "bad");
+  } else if (!s.live) {
+    ready = card("送れる状態", "実際の送信はしません", s.mode);
+  } else if (s.armed) {
+    ready = card("送れる状態", "武装中", `期限 ${time(s.armed_until_ms)}（日本時間）`);
+  } else {
+    ready = card("送れる状態", "送れません", "再び武装するには<br><code>docker exec onchain-executor-bot-1 bot send-arm --hours 24</code>", "warn");
+  }
+  const profit = s.month?.estimated_profit_usd;
+  return ready + card("今日の送信", s.available ? number(s.today_sent)+"<span>件</span>" : unavailable,
+    s.available ? `本番 ・ 成功 ${number(s.today_success)}件 ・ 失敗 ${number(s.today_reverted)}件` : "本番の記録がありません",
+    s.today_reverted ? "bad" : "") +
+    card("今日の収支", s.available ? money(s.failed_gas_usd)+"<span>/ "+money(s.gas_limit_usd)+"</span>" : unavailable,
+      "失敗ガス代 / 上限（午前9時更新）" + (profit == null ? "" : "<br>今月の推定純利益 "+money(profit)));
+}
+
+function summaries(data) {
+  const {hour, borrowers, opportunities, liquidations, nodereal, send, recent} = data;
   const total = liquidations.reduce((sum, row) => sum + row.count, 0);
-  const breakdown = liquidations.filter(row => row.count).map(row => row.name+" "+number(row.count)+"件");
-  return [
-    card("450ミリ秒以内の判定", percent(hour.ratio),
-      `直近1時間 ・ 目標90% ・ ${number(hour.blocks)}ブロック`, hour.ratio != null && hour.ratio < .9 ? "warn" : ""),
+  byId("speed-note").textContent = `直近1時間 ${percent(hour.ratio)} ・ 目標90% ・ ${number(hour.blocks)}ブロック`;
+  byId("classes-note").textContent = number(total)+"件";
+  byId("send-note").textContent = `${send.mode} ・ 連続失敗 ${send.failures}回 / ${send.failure_limit}回`;
+  byId("recent-note").textContent = number(recent.length)+"件";
+  byId("usage-note").textContent = `借り手 ${number(borrowers)}口座 ・ 今日の機会 ${number(opportunities)}件`;
+  byId("metrics").innerHTML = [
     card("監視中の借り手", number(borrowers)+"<span>口座</span>", "Venus と Aave の合計"),
     card("今日の機会", number(opportunities)+"<span>件</span>", "日本時間の午前0時から"),
-    card("今日の清算", number(total)+"<span>件</span>", breakdown.join(" ・ ") || none),
     card("NodeReal の今月の使用量", nodereal ? number(nodereal.used_cu)+"<span>CU</span>" : unavailable,
-      nodereal ? `残り ${number(nodereal.remaining_cu)} CU ・ ${time(nodereal.fetched_at_ms)} 取得` : "使用量と残りの記録がありません"),
-    card("送信モード", send.mode, send.live ? (send.disabled || send.stop_file ? "送信停止中" : send.armed ? "武装中" : "記録のみ") : send.available ? "実際の送信は行いません" : "送信の記録がありません")
+      nodereal ? `残り ${number(nodereal.remaining_cu)} CU ・ ${time(nodereal.fetched_at_ms)} 取得` : "使用量と残りの記録がありません")
   ].join("");
+  if (!last) {
+    byId("speed").open = hour.ratio == null || hour.ratio < .9;
+    byId("liquidations").open = liquidations.some(r => r.count && ["見逃し","遅れた","結果不明"].includes(r.name));
+    byId("safety").open = stopped(send) || send.balance_warning || send.in_flight || send.today_reverted > 0 || (send.live && !send.armed);
+    byId("recent").open = recent.some(r => ["見逃し","遅れた","結果不明"].includes(r.result));
+    byId("usage").open = nodereal?.remaining_cu === 0;
+  }
 }
 
 function chart(hours) {
+  if (!byId("speed").open) return;
   const width = byId("chart").clientWidth;
   const left = 56, step = (width-left)/hours.length;
   const y = ratio => 190 - 170*ratio;
@@ -204,18 +254,32 @@ function sending(s) {
     </ul><p>上限は初期設定の値です。ガス代は日本時間の午前9時にリセットされます。</p></div>`;
 }
 
+function escapeHtml(text) {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
 function near(list) {
   if (!list.available) {
     byId("near-note").textContent = "";
+    byId("near-more").hidden = true;
     byId("near-list").innerHTML = empty(none);
     return;
   }
-  const notes = [`${number(list.total)}口座のうち近い順に${number(list.accounts.length)}件`, `${time(list.updated_ms)} 時点`];
+  const notes = [`対象 ${number(list.in_scope)} 件 / 全 ${number(list.total)} 件`, `${time(list.updated_ms)} 時点`];
+  if (list.accounts.length < list.total) notes.push(`上位${number(list.accounts.length)}件を表示`);
   if (list.warming) notes.push("起動直後のため一部のみ");
   byId("near-note").innerHTML = (list.stale ? `<strong class="bad">更新が止まっています</strong>　` : "") + notes.join(" ・ ");
-  byId("near-list").innerHTML = table(["プロトコル","借り手","HF","借入額","資産","下落の目安","確認"],
-    list.accounts.map(a => [a.protocol, a.borrower, a.health.toFixed(4), money(a.debt_usd),
-      a.assets.join(" / ") || unavailable, a.health < 1 ? "清算可能" : a.drop_percent.toFixed(1)+"%", time(a.checked_ms)]), [2,3,5]);
+  const names = assets => assets.slice(0,3).map(escapeHtml).join(" / ") +
+    (assets.length > 3 ? ` ほか${assets.length-3}` : "") || "確認中";
+  const rows = accounts => table(["担保","借入","あと何%下落","近さ","対象"],
+    accounts.map(a => [names(a.collateral), names(a.debt_assets)+"　"+money(a.debt_usd),
+      a.drop_percent.toFixed(1)+"%", escapeHtml(a.closeness), escapeHtml(a.scope)]), [1,2]);
+  byId("near-list").innerHTML = rows(list.accounts.slice(0,5));
+  const rest = list.accounts.slice(5);
+  byId("near-more").hidden = !rest.length;
+  byId("near-more-note").textContent = `続きの${number(rest.length)}件を表示`;
+  byId("near-rest").innerHTML = rest.length ? rows(rest) : "";
 }
 
 function outlook(data) {
@@ -230,7 +294,8 @@ function render(data) {
   const banner = byId("status");
   banner.dataset.level = data.status.level;
   banner.innerHTML = `<strong>${data.status.level}</strong><span>${data.status.reasons.join(" ・ ")}</span>`;
-  byId("cards").innerHTML = cards(data);
+  byId("cards").innerHTML = cards(data.send);
+  summaries(data);
   byId("classes").innerHTML = table(["分類","件数","想定利益"], data.liquidations.map(row =>
     [row.name, number(row.count)+"件", row.count ? money(row.profit_usd) : none]), [1,2]);
   const m = data.send.month;
@@ -265,6 +330,7 @@ async function refresh() {
     byId("stale").hidden = false;
   }
 }
+byId("speed").addEventListener("toggle", () => { if (last) chart(last.hours); });
 window.addEventListener("resize", () => { if (last) chart(last.hours); });
 refresh();
 setInterval(refresh, 5000);

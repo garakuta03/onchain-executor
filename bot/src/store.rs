@@ -99,6 +99,7 @@ const ARCHIVE_USAGE: &str = "SELECT coalesce(sum(count) FILTER (WHERE day = ?1),
 /// One account close to liquidation, as last read by the watcher.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NearRow {
+    pub debt_assets: Vec<Address>,
     pub protocol: Protocol,
     pub borrower: Address,
     pub health: f64,
@@ -866,7 +867,15 @@ impl Store {
     pub fn replace_near(&self, rows: &[NearRow], updated_ms: u64, warming: bool) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM near_accounts", [])?;
+        tx.execute("DELETE FROM near_debts", [])?;
         for row in rows {
+            let debts: Vec<u8> = row.debt_assets.iter().flat_map(|a| a.0.0).collect();
+            tx.prepare_cached("INSERT INTO near_debts VALUES (?1,?2,?3)")?
+                .execute(params![
+                    row.protocol.as_str(),
+                    row.borrower.as_slice(),
+                    debts
+                ])?;
             let assets: Vec<u8> = row.assets.iter().flat_map(|a| a.0.0).collect();
             tx.prepare_cached("INSERT INTO near_accounts VALUES (?1,?2,?3,?4,?5,?6)")?
                 .execute(params![
@@ -896,6 +905,22 @@ impl Store {
         self.conn.execute(
             "INSERT OR REPLACE INTO asset_symbols VALUES (?1,?2,?3)",
             params![protocol.as_str(), asset.as_slice(), symbol],
+        )?;
+        Ok(())
+    }
+
+    pub fn asset_support(&self, protocol: Protocol, asset: Address) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT supported FROM asset_support WHERE protocol=? AND asset=?")?
+            .query_row(params![protocol.as_str(), asset.as_slice()], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn save_support(&self, protocol: Protocol, asset: Address, supported: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO asset_support VALUES (?,?,?)",
+            params![protocol.as_str(), asset.as_slice(), supported],
         )?;
         Ok(())
     }
@@ -962,6 +987,7 @@ CREATE TABLE IF NOT EXISTS price_history (
     id INTEGER PRIMARY KEY, protocol TEXT NOT NULL, asset BLOB NOT NULL,
     block BIGINT NOT NULL, observed_ms BIGINT NOT NULL, price TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS price_history_window ON price_history(protocol,asset,observed_ms);
 CREATE INDEX IF NOT EXISTS price_history_latest ON price_history(protocol,asset,id);
 
 CREATE TABLE IF NOT EXISTS send_baseline(
@@ -1053,6 +1079,12 @@ CREATE TABLE IF NOT EXISTS watch_miss (
 CREATE TABLE IF NOT EXISTS near_accounts (
     protocol TEXT NOT NULL, borrower BLOB NOT NULL, health REAL NOT NULL, debt_usd REAL NOT NULL,
     assets BLOB NOT NULL, checked_ms INTEGER NOT NULL, PRIMARY KEY (protocol, borrower)
+);
+CREATE TABLE IF NOT EXISTS near_debts (
+    protocol TEXT NOT NULL, borrower BLOB NOT NULL, assets BLOB NOT NULL, PRIMARY KEY (protocol, borrower)
+);
+CREATE TABLE IF NOT EXISTS asset_support (
+    protocol TEXT NOT NULL, asset BLOB NOT NULL, supported INTEGER NOT NULL, PRIMARY KEY (protocol, asset)
 );
 CREATE TABLE IF NOT EXISTS near_snapshot (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), updated_ms INTEGER NOT NULL, warming INTEGER NOT NULL

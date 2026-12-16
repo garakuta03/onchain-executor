@@ -443,6 +443,13 @@ async fn screening_reads_debt_and_assets_without_loading_positions() {
                     let call = Venus::getAccountLiquidityCall::abi_decode(&call.callData).unwrap();
                     assert_ne!(call.borrower, low_debt);
                 }
+                if selector == Pool::getUserConfigurationCall::SELECTOR {
+                    // Reserve 0 is collateral only. Reserve 2 is borrowed.
+                    return TestResult {
+                        success: true,
+                        returnData: U256::from(0b010010).abi_encode().into(),
+                    };
+                }
                 if selector == VToken::borrowBalanceStoredCall::SELECTOR {
                     let call = VToken::borrowBalanceStoredCall::abi_decode(&call.callData).unwrap();
                     let amount = if call.borrower == low_debt {
@@ -475,14 +482,17 @@ async fn screening_reads_debt_and_assets_without_loading_positions() {
     let venus = readings[0].as_ref().unwrap();
     let aave = readings[1].as_ref().unwrap();
     assert_eq!(venus.assets, vec![ASSET]);
+    assert_eq!(venus.debt_assets, vec![ASSET]);
     assert!((venus.debt_usd - 600.0).abs() < 0.001);
     assert!((venus.health - 0.9).abs() < 0.001);
-    assert_eq!(aave.assets, vec![ASSET]);
+    assert_eq!(aave.assets, vec![RESERVE_ZERO, ASSET]);
+    assert_eq!(aave.debt_assets, vec![ASSET]);
     assert_eq!(aave.debt_usd, 500.0);
     let ignored = readings[2].as_ref().unwrap();
     assert_eq!(ignored.debt_usd, 100.0);
     assert_eq!(ignored.health, f64::INFINITY);
     assert_eq!(ignored.assets, vec![ASSET]);
+    assert!(ignored.debt_assets.is_empty());
 }
 
 #[tokio::test]
