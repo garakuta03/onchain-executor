@@ -187,7 +187,10 @@ fn send_health(store: &Store, now: u64) -> Result<SendHealth> {
     // A phase 2 watcher has no send tables. Read-only clients cannot migrate it.
     let has_sends = db.table_exists(None, "sends")?;
     let ctx = if has_sends {
-        crate::send::context(db, now, alloy::primitives::Address::ZERO)?
+        {
+            let none = alloy::primitives::Address::ZERO;
+            crate::send::context(db, now, none, none)?
+        }
     } else {
         crate::send::Context::default()
     };

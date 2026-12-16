@@ -6,7 +6,13 @@ pub fn reset(db: &Connection) -> Result<()> {
     db.execute("INSERT OR REPLACE INTO send_reset(singleton,last_id) SELECT 1,coalesce(max(id),0) FROM sends",[])?;
     Ok(())
 }
-pub(crate) fn context(db: &Connection, now_ms: u64, borrower: Address) -> Result<Context> {
+/// `debt` only separates VAI, which is never sent, from real send decisions.
+pub(crate) fn context(
+    db: &Connection,
+    now_ms: u64,
+    borrower: Address,
+    debt: Address,
+) -> Result<Context> {
     let day = i64::try_from(now_ms)? / 86400000 * 86400000;
     let sql = "SELECT
         EXISTS(SELECT 1 FROM sends WHERE status IN ('Pending','Unknown')),
@@ -15,10 +21,16 @@ pub(crate) fn context(db: &Connection, now_ms: u64, borrower: Address) -> Result
             coalesce((SELECT max(id) FROM sends WHERE status='Success'),0))),
         (SELECT CASE WHEN count(*)=count(failed_gas_usd) THEN coalesce(sum(failed_gas_usd),0) END
             FROM sends WHERE status='Reverted' AND created_ms>=?1 AND created_ms<?2),
-        (SELECT max(created_ms) FROM sends WHERE borrower=?3 AND status!='Skipped' AND NOT (mode='live' AND status='Shadow'))";
+        (SELECT max(created_ms) FROM sends WHERE borrower=?3 AND status!='Skipped' AND NOT (mode='live' AND status='Shadow') AND (debt=?4)=?5)";
     Ok(db.query_row(
         sql,
-        params![day, day + 86_400_000, borrower.as_slice()],
+        params![
+            day,
+            day + 86_400_000,
+            borrower.as_slice(),
+            crate::trial::VAI.as_slice(),
+            debt == crate::trial::VAI
+        ],
         |r| {
             Ok(Context {
                 now_ms,
@@ -45,7 +57,8 @@ pub(super) fn record(
         gross_usd,gas_usd,gas_price,status,reason,estimated_gas)
         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14
         WHERE ?13 IS NULL OR NOT EXISTS(
-            SELECT 1 FROM sends WHERE borrower=?5 AND reason=?13 AND created_ms>?2-60000)";
+            SELECT 1 FROM sends WHERE borrower=?5 AND reason=?13 AND created_ms>?2-60000
+            AND (debt=?15)=?16)";
     let n = db.execute(
         sql,
         params![
@@ -62,7 +75,9 @@ pub(super) fn record(
             c.gas_price.to_string(),
             format!("{status:?}"),
             skip.map(Skip::as_str),
-            i64::try_from(c.gas_used)?
+            i64::try_from(c.gas_used)?,
+            crate::trial::VAI.as_slice(),
+            c.debt == crate::trial::VAI
         ],
     )?;
     Ok(if n == 0 { 0 } else { db.last_insert_rowid() })

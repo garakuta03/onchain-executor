@@ -426,7 +426,7 @@ async fn doctor(config: &Config, logger: &Logger, public: &[(&str, Rpc)]) -> Res
                 .await?
                 .check_not_owner(rpc)
                 .await?;
-            Ok("Venus and Aave reverted with NotOwner".into())
+            Ok("Venus, Aave and VAI reverted with NotOwner".into())
         }
         .await;
         ok &= report(logger, "state_override", name, result);

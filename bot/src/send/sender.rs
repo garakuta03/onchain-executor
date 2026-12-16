@@ -127,6 +127,7 @@ impl Chain {
         )
     }
     fn transaction(&self, c: &Candidate, nonce: u64) -> Result<(Address, TxLegacy)> {
+        ensure!(c.debt != crate::trial::VAI, "VAI is record only");
         let min = minimum(c)?;
         let (to, input) = match c.protocol {
             Protocol::Venus => (
@@ -353,7 +354,7 @@ impl Sender {
                 return Ok(Err(Skip::NotArmed));
             }
         }
-        let mut ctx = context(db, now, c.borrower)?;
+        let mut ctx = context(db, now, c.borrower, c.debt)?;
         ctx.head_block = head_block;
         if let Some((chain, nonce)) = prepared {
             let previous = db
@@ -422,6 +423,24 @@ impl Sender {
         );
     }
 
+    /// VAI has no deployed contract yet: gate and record it, never touch the chain.
+    fn record_only(&self, db: &Connection, c: &Candidate, head_block: u64) -> Result<Submitted> {
+        let now = now_ms();
+        let decision = if self.stop.try_exists()? {
+            Err(Skip::Stop)
+        } else {
+            let mut ctx = context(db, now, c.borrower, c.debt)?;
+            ctx.head_block = head_block;
+            gate(&self.limits, c, &ctx)
+        };
+        let id = record(db, c, now, SendMode::Shadow, decision.err())?;
+        self.log_decision(c, SendMode::Shadow, Some(id), decision.err(), None);
+        Ok(match decision {
+            Ok(()) => Submitted::Shadow,
+            Err(reason) => Submitted::Skipped(reason),
+        })
+    }
+
     pub async fn submit(&self, c: Candidate, head_block: u64) -> Result<Submitted> {
         self.submit_with_head(c, || head_block).await
     }
@@ -452,6 +471,9 @@ impl Sender {
             Err(_) => return unavailable(&c),
         };
         db.busy_timeout(Duration::from_millis(200))?;
+        if c.debt == crate::trial::VAI {
+            return self.record_only(&db, &c, head_block);
+        }
         // Never hold a SQLite writer lock across RPC. Repeat the gate in the
         // reservation transaction, including STOP, expiry and replacement price.
         let mut simulation = None;

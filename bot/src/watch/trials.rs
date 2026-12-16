@@ -6,7 +6,7 @@ use crate::{
     log::Logger,
     rpc::Rpc,
     store::{Store, TrialRecord},
-    trial::{At, TrialCache, best, pairs, trial},
+    trial::{At, TrialCache, VAI, best, pairs, trial},
 };
 use alloy::primitives::{Address, U256};
 use anyhow::Result;
@@ -30,6 +30,8 @@ const CAPACITY: usize = 32;
 const CONCURRENCY: usize = 2;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const DUST_REST_MS: u64 = 300_000;
+// VAI is only recorded: keep its share of the public RPC small.
+const VAI_REST_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Job {
@@ -254,8 +256,15 @@ impl Queue {
     }
 }
 
+#[derive(Default)]
+struct VaiQueue {
+    borrowers: HashSet<Key>,
+    queue: Queue,
+}
+
 pub(super) struct Trials {
     queue: Mutex<Queue>,
+    vai: Mutex<VaiQueue>,
     changed: Notify,
     pub active: Arc<AtomicU64>,
 }
@@ -264,6 +273,7 @@ impl Default for Trials {
     fn default() -> Self {
         Self {
             queue: Mutex::default(),
+            vai: Mutex::default(),
             changed: Notify::new(),
             active: Arc::default(),
         }
@@ -282,8 +292,43 @@ impl Trials {
         self.update(|queue| queue.judging = block);
     }
 
+    fn found_vai(&self, job: Job) {
+        let mut vai = self.vai.lock().unwrap();
+        // A known borrower already gets newer jobs from `submit`; do not replace them.
+        if vai.borrowers.insert(job.key) {
+            vai.queue.offer(job, now_ms());
+        }
+    }
+
+    /// Only when no main trial is waiting for a slot.
+    fn take_vai(&self) -> Option<Job> {
+        if self.update(|queue| !queue.pending.is_empty()) {
+            return None;
+        }
+        let mut vai = self.vai.lock().unwrap();
+        vai.queue.expire(now_ms());
+        vai.queue.dropped.clear();
+        vai.queue.take().map(|(job, ..)| job)
+    }
+
+    fn finish_vai(&self, job: Job, outcome: Outcome, now: u64) {
+        let mut vai = self.vai.lock().unwrap();
+        vai.queue.finish(job, outcome, now);
+        if let Some(policy) = vai.queue.policies.get_mut(&job.key) {
+            policy.until = policy.until.max(now + VAI_REST_MS);
+            policy.price_retry_at = policy.until;
+        }
+    }
+
     pub fn submit(&self, jobs: Vec<Job>) -> ((usize, usize, usize), Vec<Job>) {
         let now = now_ms();
+        {
+            let mut vai = self.vai.lock().unwrap();
+            let VaiQueue { borrowers, queue } = &mut *vai;
+            for job in jobs.iter().filter(|job| borrowers.contains(&job.key)) {
+                queue.offer(*job, now);
+            }
+        }
         let stats = self.update(|queue| {
             let mut offered = 0;
             for job in jobs {
@@ -300,6 +345,12 @@ impl Trials {
     }
 
     pub fn recovered(&self, key: Key) -> Option<Job> {
+        {
+            let mut vai = self.vai.lock().unwrap();
+            vai.borrowers.remove(&key);
+            vai.queue.pending.remove(&key);
+            vai.queue.policies.remove(&key);
+        }
         self.update(|queue| {
             let dropped = queue.pending.remove(&key);
             queue.policies.remove(&key);
@@ -357,6 +408,7 @@ struct Completed {
     records: Vec<TrialRecord>,
     elapsed: u64,
     exclusions: Option<DebtExclusions>,
+    has_vai: bool,
 }
 
 async fn execute(
@@ -369,6 +421,7 @@ async fn execute(
 ) -> Completed {
     let start = Instant::now();
     let started = now_ms();
+    let mut has_vai = false;
     let (outcome, records) = with_timeout(job, started, TIMEOUT, async {
         let address = [job.key.1];
         let account = load_accounts_until(
@@ -393,11 +446,14 @@ async fn execute(
         if is_dust(&account.position) {
             return (Outcome::Dust, Vec::new());
         }
+        has_vai = account.position.debts.iter().any(|asset| asset.0 == VAI);
         let fingerprint = fingerprint(&account.position);
         if let Some(cached) = cached.filter(|cached| same_position(cached, &fingerprint)) {
             return (Outcome::Static(cached), Vec::new());
         }
-        if let Some(record) = no_pair(job, started, &account.position) {
+        if !cache.vai
+            && let Some(record) = no_pair(job, started, &account.position)
+        {
             return (Outcome::Static(fingerprint), vec![record]);
         }
         let saved = exclusions.take();
@@ -406,7 +462,7 @@ async fn execute(
             fingerprint,
             job.position,
         ));
-        if exclusions.excludes_all(&account.position) {
+        if !cache.vai && exclusions.excludes_all(&account.position) {
             return (Outcome::NoSupportedDebt, Vec::new());
         }
         cache.excluded_debts.clone_from(&exclusions.debts);
@@ -421,7 +477,7 @@ async fn execute(
         )
         .await;
         exclusions.learn(&records);
-        let result = if exclusions.excludes_all(&account.position) {
+        let result = if !cache.vai && exclusions.excludes_all(&account.position) {
             Outcome::NoSupportedDebt
         } else {
             outcome(&records)
@@ -437,6 +493,7 @@ async fn execute(
         records,
         elapsed: elapsed_ms(start),
         exclusions,
+        has_vai,
     }
 }
 
@@ -526,6 +583,9 @@ pub(super) async fn run(
     let mut running = FuturesUnordered::new();
     let mut receipts = FuturesUnordered::new();
     let mut caches: Vec<_> = (0..CONCURRENCY).map(|_| TrialCache::default()).collect();
+    // VAI has one slot of its own and never touches the main slots or records.
+    let mut vai_running = FuturesUnordered::new();
+    let mut vai_cache = Some(TrialCache::vai());
     loop {
         while !caches.is_empty() {
             let (next, dropped) = trials.update(|queue| {
@@ -545,8 +605,33 @@ pub(super) async fn run(
                 caches.pop().unwrap(),
             ));
         }
+        if vai_cache.is_some()
+            && let Some(job) = trials.take_vai()
+        {
+            let cache = vai_cache.take().unwrap();
+            vai_running.push(execute(rpc, contracts, job, None, None, cache));
+        }
         tokio::select! {
-            Some(Completed {job, cache, outcome, records, elapsed, exclusions}) = running.next() => {
+            Some(Completed {job, cache, outcome, mut records, elapsed, ..}) = vai_running.next() => {
+                // Failures carry no debt; without this the matcher reads them as main trials.
+                records.iter_mut().for_each(|record| record.debt = VAI);
+                // Record only: a failure here must not disturb the main loop.
+                let head = || latest.borrow().as_ref().map_or(0, |(_, h)| h.number);
+                if let Err(err) = submit_best(sender, &records, head).await {
+                    log(logger, "vai_send", json!({"block": job.block}), Some(&err.to_string()));
+                }
+                if let Err(err) = store.insert_trial_batch(&records) {
+                    log(logger, "vai_trial", json!({"block": job.block}), Some(&err.to_string()));
+                }
+                trials.finish_vai(job, outcome, now_ms());
+                vai_cache = Some(cache);
+                log(logger, "vai_trial_job", json!({"state_block": job.block,
+                    "borrower": job.key.1, "elapsed_ms": elapsed, "records": records.len()}), None);
+            }
+            Some(Completed {job, cache, outcome, records, elapsed, exclusions, has_vai}) = running.next() => {
+                if has_vai {
+                    trials.found_vai(job);
+                }
                 let head = || latest.borrow().as_ref().map_or(0, |(_, h)| h.number);
                 match submit_best(sender, &records, head).await {
                     Ok(Some((sender, id))) => receipts.push(sender.settle(id)),
@@ -599,6 +684,30 @@ mod tests {
             price: 0,
             position: 0,
         }
+    }
+
+    #[test]
+    fn vai_jobs_wait_in_their_own_queue_and_rest_after_each_trial() {
+        let trials = Trials::default();
+        let now = now_ms();
+        let job = Job {
+            received: now,
+            ..job(1, 1, 800.0)
+        };
+        // Unknown borrowers are not copied to the VAI queue.
+        trials.submit(vec![job]);
+        assert!(trials.take_vai().is_none());
+        trials.found_vai(job);
+        // The main queue has a job waiting, so VAI holds back.
+        assert!(trials.take_vai().is_none());
+        trials.update(|queue| queue.take()).unwrap();
+        assert_eq!(trials.take_vai().unwrap().key, job.key);
+        trials.finish_vai(job, Outcome::Profitable, now);
+        // Even a price move cannot bypass the rest.
+        trials.submit(vec![Job { price: 9, ..job }]);
+        trials.update(|queue| queue.pending.clear());
+        assert!(trials.take_vai().is_none());
+        assert_eq!(trials.update(|queue| queue.pending.len()), 0);
     }
 
     #[test]

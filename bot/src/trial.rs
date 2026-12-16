@@ -1,8 +1,8 @@
 use crate::{
     abi::{
         AAVE_POOL, AaveAddressesProvider, AaveDataProvider, AaveOracle, AavePool, AaveV3Liquidator,
-        COMPTROLLER, Contracts, DUMMY_OWNER, SIM_ADDRESS, TokenMetadata, VBNB, VenusLiquidator,
-        WBNB,
+        COMPTROLLER, Contracts, DUMMY_OWNER, SIM_ADDRESS, TokenMetadata, VBNB, VaiLiquidator,
+        VenusLiquidator, WBNB,
     },
     borrowers::{
         Account, Position, load_accounts,
@@ -25,7 +25,7 @@ use std::{
 };
 
 const QUOTER: Address = address!("0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997");
-const USDT: Address = address!("0x55d398326f99059ff775485246999027b3197955");
+pub(crate) const USDT: Address = address!("0x55d398326f99059ff775485246999027b3197955");
 pub(crate) const VAI: Address = address!("0x4BD17003473389A42DAF6a0a729f6Fdb328BbBd7");
 const FEES: [u32; 4] = [100, 500, 2500, 10000];
 const WAD: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
@@ -112,6 +112,21 @@ pub fn pairs(position: &Position) -> Vec<(Address, Address)> {
         .collect()
 }
 
+/// VAI pairs are tried by a separate record-only job, so they can never delay
+/// or displace the trials that may be sent.
+pub fn vai_pairs(position: &Position) -> Vec<(Address, Address)> {
+    if !position.debts.iter().any(|asset| asset.0 == VAI) {
+        return Vec::new();
+    }
+    let mut collateral = position.collaterals.clone();
+    collateral.sort_by(|a, b| b.2.total_cmp(&a.2));
+    collateral
+        .into_iter()
+        .take(2)
+        .map(|asset| (VAI, asset.0))
+        .collect()
+}
+
 pub fn candidate_paths(collateral: Address, debt: Address) -> Vec<Bytes> {
     if collateral == debt {
         return Vec::new();
@@ -185,6 +200,8 @@ pub struct TrialCache {
     decimals: HashMap<Address, u8>,
     paths: HashMap<(Address, Address, usize), Bytes>,
     pub(crate) excluded_debts: HashSet<Address>,
+    /// Try only the VAI pairs. A cache never switches between the two.
+    pub(crate) vai: bool,
 }
 
 pub struct FixedInputs {
@@ -297,6 +314,8 @@ impl State<'_> {
         match protocol {
             Protocol::Aave => Ok(asset),
             Protocol::Venus if asset == VBNB => Ok(WBNB),
+            // VAI is not flash loanable: VaiLiquidator borrows USDT and buys it.
+            Protocol::Venus if asset == VAI => Ok(USDT),
             Protocol::Venus => self.read(asset, MarketToken::underlyingCall {}).await,
         }
     }
@@ -569,6 +588,17 @@ impl Attempt<'_> {
     ) -> Result<()> {
         rec.path = path.clone();
         let (data, code) = match rec.protocol {
+            Protocol::Venus if rec.debt == VAI => (
+                VaiLiquidator::liquidateCall {
+                    borrower: rec.borrower,
+                    vaiAmount: rec.repay,
+                    vCollateral: rec.collateral,
+                    minProfit: U256::ZERO,
+                    path,
+                }
+                .abi_encode(),
+                &self.contracts.vai_code,
+            ),
             Protocol::Venus => (
                 VenusLiquidator::liquidateCall {
                     vDebt: rec.debt,
@@ -729,7 +759,7 @@ impl Attempt<'_> {
             match protocol {
                 Protocol::Venus => {
                     calls.push(subcall(COMPTROLLER, closeFactorMantissaCall {}));
-                    calls.extend(markets.iter().map(|&debt| {
+                    calls.extend(markets.iter().filter(|&&debt| debt != VAI).map(|&debt| {
                         subcall(debt, MarketToken::borrowBalanceStoredCall { borrower })
                     }));
                 }
@@ -785,7 +815,13 @@ impl Attempt<'_> {
                 Protocol::Venus => {
                     snapshot.venus_factor =
                         decode_subcall::<closeFactorMantissaCall>(replies.next().unwrap())?;
-                    for &market in markets {
+                    // VAI has no borrowBalanceStored: the account read already holds it.
+                    if markets.contains(&VAI) {
+                        snapshot
+                            .balances
+                            .insert(VAI, holding(&self.account.position.debts, VAI)?.1);
+                    }
+                    for &market in markets.iter().filter(|&&market| market != VAI) {
                         if let Ok(balance) = decode_subcall::<MarketToken::borrowBalanceStoredCall>(
                             replies.next().unwrap(),
                         ) {
@@ -854,7 +890,11 @@ impl Attempt<'_> {
     }
 
     async fn auto(&self, cache: &mut TrialCache) -> Result<Vec<(TrialRecord, Result<()>)>> {
-        let mut pairs = pairs(&self.account.position);
+        let mut pairs = if cache.vai {
+            vai_pairs(&self.account.position)
+        } else {
+            pairs(&self.account.position)
+        };
         pairs.retain(|(debt, _)| !cache.excluded_debts.contains(debt));
         if pairs.is_empty() {
             return Ok(Vec::new());
@@ -1053,6 +1093,13 @@ impl Attempt<'_> {
 }
 
 impl TrialCache {
+    pub(crate) fn vai() -> Self {
+        Self {
+            vai: true,
+            ..Self::default()
+        }
+    }
+
     fn unit(&self, asset: Address) -> Result<U256> {
         let decimals = *self
             .decimals

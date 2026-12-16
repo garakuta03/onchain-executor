@@ -23,6 +23,10 @@ sol! {
         function liquidate(address vDebt, address borrower, uint256 repayAmount,
                            address vCollateral, uint256 minProfit, bytes path) external returns (uint256 profit);
     }
+    interface VaiLiquidator {
+        function liquidate(address borrower, uint256 vaiAmount, address vCollateral,
+                           uint256 minProfit, bytes path) external returns (uint256 profit);
+    }
     interface AaveV3Liquidator {
         function liquidate(address collateralAsset, address debtAsset, address borrower,
                            uint256 repayAmount, uint256 minProfit, bytes path) external returns (uint256 profit);
@@ -34,6 +38,7 @@ sol! {
 pub struct Contracts {
     pub venus_code: Bytes,
     pub aave_code: Bytes,
+    pub vai_code: Bytes,
 }
 
 impl Contracts {
@@ -68,9 +73,28 @@ impl Contracts {
         )
         .await
         .context("Aave runtime code")?;
+        let vai_args = (
+            DUMMY_OWNER,
+            DUMMY_RECEIVER,
+            AAVE_POOL,
+            SWAP_ROUTER,
+            COMPTROLLER,
+            VBNB,
+            WBNB,
+            crate::trial::USDT,
+            crate::trial::VAI,
+        );
+        let vai_code = runtime_code(
+            rpc,
+            &out.join("VaiLiquidator.sol/VaiLiquidator.json"),
+            vai_args.abi_encode().into(),
+        )
+        .await
+        .context("VAI runtime code")?;
         Ok(Self {
             venus_code,
             aave_code,
+            vai_code,
         })
     }
 
@@ -91,9 +115,17 @@ impl Contracts {
             minProfit: U256::ZERO,
             path: Bytes::new(),
         };
+        let vai = VaiLiquidator::liquidateCall {
+            borrower: Address::ZERO,
+            vaiAmount: U256::ZERO,
+            vCollateral: Address::ZERO,
+            minProfit: U256::ZERO,
+            path: Bytes::new(),
+        };
         for (name, code, data) in [
             ("Venus", &self.venus_code, venus.abi_encode()),
             ("Aave", &self.aave_code, aave.abi_encode()),
+            ("VAI", &self.vai_code, vai.abi_encode()),
         ] {
             let result = rpc
                 .call(
