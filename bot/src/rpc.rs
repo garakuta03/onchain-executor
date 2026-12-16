@@ -407,6 +407,11 @@ impl Rpc {
         request: &Value,
     ) -> Result<Value, HttpFailure> {
         #[cfg(test)]
+        assert_ne!(
+            method, "eth_sendRawTransaction",
+            "broadcast through read RPC"
+        );
+        #[cfg(test)]
         if let Some(response) = &self.test_response {
             return decode_response(200, response(request.clone()).await, &self.urls, method);
         }

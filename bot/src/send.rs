@@ -1,3 +1,6 @@
+mod arm;
+pub(crate) use arm::{active, expiry};
+pub use arm::{arm, disarm};
 mod gate;
 mod records;
 mod sender;
@@ -10,13 +13,15 @@ pub use gate::*;
 pub(crate) use records::context;
 use records::{record, release, reset, stuck};
 use rusqlite::params;
-pub use sender::{Sender, Submitted};
+pub(crate) use sender::LiveConfig;
+pub use sender::{Sender, Submitted, rebaseline, release_live};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendMode {
     Off,
     Shadow,
     Fork,
+    Live,
 }
 impl SendMode {
     pub fn as_str(self) -> &'static str {
@@ -24,6 +29,7 @@ impl SendMode {
             Self::Off => "off",
             Self::Shadow => "shadow",
             Self::Fork => "fork",
+            Self::Live => "live",
         }
     }
 }
@@ -54,6 +60,13 @@ pub struct Candidate {
 }
 
 impl Store {
+    pub fn is_live_send(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .connection()
+            .query_row("SELECT mode='live' FROM sends WHERE id=?", [id], |r| {
+                r.get(0)
+            })?)
+    }
     pub fn reset_failures(&self) -> Result<()> {
         reset(self.connection())
     }

@@ -1,3 +1,5 @@
+mod history;
+mod initial;
 mod trials;
 
 use crate::{
@@ -7,6 +9,7 @@ use crate::{
     judge::{self, Tier, WatchEntry, WatchList},
     log::{Logger, utc_day},
     matcher,
+    notify::{Kind, Notifier},
     rpc::{Head, Rpc, subscribe_observed},
     store::{NearRow, Protocol, Store},
 };
@@ -231,7 +234,6 @@ async fn receive_heads(
 #[derive(Default)]
 struct Schedule {
     watch: WatchList,
-    debt: HashMap<Key, f64>,
     by_asset: HashMap<Key, HashSet<Key>>,
     near: BTreeSet<(u64, Key)>,
     urgent: BTreeSet<(u64, Key)>,
@@ -242,6 +244,7 @@ struct Schedule {
     dirty: HashMap<Key, (u64, u64)>,
     far: BTreeSet<(u64, Key)>,
     far_at: HashMap<Key, u64>,
+    /// Latest health, USD debt and check time for the near tier only.
     readings: HashMap<Key, (f64, f64, u64)>,
     /// Time and number of the last judged block.
     judged: Option<(u64, u64)>,
@@ -301,7 +304,6 @@ impl Schedule {
                 self.urgent.remove(&(queued, key));
             }
         }
-        self.observe(key, &screen, at);
         let entry = self.watch.entry(key).or_insert(WatchEntry {
             tier: Tier::Ignored,
             last_checked_ms: 0,
@@ -339,15 +341,15 @@ impl Schedule {
         }
         match entry.tier {
             Tier::Near => {
-                self.debt.insert(key, screen.debt_usd);
+                self.readings
+                    .insert(key, (screen.health, screen.debt_usd, at));
                 self.near.insert((at, key));
             }
-            Tier::Far => {
-                self.debt.remove(&key);
-                self.schedule_far(key, at + 300_000 + judge::far_jitter(key.1));
-            }
-            Tier::Ignored => {
-                self.debt.remove(&key);
+            Tier::Far | Tier::Ignored => {
+                self.readings.remove(&key);
+                if entry.tier == Tier::Far {
+                    self.schedule_far(key, at + 300_000 + judge::far_jitter(key.1));
+                }
             }
         }
     }
@@ -385,11 +387,10 @@ impl Schedule {
     }
 
     fn near_rows(&self) -> Vec<NearRow> {
-        self.watch
+        self.readings
             .iter()
-            .filter(|(_, entry)| entry.tier == Tier::Near)
-            .filter_map(|(&key, entry)| {
-                let &(health, debt_usd, checked_ms) = self.readings.get(&key)?;
+            .filter_map(|(&key, &(health, debt_usd, checked_ms))| {
+                let entry = self.watch.get(&key)?;
                 (judge::tier(health, debt_usd) == Tier::Near && health.is_finite()).then(|| {
                     NearRow {
                         protocol: key.0,
@@ -429,23 +430,25 @@ fn record_watch_tier(store: &Store, key: Key, block: u64, tier: Tier) -> Result<
     store.record_watch_reason(key.0, key.1, block, reason)
 }
 
-async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) -> Result<()> {
+async fn sweep(
+    runtime: &Runtime,
+    db: &Path,
+    latest: watch::Receiver<Latest>,
+    hints: initial::Hints,
+    started: Instant,
+) -> Result<()> {
     let db = db.to_owned();
     let mut initial = tokio::task::spawn_blocking(move || {
-        let store = Store::open_readonly(db)?;
-        let venus = store.borrowers(Protocol::Venus)?;
-        let mut aave = store.borrowers(Protocol::Aave)?.into_iter();
-        let mut initial = Vec::with_capacity(venus.len() + aave.len());
-        for address in venus {
-            initial.push((Protocol::Venus, address));
-            if let Some(address) = aave.next() {
-                initial.push((Protocol::Aave, address));
-            }
-        }
-        initial.extend(aave.map(|address| (Protocol::Aave, address)));
-        Ok::<_, anyhow::Error>(initial.into_iter())
+        initial::Initial::load(&Store::open_readonly(db)?, hints)
     })
     .await??;
+    let prioritised = initial.prioritised();
+    log(
+        &runtime.logger,
+        "initial_screen",
+        json!({"total": initial.keys.len(), "prioritised": prioritised}),
+        None,
+    );
     let Runtime {
         background,
         store,
@@ -466,9 +469,10 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
             continue;
         };
         let at = now_ms();
-        let keys = schedule.borrow().background_batch(at, &mut initial);
+        let keys = initial.batch(&schedule.borrow(), at);
         if keys.is_empty() {
-            if initial.len() == 0 && !runtime.warmed.get() {
+            initial.update_progress(runtime, &schedule.borrow(), prioritised, started);
+            if initial.keys.len() == 0 && !runtime.warmed.get() {
                 runtime.warmup_gap(block, at)?;
             }
             continue;
@@ -516,6 +520,7 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
                 }
             }
         }
+        initial.update_progress(runtime, &state, prioritised, started);
         if failures > 0 {
             store.record_gap(at, now_ms().max(at), block, block, "sweep_degraded")?;
         }
@@ -525,7 +530,7 @@ async fn sweep(runtime: &Runtime, db: &Path, latest: watch::Receiver<Latest>) ->
             json!({"block": block, "selected": selected, "failed": failures}),
             (failures > 0).then_some("borrower screen failed"),
         );
-        if initial.len() == 0 && !runtime.warmed.get() {
+        if initial.keys.len() == 0 && !runtime.warmed.get() {
             runtime.warmup_gap(block, now_ms())?;
         }
     }
@@ -687,6 +692,7 @@ fn venus_reading(liquidity: U256, shortfall: U256, debt_usd: f64, assets: Vec<Ad
 
 #[derive(Default)]
 struct PriceWatch {
+    observed: Option<history::Batch>,
     markets: [Vec<Address>; 2],
     baselines: [HashMap<Address, U256>; 2],
     pending: HashSet<Key>,
@@ -1077,7 +1083,12 @@ impl Runtime {
                 Ok((key, price))
             })
             .collect::<Result<_>>()?;
-        let moved = prices.observe(readings);
+        let moved = prices.observe(readings.iter().copied());
+        prices.observed = Some(history::Batch {
+            block,
+            observed_ms: now_ms(),
+            readings,
+        });
         Ok((moved, selected, failures))
     }
 
@@ -1149,7 +1160,7 @@ impl Runtime {
                 else {
                     continue;
                 };
-                let Some(&debt) = state.debt.get(&key) else {
+                let Some(&(_, debt, _)) = state.readings.get(&key) else {
                     continue;
                 };
                 (debt, entry.assets.clone(), state.dirty.contains_key(&key))
@@ -1172,7 +1183,10 @@ impl Runtime {
                     continue;
                 }
             };
-            self.schedule.borrow_mut().observe(key, &screen, at);
+            // Clean Aave readings are stored by record below.
+            if dirty || key.0 == Protocol::Venus {
+                self.schedule.borrow_mut().observe(key, &screen, at);
+            }
             if let Some(job) = self.candidate(key, &screen, head)? {
                 candidates.push(job);
             }
@@ -1210,7 +1224,11 @@ impl Runtime {
     }
 }
 
-async fn process(runtime: &Runtime, mut latest: watch::Receiver<Latest>) -> Result<()> {
+async fn process(
+    runtime: &Runtime,
+    mut latest: watch::Receiver<Latest>,
+    history: tokio::sync::mpsc::Sender<history::Batch>,
+) -> Result<()> {
     let mut prices = PriceWatch::default();
     loop {
         latest.changed().await?;
@@ -1236,6 +1254,17 @@ async fn process(runtime: &Runtime, mut latest: watch::Receiver<Latest>) -> Resu
         let trial_candidates = jobs.len();
         let ((trial_offered, trial_pending, trial_running), dropped) = runtime.trials.submit(jobs);
         trials::record_drop(&runtime.store, dropped)?;
+        if let Some(batch) = prices.observed.take() {
+            // History is best effort: never make the judge loop wait for it.
+            if history.try_send(batch).is_err() {
+                log(
+                    &runtime.logger,
+                    "price_history",
+                    json!({}),
+                    Some("batch dropped"),
+                );
+            }
+        }
         let newer_received = latest
             .borrow()
             .as_ref()
@@ -1323,9 +1352,90 @@ async fn telemetry(runtime: &Runtime, probes: &[(&str, Rpc)]) -> Result<()> {
             &runtime.logger,
             "ntp",
             json!({"offset": offset}),
-            offset.is_none().then_some("NTP offset unavailable"),
+            offset
+                .is_none()
+                .then_some("NTP offset unavailable; check synchronization on the host"),
         );
         runtime.flush_usage(probes)?;
+    }
+}
+
+// 09:00 JST is midnight UTC, also the send loss accounting boundary.
+const DAY_MS: u64 = 86_400_000;
+
+fn summary(db: &Path, day: u64) -> rusqlite::Result<String> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.query_row(
+        "SELECT count(*) FILTER (WHERE status='Success'),
+                count(*) FILTER (WHERE status='Reverted'),
+                count(*) FILTER (WHERE status IN ('Pending','Unknown')),
+                count(*) FILTER (WHERE status='Shadow'),
+                coalesce(sum(failed_gas_usd),0)
+         FROM sends WHERE created_ms>=? AND created_ms<?",
+        [(day * DAY_MS) as i64, ((day + 1) * DAY_MS) as i64],
+        |row| {
+            Ok(format!(
+                "{} UTC success={} failed={} unresolved={} shadow={} failed gas USD={:.2}",
+                utc_day(day),
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, f64>(4)?
+            ))
+        },
+    )
+}
+
+fn summary_due(last_day: &mut u64, now: u64) -> Option<u64> {
+    let day = now / DAY_MS;
+    if day <= *last_day {
+        return None;
+    }
+    *last_day = day;
+    Some(day - 1)
+}
+
+fn check_silence(notifier: &Notifier, now: u64, received: u64) {
+    let silence = now.saturating_sub(received);
+    if silence > 120_000 {
+        notifier.notify(Kind::Silence, &format!("No blocks for {}s", silence / 1000));
+    }
+}
+
+async fn monitor(notifier: &Notifier, latest: watch::Receiver<Latest>, db: &Path, stop: &Path) {
+    if !notifier.enabled() {
+        return std::future::pending().await;
+    }
+    notifier.notify(Kind::Startup, "Bot started");
+    let started = now_ms();
+    let mut day = started / DAY_MS;
+    let mut tick = time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut stopped = false;
+    loop {
+        tick.tick().await;
+        let now = now_ms();
+        let received = latest
+            .borrow()
+            .as_ref()
+            .map_or(started, |(_, head)| head.received_ms);
+        check_silence(notifier, now, received);
+        if let Some(previous) = summary_due(&mut day, now) {
+            let path = db.to_owned();
+            if let Ok(Ok(text)) =
+                tokio::task::spawn_blocking(move || summary(&path, previous)).await
+            {
+                notifier.notify(Kind::Summary, &text);
+            }
+        }
+        if let Ok(present) = tokio::fs::try_exists(stop).await {
+            if present && !stopped {
+                notifier.notify(Kind::Stop, "STOP file present");
+            }
+            stopped = present;
+        }
     }
 }
 
@@ -1341,9 +1451,11 @@ fn termination_signal() -> std::io::Result<tokio::signal::unix::Signal> {
 /// Optional feed of observed block numbers for the liquidation matcher. Consumers
 /// should fill gaps by number, including when a broadcast receiver reports lag.
 pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>) -> Result<()> {
+    crate::send::disarm(&cfg.state_dir)?;
     let logger = Logger::background(&cfg.log_dir, cfg.archive_rpc_url.iter().cloned().collect())?;
     let db = cfg.state_dir.join("bot.sqlite");
     let runtime = Runtime::new(&db, logger, cfg.archive_rpc_url.clone())?;
+    let run_id = history::start(&runtime.store, cfg.send)?;
     for protocol in PROTOCOLS {
         runtime
             .store
@@ -1357,19 +1469,38 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let contracts = Contracts::load(&runtime.rpc, &cfg.out_dir).await?;
     #[cfg(unix)]
     let mut terminate = termination_signal()?;
-    let sender = match cfg.send.0 {
+    let notifier = Notifier::start(cfg.webhook);
+    let stop_file = cfg.state_dir.join("STOP");
+    let mut sender = match cfg.send.0 {
         crate::send::SendMode::Off => None,
-        crate::send::SendMode::Shadow => Some(crate::send::Sender::shadow(
-            &db,
-            &cfg.state_dir.join("STOP"),
-            cfg.send.1,
-        )?),
+        crate::send::SendMode::Live => Some(
+            crate::send::Sender::live(
+                cfg.live.context("live requires explicit SEND_MODE=live")?,
+                &db,
+                &stop_file,
+                cfg.send.1,
+                notifier.clone(),
+            )
+            .await?,
+        ),
+        crate::send::SendMode::Shadow => Some(
+            crate::send::Sender::shadow(&db, &stop_file, cfg.send.1)?
+                .with_notifier(notifier.clone()),
+        ),
         crate::send::SendMode::Fork => anyhow::bail!("fork is test-only"),
     };
+    if let Some(sender) = &mut sender {
+        sender.logger = runtime.logger.clone();
+    }
     runtime.store.connection().execute(
         "INSERT OR REPLACE INTO send_runtime VALUES(1,?)",
         [cfg.send.0.as_str()],
     )?;
+    tokio::spawn(crate::backup::daily(
+        cfg.state_dir.clone(),
+        runtime.logger.clone(),
+        notifier.clone(),
+    ));
     let (send, latest) = watch::channel(None);
     let (stop_matcher, matcher_stop) = watch::channel(false);
     let mut ingestion = tokio::task::spawn_blocking({
@@ -1423,16 +1554,27 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         }
     });
     let final_head = latest.clone();
+    let (history_tx, history_rx) = tokio::sync::mpsc::channel(32);
+    let db_history = db.clone();
+    let history_logger = runtime.logger.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        history::write(&db_history, history_rx, &history_logger);
+    });
     log(&runtime.logger, "start", json!({}), None);
+    // Capture both hints before receive_heads closes opportunities or publish_near
+    // replaces the prior run’s accounts. Only the full borrower scan runs concurrently.
+    let started = Instant::now();
+    let hints = initial::Hints::capture(&runtime.store);
     let outcome = tokio::select! {
+        _ = monitor(&notifier, final_head.clone(), &db, &stop_file) => Ok(()),
         result = async { tokio::try_join!(
             receive_heads(&runtime, send, blocks),
-            process(&runtime, latest.clone()),
+            process(&runtime, latest.clone(), history_tx),
             persist_usage(&runtime, &probes),
             crate::nodereal::poll(&runtime.store, &runtime.logger, cfg.nodereal_account_api_key.as_deref()),
             follow(&runtime, Protocol::Venus, latest.clone()),
             follow(&runtime, Protocol::Aave, latest.clone()),
-            sweep(&runtime, &db, latest),
+            sweep(&runtime, &db, latest, hints, started),
             telemetry(&runtime, &probes),
         ) } => result.map(|_| ()),
         result = &mut trial_worker => result.map_err(Into::into).and_then(|result| result),
@@ -1454,6 +1596,7 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         } => result.map_err(Into::into),
     };
     let _ = stop_matcher.send(true);
+    writer.await?;
     if !runtime.warmed.get()
         && let Some((_, head)) = final_head.borrow().as_ref()
     {
@@ -1466,13 +1609,69 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
         json!({}),
         outcome.as_ref().err().map(ToString::to_string).as_deref(),
     );
-    outcome
+    outcome?;
+    history::stop(&runtime.store, run_id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy::primitives::B256;
+
+    #[tokio::test]
+    async fn startup_revokes_old_arm_before_backfill_checks() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("startup-arm-{}", std::process::id()));
+        crate::send::arm(&dir, 1)?;
+        let cfg = Config {
+            state_dir: dir.clone(),
+            log_dir: dir.join("logs"),
+            out_dir: dir.join("out"),
+            send: (crate::send::SendMode::Live, crate::send::Limits::default()),
+            live: None,
+            webhook: None,
+            archive_rpc_url: None,
+            nodereal_account_api_key: None,
+        };
+        assert!(run(cfg).await.is_err());
+        assert!(!dir.join("ARMED").try_exists()?);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn watchdog_and_jst_summary_boundaries() {
+        let (notifier, mut alerts) = Notifier::capture();
+        check_silence(&notifier, 121_000, 1000);
+        assert!(alerts.try_recv().is_err());
+        check_silence(&notifier, 121_001, 1000);
+        assert_eq!(alerts.try_recv().unwrap().0, Kind::Silence);
+        let mut day = 1;
+        assert_eq!(summary_due(&mut day, 2 * DAY_MS - 1), None);
+        assert_eq!(summary_due(&mut day, 2 * DAY_MS), Some(1));
+        assert_eq!(summary_due(&mut day, 2 * DAY_MS + 1), None);
+        assert_eq!(summary_due(&mut day, 3 * DAY_MS + 1), Some(2));
+    }
+
+    #[test]
+    fn summary_counts_only_the_completed_day() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("notify-summary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("test.sqlite");
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(
+            "CREATE TABLE sends(created_ms INTEGER, status TEXT, failed_gas_usd REAL);
+            INSERT INTO sends VALUES (86399999,'Success',NULL),(86400000,'Success',NULL),
+            (86400001,'Reverted',1.25),(86400002,'Unknown',NULL),(86400003,'Shadow',NULL),
+            (172800000,'Reverted',3.5);",
+        )?;
+        assert_eq!(
+            summary(&path, 1)?,
+            "1970-01-02 UTC success=1 failed=1 unresolved=1 shadow=1 failed gas USD=1.25"
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1696,7 +1895,7 @@ mod tests {
         let reading = venus_reading(usd * U256::from(40), U256::ZERO, 500.0, vec![asset]);
         assert!((reading.health - 1.08).abs() < 1e-9);
         schedule.record(borrower, 100, 10, reading);
-        assert_eq!(schedule.debt[&borrower], 500.0);
+        assert_eq!(schedule.readings[&borrower].1, 500.0);
 
         let no_debt = venus_reading(U256::ZERO, U256::ZERO, 0.0, vec![asset]);
         schedule.record(borrower, 200, 11, no_debt);
@@ -1830,7 +2029,7 @@ mod tests {
         schedule.rotate(first, 2);
         schedule.rotate(far, 2);
         assert_eq!(schedule.hot(2), vec![second, first]);
-        assert!(!schedule.debt.contains_key(&far));
+        assert!(!schedule.readings.contains_key(&far));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Read-only summaries over the watcher and matcher records.
 
+pub mod export;
 mod near;
 mod overview;
 pub use near::{NearList, Outlook, near, outlook};
@@ -171,6 +172,10 @@ fn gap_coverage(
 
 #[derive(Serialize)]
 pub struct SendHealth {
+    pub armed: bool,
+    pub armed_until_ms: Option<u64>,
+    pub balance_warning: bool,
+    pub disabled: bool,
     pub mode: String,
     pub stop_file: bool,
     pub consecutive_failures: u32,
@@ -186,7 +191,7 @@ fn send_health(store: &Store, now: u64) -> Result<SendHealth> {
     } else {
         crate::send::Context::default()
     };
-    let mode = if has_sends {
+    let mode: String = if has_sends {
         db.query_row(
             "SELECT coalesce((SELECT mode FROM send_runtime),'off')",
             [],
@@ -201,7 +206,25 @@ fn send_health(store: &Store, now: u64) -> Result<SendHealth> {
         .map(|s| std::path::Path::new(s).with_file_name("STOP").try_exists())
         .transpose()?
         .unwrap_or(false);
+    let live = mode == "live";
+    let armed_until_ms = db
+        .path()
+        .filter(|s| live && !s.is_empty())
+        .and_then(|s| crate::send::expiry(&std::path::Path::new(s).with_file_name("ARMED")));
+    let (balance_warning, disabled) = if live && db.table_exists(None, "send_live")? {
+        db.query_row(
+            "SELECT balance_warning,disabled FROM send_live WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+    } else {
+        (false, false)
+    };
     Ok(SendHealth {
+        armed: crate::send::active(armed_until_ms, now),
+        armed_until_ms,
+        balance_warning,
+        disabled,
         mode,
         stop_file,
         consecutive_failures: ctx.consecutive_failures,

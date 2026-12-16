@@ -1,0 +1,5 @@
+**
+!bot/Cargo.toml
+!bot/Cargo.lock
+!bot/src/**/*.rs
+!bot/src/dashboard.html

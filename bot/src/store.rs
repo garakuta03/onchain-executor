@@ -785,6 +785,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn block_row(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT coalesce(max(rowid), 0) FROM block_timings",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn last_block_timing(&self) -> Result<Option<(u64, u64)>> {
         let row = self
             .conn
@@ -943,6 +951,20 @@ fn read_actual(row: &Row<'_>) -> Result<ActualLiquidation> {
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY, started_ms BIGINT NOT NULL, stopped_ms BIGINT,
+    git_sha TEXT NOT NULL, send_mode TEXT NOT NULL, config_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS price_history (
+    id INTEGER PRIMARY KEY, protocol TEXT NOT NULL, asset BLOB NOT NULL,
+    block BIGINT NOT NULL, observed_ms BIGINT NOT NULL, price TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS price_history_latest ON price_history(protocol,asset,id);
+
+CREATE TABLE IF NOT EXISTS send_baseline(
+ signer BLOB PRIMARY KEY, last_id INTEGER NOT NULL, nonce INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS send_live(singleton INTEGER PRIMARY KEY CHECK(singleton=1),balance_warning INTEGER NOT NULL,disabled INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS send_runtime(singleton INTEGER PRIMARY KEY CHECK(singleton=1),mode TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (
  id INTEGER PRIMARY KEY, mode TEXT NOT NULL, created_ms INTEGER NOT NULL, block INTEGER NOT NULL,

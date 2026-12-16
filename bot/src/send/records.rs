@@ -1,4 +1,5 @@
 use super::*;
+use crate::log::Logger;
 use rusqlite::Connection;
 
 pub fn reset(db: &Connection) -> Result<()> {
@@ -14,7 +15,7 @@ pub(crate) fn context(db: &Connection, now_ms: u64, borrower: Address) -> Result
             coalesce((SELECT max(id) FROM sends WHERE status='Success'),0))),
         (SELECT CASE WHEN count(*)=count(failed_gas_usd) THEN coalesce(sum(failed_gas_usd),0) END
             FROM sends WHERE status='Reverted' AND created_ms>=?1 AND created_ms<?2),
-        (SELECT max(created_ms) FROM sends WHERE borrower=?3 AND status!='Skipped')";
+        (SELECT max(created_ms) FROM sends WHERE borrower=?3 AND status!='Skipped' AND NOT (mode='live' AND status='Shadow'))";
     Ok(db.query_row(
         sql,
         params![day, day + 86_400_000, borrower.as_slice()],
@@ -38,11 +39,7 @@ pub(super) fn record(
     mode: SendMode,
     skip: Option<Skip>,
 ) -> Result<i64> {
-    let status = match (skip, mode) {
-        (Some(_), _) => Status::Skipped,
-        (_, SendMode::Shadow) => Status::Shadow,
-        _ => Status::Pending,
-    };
+    let status = decision_status(mode, skip);
     let sql = "INSERT INTO sends(
         mode,created_ms,block,protocol,borrower,debt,collateral,repay,
         gross_usd,gas_usd,gas_price,status,reason,estimated_gas)
@@ -86,10 +83,77 @@ pub fn stuck(db: &Connection) -> Result<Option<(i64, Address, u64)>> {
 pub fn release(db: &Connection, id: i64) -> Result<()> {
     anyhow::ensure!(
         db.execute(
-            "UPDATE sends SET status='Released' WHERE id=? AND status IN ('Pending','Unknown')",
+            "UPDATE sends SET status='Released' WHERE id=? AND mode='fork' AND status IN ('Pending','Unknown')",
             [id]
         )? == 1,
         "no matching unresolved send"
     );
+    if let Some(path) = db.path().filter(|p| !p.is_empty()) {
+        let logger = Logger::new(&std::path::Path::new(path).with_file_name("logs"), vec![]);
+        outcome(db, &logger, id, Status::Released);
+    }
+    Ok(())
+}
+
+pub(super) fn decision_status(mode: SendMode, skip: Option<Skip>) -> Status {
+    match (skip, mode) {
+        (Some(Skip::NotArmed | Skip::Disabled), SendMode::Live) => Status::Shadow,
+        (Some(_), _) => Status::Skipped,
+        (_, SendMode::Shadow) => Status::Shadow,
+        _ => Status::Pending,
+    }
+}
+
+pub(super) fn short(borrower: Address) -> String {
+    let addr = format!("{borrower:#x}");
+    format!("{}…{}", &addr[..6], &addr[38..])
+}
+
+pub(super) fn outcome(db: &Connection, logger: &Logger, id: i64, status: Status) {
+    use alloy::primitives::B256;
+    use serde_json::json;
+
+    let input = db.query_row(
+        "SELECT mode,block,protocol,borrower,nonce,tx_hash,gas_used,gross_usd,gas_usd,failed_gas_usd,reason
+         FROM sends WHERE id=?",
+        [id],
+        |r| {
+            Ok(json!({
+                "id": id,
+                "mode": r.get::<_, String>(0)?,
+                "block": r.get::<_, i64>(1)?,
+                "protocol": r.get::<_, String>(2)?,
+                "borrower": short(Address::new(r.get(3)?)),
+                "nonce": r.get::<_, Option<i64>>(4)?,
+                "tx_hash": r.get::<_, Option<[u8; 32]>>(5)?.map(B256::new),
+                "gas_used": r.get::<_, Option<i64>>(6)?,
+                "gross_usd": r.get::<_, Option<f64>>(7)?,
+                "gas_usd": r.get::<_, Option<f64>>(8)?,
+                "failed_gas_usd": r.get::<_, Option<f64>>(9)?,
+                "status": format!("{status:?}"),
+                "reason": r.get::<_, Option<String>>(10)?,
+            }))
+        },
+    );
+    match input {
+        Ok(input) => logger.log("send", "outcome", input, None),
+        Err(_) => eprintln!("failed to read send {id} for activity log"),
+    }
+}
+
+pub(super) fn unknown(db: &Connection, logger: &Logger, id: i64) -> Result<()> {
+    if db.execute(
+        "UPDATE sends SET status='Unknown' WHERE id=? AND status='Pending'",
+        [id],
+    )? == 1
+    {
+        outcome(db, logger, id, Status::Unknown);
+    } else {
+        anyhow::ensure!(
+            db.query_row("SELECT status='Unknown' FROM sends WHERE id=?", [id], |r| r
+                .get::<_, bool>(0))?,
+            "send already resolved"
+        );
+    }
     Ok(())
 }

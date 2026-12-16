@@ -30,10 +30,57 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Snapshot the running SQLite database.
+    Backup,
+    /// Refuse deployments with an unresolved send.
+    CheckSends,
+    /// Print the latest block timing row ID for deployment health checks.
+    BlockRow,
+    /// Export seven CSV files for an inclusive range of JST dates.
+    ExportData {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
+    /// Export send decisions for a JST calendar year as CSV.
+    ExportSends {
+        #[arg(long)]
+        year: u16,
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        #[arg(long)]
+        live_only: bool,
+        #[arg(long)]
+        include_shadow: bool,
+    },
+    /// Export monthly send totals for a JST calendar year as CSV.
+    ExportMonthly {
+        #[arg(long)]
+        year: u16,
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Arm live sending for 1 to 72 hours.
+    SendArm {
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=72))]
+        hours: u64,
+    },
+    /// Immediately revoke live sending.
+    SendDisarm,
     /// Clear the consecutive revert count. UTC gas losses remain.
     SendReset,
-    /// Compare the unresolved nonce with the public chain before releasing.
+    /// Compare the unresolved nonce with the chain before releasing.
     SendRelease {
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Accept a forward nonce gap after checking external signer activity.
+    SendRebaseline {
+        #[arg(long)]
+        signer: alloy::primitives::Address,
         #[arg(long)]
         confirm: bool,
     },
@@ -72,7 +119,59 @@ enum Command {
 async fn main() -> Result<()> {
     let Cli { command } = Cli::parse();
     let state = Path::new(REPO_ROOT).join("state");
+    use stats::export::{Report, export};
     let command = match command {
+        Command::Backup => {
+            println!("{}", bot::backup::backup(&state)?.display());
+            return Ok(());
+        }
+        Command::CheckSends => {
+            let store = Store::open_readonly(state.join("bot.sqlite"))?;
+            ensure!(
+                store.unresolved_send()?.is_none(),
+                "pending or unknown send"
+            );
+            return Ok(());
+        }
+        Command::BlockRow => {
+            println!(
+                "{}",
+                Store::open_readonly(state.join("bot.sqlite"))?.block_row()?
+            );
+            return Ok(());
+        }
+        Command::ExportData { from, to, out } => {
+            return stats::export::data(&state.join("bot.sqlite"), &from, &to, &out);
+        }
+        Command::ExportSends {
+            year,
+            out,
+            live_only,
+            include_shadow,
+        } => {
+            return export(
+                &state.join("bot.sqlite"),
+                year,
+                out.as_deref(),
+                Report::Sends {
+                    live_only,
+                    include_shadow,
+                },
+            );
+        }
+        Command::ExportMonthly { year, out } => {
+            return export(
+                &state.join("bot.sqlite"),
+                year,
+                out.as_deref(),
+                Report::Monthly,
+            );
+        }
+        Command::SendArm { hours } => {
+            println!("Armed until Unix ms {}", bot::send::arm(&state, hours)?);
+            return Ok(());
+        }
+        Command::SendDisarm => return bot::send::disarm(&state),
         Command::Dashboard { port } => {
             return bot::dashboard::serve(state.join("bot.sqlite"), port).await;
         }
@@ -89,6 +188,39 @@ async fn main() -> Result<()> {
             return result;
         }
         Command::Report { from, to } => return owner_report(&state, from, to),
+
+        Command::SendReset => return Store::open(state.join("bot.sqlite"))?.reset_failures(),
+        Command::SendRebaseline { signer, confirm } => {
+            let store = Store::open(state.join("bot.sqlite"))?;
+            return bot::send::rebaseline(&store, signer, confirm).await;
+        }
+        Command::SendRelease { confirm } => {
+            let store = Store::open(state.join("bot.sqlite"))?;
+            let (id, signer, nonce) = store.unresolved_send()?.context("no unresolved send")?;
+            let chain = if store.is_live_send(id)? {
+                return bot::send::release_live(&store, confirm).await;
+            } else {
+                let rpc = Rpc::public(
+                    PUBLIC_RPC_URLS.map(String::from).to_vec(),
+                    Logger::new(&state.join("logs"), vec![]),
+                );
+                let result = rpc
+                    .call("eth_getTransactionCount", json!([signer, "latest"]))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("public nonce lookup failed"))?;
+                u64::from_str_radix(
+                    result
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("0x"))
+                        .context("invalid chain nonce")?,
+                    16,
+                )?
+            };
+            println!("Send {id}, stored nonce {nonce}, chain nonce {chain}");
+            ensure!(confirm, "review the nonces and pass --confirm to release");
+            return store.release_send(id);
+        }
+        Command::Run => return bot::watch::run(Config::load_for_run()?).await,
         other => other,
     };
     let config = Config::load()?;
@@ -97,30 +229,9 @@ async fn main() -> Result<()> {
         config.archive_rpc_url.iter().cloned().collect(),
     );
     let run_soak = match command {
-        Command::SendReset => return Store::open(state.join("bot.sqlite"))?.reset_failures(),
-        Command::SendRelease { confirm } => {
-            let store = Store::open(state.join("bot.sqlite"))?;
-            let (id, signer, nonce) = store.unresolved_send()?.context("no unresolved send")?;
-            let rpc = Rpc::public(PUBLIC_RPC_URLS.map(String::from).to_vec(), logger);
-            let result = rpc
-                .call("eth_getTransactionCount", json!([signer, "latest"]))
-                .await
-                .map_err(|_| anyhow::anyhow!("public nonce lookup failed"))?;
-            let chain = u64::from_str_radix(
-                result
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("0x"))
-                    .context("invalid chain nonce")?,
-                16,
-            )?;
-            println!("Send {id}, stored nonce {nonce}, public chain nonce {chain}");
-            ensure!(confirm, "review the nonces and pass --confirm to release");
-            return store.release_send(id);
-        }
-        Command::Run => return bot::watch::run(config).await,
         Command::Backfill => return backfill(&config, &logger).await,
         Command::Doctor { soak } => soak,
-        Command::Dashboard { .. } | Command::Mcp { .. } | Command::Report { .. } => unreachable!(),
+        _ => unreachable!(),
     };
     let public = PUBLIC_RPC_NAMES
         .into_iter()
@@ -410,19 +521,40 @@ fn parse_head(value: &Value) -> Result<Head> {
 }
 
 async fn ntp() -> Result<String> {
+    check_ntp("timedatectl").await
+}
+
+async fn check_ntp(program: &str) -> Result<String> {
     let output = time::timeout(
         WS_TIMEOUT,
-        tokio::process::Command::new("timedatectl")
+        tokio::process::Command::new(program)
             .args(["show", "-p", "NTPSynchronized"])
             .kill_on_drop(true)
             .output(),
     )
     .await
-    .context("timedatectl timed out")??;
+    .context("timedatectl timed out")?;
+    let output = match output {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok("timedatectl unavailable. Check NTP synchronization on the host.".into());
+        }
+        result => result?,
+    };
     ensure!(output.status.success(), "timedatectl failed");
     ensure!(
         std::str::from_utf8(&output.stdout)?.trim() == "NTPSynchronized=yes",
         "NTP is unsynchronized"
     );
     Ok("synchronized".into())
+}
+
+#[tokio::test]
+async fn doctor_reports_missing_ntp_tool_without_failing() -> Result<()> {
+    assert!(
+        check_ntp("/nonexistent/timedatectl")
+            .await?
+            .contains("host")
+    );
+    assert!(check_ntp("/bin/false").await.is_err());
+    Ok(())
 }

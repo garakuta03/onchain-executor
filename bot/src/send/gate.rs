@@ -1,6 +1,8 @@
 use super::Candidate;
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Limits {
+    pub max_repay_usd: f64,
+    pub max_gas_gwei: f64,
     pub min_gross_usd: f64,
     pub max_gas_ratio: f64,
     pub daily_loss_usd: f64,
@@ -12,6 +14,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            max_repay_usd: 2000.,
+            max_gas_gwei: 3.,
             min_gross_usd: 25.,
             max_gas_ratio: 0.1,
             daily_loss_usd: 5.,
@@ -34,6 +38,11 @@ pub struct Context {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skip {
+    NotArmed,
+    Disabled,
+    Simulation,
+    RepayCap,
+    GasCap,
     Gross,
     Gas,
     DailyLoss,
@@ -47,6 +56,11 @@ pub enum Skip {
 impl Skip {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::NotArmed => "not armed",
+            Self::Disabled => "reconciliation",
+            Self::Simulation => "simulation_failed",
+            Self::RepayCap => "repay_cap",
+            Self::GasCap => "gas_cap",
             Self::Gross => "min_gross",
             Self::Gas => "gas_ratio",
             Self::DailyLoss => "daily_loss",
@@ -105,6 +119,23 @@ pub fn gate(l: &Limits, c: &Candidate, x: &Context) -> Result<(), Skip> {
         .is_some_and(|t| x.now_ms.saturating_sub(t) < l.cooldown_ms)
     {
         return Err(Skip::Cooldown);
+    }
+    Ok(())
+}
+
+// The liquidation contract pays profit in the debt token. Both amounts
+// therefore use the same USD price and token decimals.
+pub(super) fn live_caps(l: &Limits, c: &Candidate) -> Result<(), Skip> {
+    use alloy::primitives::{U256, U512};
+    let (n, d) = super::sender::scaled_amount(c.profit, l.max_repay_usd, c.gross_usd)
+        .map_err(|_| Skip::Unavailable)?;
+    if U512::from(c.repay) > n / d {
+        return Err(Skip::RepayCap);
+    }
+    let (n, d) = super::sender::scaled_amount(U256::from(1_000_000_000), l.max_gas_gwei, 1.)
+        .map_err(|_| Skip::Unavailable)?;
+    if U512::from(c.gas_price) > n / d {
+        return Err(Skip::GasCap);
     }
     Ok(())
 }

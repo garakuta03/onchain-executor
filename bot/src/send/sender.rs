@@ -1,7 +1,9 @@
 use super::*;
+mod live;
 use crate::{
     abi::{AaveV3Liquidator, VenusLiquidator},
     log::Logger,
+    notify::{Kind, Notifier},
     stats::now_ms,
 };
 use alloy::{
@@ -13,6 +15,9 @@ use alloy::{
     sol_types::{SolCall, SolEvent},
 };
 use anyhow::{Context as _, bail, ensure};
+pub(crate) use live::LiveConfig;
+use live::{Live, SigningKey};
+pub use live::{rebaseline, release_live};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
 use std::{
@@ -34,58 +39,94 @@ pub enum Submitted {
     Sent { id: i64, tx_hash: B256 },
 }
 pub struct Sender {
+    pub(crate) logger: Logger,
+    notifier: Notifier,
     db: PathBuf,
     stop: PathBuf,
     limits: Limits,
-    fork: Option<Fork>,
+    chain: Option<Chain>,
+    live: Option<Live>,
 }
+#[cfg(test)]
+tokio::task_local! {
+    static BROADCAST_SEEN: std::cell::Cell<bool>;
+}
+
 enum Transport {
     Http(reqwest::Client, reqwest::Url),
     #[cfg(test)]
-    Fake(Box<dyn Fn(Value) -> Value + Send + Sync>),
+    Fake(Box<dyn Fn(Value) -> Result<Value> + Send + Sync>),
 }
-struct Fork {
+struct Chain {
     transport: Transport,
-    key: PrivateKeySigner,
+    key: SigningKey,
     venus: Address,
     aave: Address,
     chain_id: u64,
 }
 
-impl Fork {
+impl Transport {
+    fn http(url: reqwest::Url) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        Ok(Self::Http(client, url))
+    }
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        #[cfg(test)]
+        if method == "eth_sendRawTransaction" {
+            // Count across all transports, including any newly constructed endpoint.
+            let _ = BROADCAST_SEEN.try_with(|seen| {
+                assert!(!seen.replace(true), "second broadcast attempt");
+            });
+        }
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
-        let reply: Value = match &self.transport {
+        let reply: Value = match self {
             #[cfg(test)]
-            Transport::Fake(reply) => reply(body),
+            Transport::Fake(reply) => {
+                let response = reply(body);
+                if method == "eth_sendRawTransaction" {
+                    // Allow cancellation after delivery but before the reply.
+                    tokio::task::yield_now().await;
+                }
+                response?
+            }
             Transport::Http(client, url) => client
                 .post(url.clone())
                 .json(&body)
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())
-                .map_err(|_| anyhow::anyhow!("fork transport failed"))?
+                .map_err(|_| anyhow::anyhow!("send transport failed"))?
                 .json()
                 .await
-                .map_err(|_| anyhow::anyhow!("invalid fork response"))?,
+                .map_err(|_| anyhow::anyhow!("invalid send response"))?,
         };
         ensure!(
             reply["id"] == 1 && reply.get("error").is_none(),
-            "fork RPC failed"
+            "send RPC failed"
         );
-        reply.get("result").cloned().context("missing fork result")
+        reply.get("result").cloned().context("missing send result")
+    }
+}
+impl Chain {
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.transport.call(method, params).await
     }
     async fn nonce(&self) -> Result<u64> {
         quantity(
             &self
                 .call(
                     "eth_getTransactionCount",
-                    json!([self.key.address(), "latest"]),
+                    json!([self.key.0.address(), "latest"]),
                 )
                 .await?,
         )
     }
-    fn sign(&self, c: &Candidate, nonce: u64) -> Result<(Address, Bytes)> {
+    fn transaction(&self, c: &Candidate, nonce: u64) -> Result<(Address, TxLegacy)> {
         let min = minimum(c)?;
         let (to, input) = match c.protocol {
             Protocol::Venus => (
@@ -117,21 +158,25 @@ impl Fork {
             chain_id: Some(self.chain_id),
             nonce,
             gas_price: c.gas_price,
-            gas_limit: c
-                .gas_used
-                .checked_mul(6)
-                .context("gas overflow")?
-                .div_ceil(5),
+            gas_limit: gas_limit(c.gas_used)?,
             to: to.into(),
             input: input.into(),
             ..Default::default()
         };
+        Ok((to, tx))
+    }
+    fn sign(&self, tx: TxLegacy) -> Result<Bytes> {
         let signature = self
             .key
+            .0
             .sign_hash_sync(&tx.signature_hash())
             .map_err(|_| anyhow::anyhow!("signing failed"))?;
-        Ok((to, tx.into_signed(signature).encoded_2718().into()))
+        Ok(tx.into_signed(signature).encoded_2718().into())
     }
+}
+
+fn gas_limit(estimate: u64) -> Result<u64> {
+    Ok(estimate.checked_mul(6).context("gas overflow")?.div_ceil(5))
 }
 
 fn quantity(v: &Value) -> Result<u64> {
@@ -145,6 +190,21 @@ fn quantity(v: &Value) -> Result<u64> {
 
 // Keep the token amount integral even above the exact range of f64.
 pub(super) fn minimum(c: &Candidate) -> Result<U256> {
+    let (n, d) = scaled_amount(c.profit, c.gas_usd, c.gross_usd)?;
+    let result = n.div_ceil(d);
+    ensure!(result <= U512::from(U256::MAX), "minimum profit overflow");
+    Ok(result.to())
+}
+
+pub(super) fn scaled_amount(
+    amount: U256,
+    numerator: f64,
+    denominator: f64,
+) -> Result<(U512, U512)> {
+    ensure!(
+        denominator > 0. && denominator.is_finite() && numerator >= 0. && numerator.is_finite(),
+        "invalid ratio"
+    );
     fn decimal(value: f64) -> Result<(U512, i32)> {
         let scientific = format!("{value:e}");
         let (digits, exp) = scientific.split_once('e').context("invalid amount")?;
@@ -154,31 +214,45 @@ pub(super) fn minimum(c: &Candidate) -> Result<U256> {
             exp.parse::<i32>()? - fraction as i32,
         ))
     }
-    let (gas, g) = decimal(c.gas_usd)?;
-    let (gross, p) = decimal(c.gross_usd)?;
+    let (factor, g) = decimal(numerator)?;
+    let (mut d, p) = decimal(denominator)?;
     let scale = U512::from(10)
         .checked_pow(U512::from(g.abs_diff(p)))
         .context("price out of range")?;
-    let mut n = U512::from(c.profit) * gas;
-    let mut d = gross;
+    let mut n = U512::from(amount) * factor;
     if g > p {
-        n = n.checked_mul(scale).context("gas out of range")?
+        n = n.checked_mul(scale).context("numerator out of range")?
     } else {
-        d = d.checked_mul(scale).context("gross out of range")?
+        d = d.checked_mul(scale).context("denominator out of range")?
     }
-    let result = n.div_ceil(d);
-    ensure!(result <= U512::from(U256::MAX), "minimum profit overflow");
-    Ok(result.to())
+    Ok((n, d))
 }
 
 impl Sender {
+    pub(crate) fn with_notifier(mut self, notifier: Notifier) -> Self {
+        self.notifier = notifier;
+        self
+    }
+
+    fn report(&self, kind: Kind, id: i64, borrower: Address) {
+        if self.notifier.enabled() {
+            self.notifier.notify(
+                kind,
+                &format!("Send {id} {kind:?} borrower {}", records::short(borrower)),
+            );
+        }
+    }
+
     pub fn shadow(db: &Path, stop_file: &Path, limits: Limits) -> Result<Self> {
         Store::open(db)?;
         Ok(Self {
+            logger: Logger::new(&db.with_file_name("logs"), vec![]),
             db: db.into(),
             stop: stop_file.into(),
             limits,
-            fork: None,
+            chain: None,
+            live: None,
+            notifier: Notifier::default(),
         })
     }
     pub async fn fork(
@@ -199,16 +273,11 @@ impl Sender {
                     .is_some_and(|ip| ip.is_loopback()),
             "fork requires loopback"
         );
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()?;
-        let transport = Transport::Http(client, url);
+        let transport = Transport::http(url)?;
         Self::connect(
-            Fork {
+            Chain {
                 transport,
-                key,
+                key: SigningKey(key),
                 venus,
                 aave,
                 chain_id: 0,
@@ -228,9 +297,9 @@ impl Sender {
         limits: Limits,
     ) -> Result<Self> {
         Self::connect(
-            Fork {
-                transport: Transport::Fake(Box::new(reply)),
-                key,
+            Chain {
+                transport: Transport::Fake(Box::new(move |body| Ok(reply(body)))),
+                key: SigningKey(key),
                 venus: Address::ZERO,
                 aave: Address::ZERO,
                 chain_id: 0,
@@ -241,7 +310,7 @@ impl Sender {
         )
         .await
     }
-    async fn connect(mut f: Fork, db: &Path, stop_file: &Path, limits: Limits) -> Result<Self> {
+    async fn connect(mut f: Chain, db: &Path, stop_file: &Path, limits: Limits) -> Result<Self> {
         ensure!(
             f.call("web3_clientVersion", json!([]))
                 .await?
@@ -251,7 +320,7 @@ impl Sender {
         );
         f.chain_id = quantity(&f.call("eth_chainId", json!([])).await?)?;
         let mut sender = Self::shadow(db, stop_file, limits)?;
-        sender.fork = Some(f);
+        sender.chain = Some(f);
         sender.recover().await?;
         Ok(sender)
     }
@@ -262,17 +331,27 @@ impl Sender {
         c: &mut Candidate,
         head_block: u64,
         now: u64,
-        prepared: Option<(&Fork, u64)>,
+        prepared: Option<(&Chain, u64)>,
     ) -> Result<Result<(), Skip>> {
+        if self.stop.try_exists()? {
+            return Ok(Err(Skip::Stop));
+        }
+        if let Some(live) = &self.live {
+            if live.disabled {
+                return Ok(Err(Skip::Disabled));
+            }
+            if !live.armed(&self.notifier, now) {
+                return Ok(Err(Skip::NotArmed));
+            }
+        }
         let mut ctx = context(db, now, c.borrower)?;
         ctx.head_block = head_block;
-        ctx.stop_file = self.stop.try_exists()?;
-        if let Some((fork, nonce)) = prepared {
+        if let Some((chain, nonce)) = prepared {
             let previous = db
                 .query_row(
                     "SELECT gas_price, status FROM sends WHERE signer=? AND nonce=?
                  ORDER BY id DESC LIMIT 1",
-                    params![fork.key.address().as_slice(), i64::try_from(nonce)?],
+                    params![chain.key.0.address().as_slice(), i64::try_from(nonce)?],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()?;
@@ -291,28 +370,107 @@ impl Sender {
                 }
             }
         }
-        Ok(gate(&self.limits, c, &ctx))
+        Ok(gate(&self.limits, c, &ctx).and_then(|()| {
+            if self.live.is_some() {
+                live_caps(&self.limits, c)?;
+            }
+            Ok(())
+        }))
     }
 
-    pub async fn submit(&self, mut c: Candidate, head_block: u64) -> Result<Submitted> {
+    fn log_decision(
+        &self,
+        c: &Candidate,
+        mode: SendMode,
+        id: Option<i64>,
+        skip: Option<Skip>,
+        tx: Option<(u64, B256)>,
+    ) {
+        // A zero id means the INSERT suppressed a duplicate decision.
+        if id == Some(0) {
+            return;
+        }
+        self.logger.log(
+            "send",
+            "decision",
+            json!({
+                "id": id,
+                "mode": mode.as_str(),
+                "block": c.state_block,
+                "protocol": c.protocol.as_str(),
+                "borrower": records::short(c.borrower),
+                "status": format!("{:?}", records::decision_status(mode, skip)),
+                "reason": skip.map(Skip::as_str),
+                "nonce": tx.map(|t| t.0),
+                "tx_hash": tx.map(|t| t.1),
+                "gas_used": null,
+                "estimated_gas": c.gas_used,
+                "gross_usd": c.gross_usd,
+                "gas_usd": c.gas_usd,
+                "failed_gas_usd": null,
+            }),
+            None,
+        );
+    }
+
+    pub async fn submit(&self, c: Candidate, head_block: u64) -> Result<Submitted> {
+        self.submit_with_head(c, || head_block).await
+    }
+
+    pub(crate) async fn submit_with_head(
+        &self,
+        mut c: Candidate,
+        head: impl Fn() -> u64,
+    ) -> Result<Submitted> {
+        let head_block = head();
         let start = Instant::now();
+        let mode = if self.live.is_some() {
+            SendMode::Live
+        } else if self.chain.is_some() {
+            SendMode::Fork
+        } else {
+            SendMode::Shadow
+        };
+        let unavailable = |c: &Candidate| {
+            self.log_decision(c, mode, None, Some(Skip::Unavailable), None);
+            Ok(Submitted::Skipped(Skip::Unavailable))
+        };
         let mut db = match Connection::open_with_flags(
             &self.db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         ) {
             Ok(db) => db,
-            Err(_) => return Ok(Submitted::Skipped(Skip::Unavailable)),
+            Err(_) => return unavailable(&c),
         };
         db.busy_timeout(Duration::from_millis(200))?;
-        let mode = if self.fork.is_some() {
-            SendMode::Fork
-        } else {
-            SendMode::Shadow
-        };
-        let prepared = if let Some(f) = &self.fork {
+        // Never hold a SQLite writer lock across RPC. Repeat the gate in the
+        // reservation transaction, including STOP, expiry and replacement price.
+        let mut simulation = None;
+        let prepared = if let (Some(_), Some(f)) = (&self.live, &self.chain) {
+            if self
+                .decide(&db, &mut c, head_block, now_ms(), None)?
+                .is_ok()
+            {
+                let nonce = f.nonce().await?;
+                let mut priced = c.clone();
+                let prepared = Some((f, nonce));
+                if self
+                    .decide(&db, &mut priced, head_block, now_ms(), prepared)?
+                    .is_ok()
+                {
+                    let (to, tx) = f.transaction(&priced, nonce)?;
+                    if f.simulate(to, &tx).await {
+                        simulation = Some((to, tx));
+                    }
+                }
+                prepared
+            } else {
+                None
+            }
+        } else if let Some(f) = &self.chain {
             let nonce = f.nonce().await?;
             let balance = f
-                .call("eth_getBalance", json!([f.key.address(), "latest"]))
+                .call("eth_getBalance", json!([f.key.0.address(), "latest"]))
                 .await?;
             let balance = balance
                 .as_str()
@@ -330,149 +488,261 @@ impl Sender {
         } else {
             None
         };
-        let (fork, id, raw, tx_hash) = {
+        // Refresh after simulation, before acquiring the writer lock. A lagging
+        // send endpoint must never lower the already observed head.
+        let head_block = match prepared {
+            Some((chain, _)) if simulation.is_some() => {
+                head_block.max(quantity(&chain.call("eth_blockNumber", json!([])).await?)?)
+            }
+            _ => head_block,
+        };
+        let (chain, id, raw, tx_hash) = {
             let tx = match db.transaction_with_behavior(TransactionBehavior::Immediate) {
                 Ok(t) => t,
-                Err(_) => return Ok(Submitted::Skipped(Skip::Unavailable)),
+                Err(_) => return unavailable(&c),
             };
             let now = now_ms();
             // Keep the final gate read and reservation in one writer transaction.
             let decision = self
-                .decide(&tx, &mut c, head_block, now, prepared)
+                .decide(&tx, &mut c, head_block.max(head()), now, prepared)
                 .unwrap_or(Err(Skip::Unavailable));
+            let decision = decision.and_then(|()| {
+                if self.live.is_some()
+                    && simulation
+                        .as_ref()
+                        .is_none_or(|(_, tx)| tx.gas_price != c.gas_price)
+                {
+                    return Err(Skip::Simulation);
+                }
+                Ok(())
+            });
             let id = match record(&tx, &c, now, mode, decision.err()) {
                 Ok(id) => id,
                 Err(_) if decision == Err(Skip::Unavailable) => {
-                    return Ok(Submitted::Skipped(Skip::Unavailable));
+                    return unavailable(&c);
                 }
                 Err(err) => return Err(err),
             };
             if let Err(reason) = decision {
                 tx.commit()?;
+                self.log_decision(&c, mode, Some(id), Some(reason), None);
+                match reason {
+                    Skip::Stop => self.notifier.notify(Kind::Stop, "STOP file present"),
+                    Skip::DailyLoss => self.notifier.notify(Kind::DailyLoss, "Daily loss limit"),
+                    Skip::Failures => self
+                        .notifier
+                        .notify(Kind::Failures, "Consecutive failure limit"),
+                    _ => {}
+                }
+                if matches!(reason, Skip::NotArmed | Skip::Disabled) {
+                    return Ok(Submitted::Shadow);
+                }
                 return Ok(Submitted::Skipped(reason));
             }
             let Some((f, nonce)) = prepared else {
                 tx.commit()?;
+                self.log_decision(&c, mode, Some(id), None, None);
                 return Ok(Submitted::Shadow);
             };
-            let (to, raw) = f.sign(&c, nonce)?;
+            // Sign the exact transaction checked by eth_call. Fork tests keep
+            // their original path, including intentional on-chain reverts.
+            let (to, unsigned) = match simulation {
+                Some(checked) => checked,
+                None => f.transaction(&c, nonce)?,
+            };
+            let raw = f.sign(unsigned)?;
             let hash = keccak256(&raw);
             tx.execute(
                 "UPDATE sends SET nonce=?,tx_hash=?,signer=?,target=?,latency_ms=? WHERE id=?",
                 params![
                     i64::try_from(nonce)?,
                     hash.as_slice(),
-                    f.key.address().as_slice(),
+                    f.key.0.address().as_slice(),
                     to.as_slice(),
                     i64::try_from(start.elapsed().as_millis())?,
                     id
                 ],
             )?;
             tx.commit()?;
+            self.log_decision(&c, mode, Some(id), None, Some((nonce, hash)));
             (f, id, raw, hash)
         };
-        let result = fork.call("eth_sendRawTransaction", json!([raw])).await?;
-        ensure!(result == json!(tx_hash), "unexpected transaction hash");
+        let result = chain
+            .call("eth_sendRawTransaction", json!([raw]))
+            .await
+            .and_then(|hash| {
+                ensure!(hash == json!(tx_hash), "unexpected transaction hash");
+                Ok(())
+            });
+        // A transport error cannot establish whether the node accepted the send.
+        self.report(
+            if result.is_ok() {
+                Kind::Sent
+            } else {
+                Kind::Unknown
+            },
+            id,
+            c.borrower,
+        );
+        if self.live.is_some() && result.is_err() {
+            records::unknown(&db, &self.logger, id)?;
+        }
+        result?;
         Ok(Submitted::Sent { id, tx_hash })
     }
     async fn check(&self, id: i64, recover: bool) -> Result<Option<Status>> {
-        let f = self.fork.as_ref().context("fork only")?;
+        let f = self.chain.as_ref().context("signing transport required")?;
         let db = Connection::open(&self.db)?;
-        let (hash, target, borrower, gas, estimate, nonce) = db.query_row(
-            "SELECT tx_hash,target,borrower,gas_usd,estimated_gas,nonce FROM sends
-             WHERE id=? AND signer=? AND status IN ('Pending','Unknown')",
-            params![id, f.key.address().as_slice()],
-            |r| {
-                Ok((
-                    B256::new(r.get(0)?),
-                    Address::new(r.get(1)?),
-                    Address::new(r.get(2)?),
-                    r.get::<_, f64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            },
-        )?;
-        // Check nonce first so mining between the reads cannot hide a receipt.
-        let passed = recover && f.nonce().await? > nonce.try_into()?;
-        let receipt = f.call("eth_getTransactionReceipt", json!([hash])).await?;
-        if receipt.is_null() {
+        let signer = f.key.0.address();
+        let passed = if recover {
+            let (_, _, nonce) = stuck(&db)?.context("no unresolved send")?;
+            f.nonce().await? > nonce
+        } else {
+            false
+        };
+        let Some((status, borrower)) =
+            resolve(&db, &self.logger, &f.transport, id, signer, false).await?
+        else {
             if passed {
                 release(&db, id)?;
                 return Ok(Some(Status::Released));
             }
             return Ok(None);
-        }
-        let used = quantity(&receipt["gasUsed"])?;
-        ensure!(used > 0 && estimate > 0, "invalid gas");
-        let (status, profit, loss) = match quantity(&receipt["status"])? {
-            0 => (
-                Status::Reverted,
-                None,
-                Some(gas * used as f64 / estimate as f64),
-            ),
-            1 => {
-                let event = receipt["logs"]
-                    .as_array()
-                    .context("missing logs")?
-                    .iter()
-                    .find_map(|log| {
-                        if serde_json::from_value::<Address>(log["address"].clone()).ok()? != target
-                        {
-                            return None;
-                        }
-                        let topics: Vec<B256> =
-                            serde_json::from_value(log["topics"].clone()).ok()?;
-                        let data: Bytes = serde_json::from_value(log["data"].clone()).ok()?;
-                        LiquidationExecuted::decode_raw_log_validate(topics, &data)
-                            .ok()
-                            .filter(|e| e.borrower == borrower)
-                    })
-                    .context("missing liquidation event")?;
-                (Status::Success, Some(event.profit.to_string()), None)
-            }
-            _ => bail!("invalid receipt status"),
         };
-        let changed = db.execute(
-            "UPDATE sends SET status=?,gas_used=?,profit=?,failed_gas_usd=?
-             WHERE id=? AND status IN ('Pending','Unknown')",
-            params![
-                format!("{status:?}"),
-                i64::try_from(used)?,
-                profit,
-                loss,
-                id
-            ],
-        )?;
-        ensure!(changed == 1, "send already resolved");
+        self.report(
+            if status == Status::Success {
+                Kind::Success
+            } else {
+                Kind::Failed
+            },
+            id,
+            borrower,
+        );
         Ok(Some(status))
     }
     pub async fn settle(&self, id: i64) -> Result<Status> {
         let poll = async {
             loop {
-                if let Some(status) = self.check(id, false).await? {
-                    return Ok(status);
+                match self.check(id, false).await {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) => {}
+                    Err(err) if self.live.is_none() => return Err(err),
+                    Err(_) => {} // Read-only retry. Never repeat a broadcast.
                 }
                 time::sleep(Duration::from_millis(250)).await;
             }
         };
         match time::timeout(Duration::from_millis(self.limits.receipt_timeout_ms), poll).await {
             Ok(result) => result,
-            Err(_) => {
-                ensure!(self.fork.is_some(), "fork only");
-                let changed = Connection::open(&self.db)?.execute(
-                    "UPDATE sends SET status='Unknown' WHERE id=? AND status IN ('Pending','Unknown')",
-                    [id],
-                )?;
-                ensure!(changed == 1, "send already resolved");
+            _ => {
+                ensure!(self.chain.is_some(), "signing transport required");
+                records::unknown(&Connection::open(&self.db)?, &self.logger, id)?;
+                self.notifier
+                    .notify(Kind::Unknown, &format!("Send {id} Unknown"));
                 Ok(Status::Unknown)
             }
         }
     }
     pub async fn recover(&self) -> Result<()> {
         if let Some((id, _, _)) = stuck(&Connection::open(&self.db)?)? {
-            self.check(id, true).await?;
+            self.check(id, self.live.is_none()).await?;
         }
         Ok(())
     }
+}
+
+// A missing receipt can be charged only after manual confirmation of a consumed nonce.
+async fn resolve(
+    db: &Connection,
+    logger: &Logger,
+    rpc: &Transport,
+    id: i64,
+    signer: Address,
+    manual: bool,
+) -> Result<Option<(Status, Address)>> {
+    let (hash, target, borrower, gas, estimate, live) = db.query_row(
+        "SELECT tx_hash,target,borrower,gas_usd,estimated_gas,mode='live' FROM sends
+             WHERE id=? AND signer=? AND status IN ('Pending','Unknown')",
+        params![id, signer.as_slice()],
+        |r| {
+            Ok((
+                B256::new(r.get(0)?),
+                Address::new(r.get(1)?),
+                Address::new(r.get(2)?),
+                r.get::<_, f64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        },
+    )?;
+    let receipt = rpc.call("eth_getTransactionReceipt", json!([hash])).await?;
+    let missing = receipt.is_null();
+    if missing && !manual {
+        return Ok(None);
+    }
+    ensure!(
+        gas.is_finite() && gas > 0. && estimate > 0,
+        "invalid gas estimate"
+    );
+    let limit = gas_limit(estimate.try_into()?)?;
+    let (used, code) = if missing {
+        println!(
+            "Send {id}: nonce consumed without receipt (replacement or unknown). Counting a failure at maximum gas ({limit} units, {:.6} USD).",
+            gas * limit as f64 / estimate as f64
+        );
+        (limit, 0)
+    } else {
+        if live || receipt.get("transactionHash").is_some() {
+            ensure!(
+                receipt["transactionHash"] == json!(hash),
+                "receipt hash mismatch"
+            );
+        }
+        (
+            quantity(&receipt["gasUsed"])?,
+            quantity(&receipt["status"])?,
+        )
+    };
+    ensure!(used > 0 && used <= limit, "invalid gas used");
+    let (status, profit, loss) = match code {
+        0 => (
+            Status::Reverted,
+            None,
+            Some(gas * used as f64 / estimate as f64),
+        ),
+        1 => {
+            let event = receipt["logs"]
+                .as_array()
+                .context("missing logs")?
+                .iter()
+                .find_map(|log| {
+                    if serde_json::from_value::<Address>(log["address"].clone()).ok()? != target {
+                        return None;
+                    }
+                    let topics: Vec<B256> = serde_json::from_value(log["topics"].clone()).ok()?;
+                    let data: Bytes = serde_json::from_value(log["data"].clone()).ok()?;
+                    LiquidationExecuted::decode_raw_log_validate(topics, &data)
+                        .ok()
+                        .filter(|e| e.borrower == borrower)
+                })
+                .context("missing liquidation event")?;
+            (Status::Success, Some(event.profit.to_string()), None)
+        }
+        _ => bail!("invalid receipt status"),
+    };
+    let changed = db.execute(
+        "UPDATE sends SET status=?,gas_used=?,profit=?,failed_gas_usd=?,reason=?
+             WHERE id=? AND status IN ('Pending','Unknown')",
+        params![
+            format!("{status:?}"),
+            (!missing).then_some(i64::try_from(used)?),
+            profit,
+            loss,
+            missing.then_some("nonce consumed without receipt; maximum gas charged"),
+            id
+        ],
+    )?;
+    ensure!(changed == 1, "send already resolved");
+    records::outcome(db, logger, id, status);
+    Ok(Some((status, borrower)))
 }

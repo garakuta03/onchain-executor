@@ -57,6 +57,7 @@ svg {display:block; width:100%; height:232px; overflow:visible}
 svg text {fill:var(--muted); font:16px system-ui,sans-serif}
 .grid {stroke:var(--line)}
 .target {stroke:var(--ink); stroke-width:2; stroke-dasharray:6 4}
+#send-history td {padding-block:7px}
 @media(max-width:960px) {.cards {grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:700px) {
   main {padding:14px}
@@ -64,12 +65,12 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
   section,article,.banner {padding:16px}
   .banner {gap:4px 12px}
   th,td {padding:10px 3px}
-  #recent table,#recent tbody,#recent tr,#near table,#near tbody,#near tr {display:block}
-  #recent thead,#near thead {display:none}
-  #recent tr,#near tr {border-top:1px solid var(--line); padding:10px 0}
-  #recent td,#near td {display:flex; justify-content:space-between; gap:12px; padding:4px 0; border:0; text-align:right}
-  #recent td::before,#near td::before {content:attr(data-label); color:var(--muted); flex:none}
-  #recent tr:nth-child(n+6) {display:none}
+  :is(#recent,#send-history,#near) table,:is(#recent,#send-history,#near) tbody,:is(#recent,#send-history,#near) tr {display:block}
+  :is(#recent,#send-history,#near) thead {display:none}
+  :is(#recent,#send-history,#near) tr {border-top:1px solid var(--line); padding:10px 0}
+  :is(#recent,#send-history,#near) td {display:flex; justify-content:space-between; gap:12px; padding:4px 0; border:0; text-align:right}
+  :is(#recent,#send-history,#near) td::before {content:attr(data-label); color:var(--muted); flex:none}
+  :is(#recent,#send-history) tr:nth-child(n+6) {display:none}
 }
 </style>
 <main>
@@ -99,7 +100,9 @@ svg text {fill:var(--muted); font:16px system-ui,sans-serif}
       <p>想定利益は金額が分かる清算の合計です。事後の試算も含みます。</p>
     </section>
     <section>
-      <div class="heading"><h2>送信の記録（模擬送信）</h2><p>直近100件の送信判断から集計</p></div>
+      <div class="heading"><h2>送信の記録</h2><p>直近100件の送信判断から集計</p></div>
+      <p id="month"></p>
+      <div id="send-history"></div>
       <div class="columns" id="sending"></div>
     </section>
     <section id="recent"><h2>直近の機会</h2><div id="history"></div></section>
@@ -138,7 +141,7 @@ function cards(data) {
     card("今日の清算", number(total)+"<span>件</span>", breakdown.join(" ・ ") || none),
     card("NodeReal の今月の使用量", nodereal ? number(nodereal.used_cu)+"<span>CU</span>" : unavailable,
       nodereal ? `残り ${number(nodereal.remaining_cu)} CU ・ ${time(nodereal.fetched_at_ms)} 取得` : "使用量と残りの記録がありません"),
-    card("送信モード", send.mode, send.available ? "実際の送信は行いません" : "送信の記録がありません")
+    card("送信モード", send.mode, send.live ? (send.disabled || send.stop_file ? "送信停止中" : send.armed ? "武装中" : "記録のみ") : send.available ? "実際の送信は行いません" : "送信の記録がありません")
   ].join("");
 }
 
@@ -190,6 +193,10 @@ function sending(s) {
   return `<div><h3>送るはずだった件数</h3><div class="value">${number(s.would_send)}<span>件</span></div>
     <h3>見送った理由</h3>${reasons.length ? "<ul>"+reasons.map(([name,n]) => item(name,number(n)+"件")).join("")+"</ul>" : empty(none)}</div>
     <div><h3>送信の安全装置</h3><ul>
+    ${item("送信モード", s.mode)}
+    ${s.live ? item("武装", s.armed ? "有効" : "無効") + item("武装期限（日本時間）", s.armed_until_ms ? time(s.armed_until_ms) : "なし") : ""}
+    ${s.disabled ? item("送信履歴の照合", "送信停止中", "bad") : ""}
+    ${s.balance_warning ? item("起動時のBNB残高", "200ドル超", "warn") : ""}
     ${item("連続失敗", s.failures+"回 / "+s.failure_limit+"回", s.failures >= s.failure_limit ? "bad" : "")}
     ${item("今日の失敗ガス代 / 上限", money(s.failed_gas_usd)+" / "+money(s.gas_limit_usd))}
     ${item("停止ファイル", s.stop_file ? "あり" : "なし", s.stop_file ? "bad" : "")}
@@ -226,6 +233,13 @@ function render(data) {
   byId("cards").innerHTML = cards(data);
   byId("classes").innerHTML = table(["分類","件数","想定利益"], data.liquidations.map(row =>
     [row.name, number(row.count)+"件", row.count ? money(row.profit_usd) : none]), [1,2]);
+  const m = data.send.month;
+  byId("month").textContent = m ?
+    `今月の集計 ・ 本番 ${number(m.live_sent)}件（成功 ${number(m.success)}件、失敗 ${number(m.reverted)}件、結果不明 ${number(m.unknown)}件） ・ 記録のみ ${number(m.shadow_would_send)}件 ・ 推定純利益 ${money(m.estimated_profit_usd)}` : "";
+  byId("send-history").innerHTML = data.send.available ? table(
+    ["時刻（JST）","プロトコル","状態","理由","推定粗利益","推定ガス代","取引ハッシュ"],
+    data.send.recent.map(r => [time(r.created_ms),r.protocol,r.status,r.reason ?? "—",
+      money(r.gross_usd),money(r.gas_usd),r.tx_hash ?? "—"]), [4,5]) : "";
   byId("sending").innerHTML = sending(data.send);
   byId("history").innerHTML = table(["時刻","プロトコル","借り手","想定純利益","結果"], data.recent.map(row =>
     [time(row.opened_ms),row.protocol,row.borrower,money(row.best_net_usd),row.result]), [3]);
