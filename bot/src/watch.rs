@@ -36,6 +36,9 @@ use trials::{Job, Trials};
 const BLOCK_MS: u64 = 450;
 const STALL_MS: u64 = 5_000;
 const BATCH: usize = 150;
+/// Near accounts with at least this much debt are read every block. Smaller ones
+/// share the remaining slots, oldest reading first.
+const EVERY_BLOCK_DEBT_USD: f64 = 500.0;
 const PROTOCOLS: [Protocol; 2] = [Protocol::Venus, Protocol::Aave];
 type Key = (Protocol, Address);
 type Latest = Option<(u64, Head)>;
@@ -106,6 +109,8 @@ struct ReadStats {
     health_ms: u64,
     near: usize,
     selected: usize,
+    /// Large near accounts that did not fit this block.
+    missed: usize,
     failed: usize,
     prices: usize,
     price_failures: usize,
@@ -116,7 +121,7 @@ fn near_limit(count: usize, remaining: Duration) -> usize {
         return 0;
     }
     let batches = if remaining >= Duration::from_millis(200) {
-        4
+        5
     } else {
         1
     };
@@ -316,30 +321,33 @@ impl Schedule {
             .collect()
     }
 
-    fn hot(&self, limit: usize) -> Vec<Key> {
-        // Under overload reserve one eighth for the oldest readings. Both
-        // indexes are updated incrementally, so we never sort the full watchlist.
-        let reserve = if self.near.len() > limit {
-            limit / 8
-        } else {
-            0
-        };
-        let mut keys: Vec<_> = self
-            .by_debt
+    fn large(&self) -> impl Iterator<Item = Key> + '_ {
+        self.by_debt
             .iter()
-            .take(limit - reserve)
+            .take_while(|&&(Reverse(debt), _, _)| f64::from_bits(debt) >= EVERY_BLOCK_DEBT_USD)
             .map(|&(_, _, key)| key)
-            .collect();
-        if reserve > 0 {
-            let selected: HashSet<_> = keys.iter().copied().collect();
-            keys.extend(
-                self.near
-                    .iter()
-                    .map(|&(_, key)| key)
-                    .filter(|key| !selected.contains(key))
-                    .take(reserve),
-            );
+    }
+
+    fn missed(&self, selected: &[Key]) -> usize {
+        let selected: HashSet<_> = selected.iter().copied().collect();
+        self.large().filter(|key| !selected.contains(key)).count()
+    }
+
+    fn hot(&self, limit: usize) -> Vec<Key> {
+        if self.near.len() <= limit {
+            return self.by_debt.iter().map(|&(_, _, key)| key).collect();
         }
+        // Keep one eighth for the oldest readings even if large debts fill the
+        // rest. Both indexes are updated incrementally, so nothing is sorted here.
+        let mut keys: Vec<_> = self.large().take(limit - limit / 8).collect();
+        let selected: HashSet<_> = keys.iter().copied().collect();
+        keys.extend(
+            self.near
+                .iter()
+                .map(|&(_, key)| key)
+                .filter(|key| !selected.contains(key))
+                .take(limit - selected.len()),
+        );
         keys
     }
 
@@ -839,7 +847,7 @@ impl Runtime {
     }
 
     fn record_degraded(&self, head: &Head, stats: ReadStats) -> Result<()> {
-        if stats.failed > 0 || stats.selected < stats.near || stats.price_failures > 0 {
+        if stats.failed > 0 || stats.missed > 0 || stats.price_failures > 0 {
             self.store.record_gap(
                 head.received_ms,
                 now_ms().max(head.received_ms),
@@ -1107,11 +1115,13 @@ impl Runtime {
         let block = head.number;
         // Price moves only reorder reads once the near tier outgrows one block, so
         // the accounts are chosen first and read while the prices are in flight.
-        let (near, count) = {
+        let (near, count, missed) = {
             let state = self.schedule.borrow();
             let count = state.near.len();
             let remaining = deadline.saturating_duration_since(Instant::now());
-            (state.hot(near_limit(count, remaining)), count)
+            let near = state.hot(near_limit(count, remaining));
+            let missed = state.missed(&near);
+            (near, count, missed)
         };
         let price_cutoff = price_deadline(Instant::now(), deadline);
         let (priced, (readings, health_ms)) = tokio::join!(
@@ -1136,6 +1146,7 @@ impl Runtime {
             health_ms,
             near: count,
             selected: near.len(),
+            missed,
             failed: 0,
             prices,
             price_failures,
@@ -1273,7 +1284,7 @@ async fn process(
             "block",
             json!({
                 "block": head.number, "recv_delay_ms": recv_delay_ms,
-                "judge_ms": judge_ms, "price_ms": stats.price_ms, "health_ms": stats.health_ms, "near": stats.near, "selected": stats.selected, "failed": stats.failed,
+                "judge_ms": judge_ms, "price_ms": stats.price_ms, "health_ms": stats.health_ms, "near": stats.near, "selected": stats.selected, "missed": stats.missed, "failed": stats.failed,
                 "prices": stats.prices, "price_failures": stats.price_failures,
                 "trial_candidates": trial_candidates, "trial_offered": trial_offered,
                 "trial_pending": trial_pending, "trial_running": trial_running,
@@ -2088,7 +2099,7 @@ mod tests {
                 1,
                 Screen {
                     health: 1.01,
-                    debt_usd: 20. * f64::from(n),
+                    debt_usd: if n == 10 { 600. } else { 20. * f64::from(n) },
                     assets: Vec::new(),
                     debt_assets: Vec::new(),
                 },
@@ -2138,7 +2149,7 @@ mod tests {
             deadline - Duration::from_millis(225)
         );
         assert_eq!(near_limit(17, Duration::from_millis(330)), 17);
-        assert_eq!(near_limit(900, Duration::from_millis(330)), 600);
+        assert_eq!(near_limit(900, Duration::from_millis(330)), 750);
         assert_eq!(near_limit(354, Duration::from_millis(225)), 354);
         assert_eq!(near_limit(500, Duration::ZERO), 0);
     }
@@ -2177,6 +2188,39 @@ mod tests {
     }
 
     #[test]
+    fn overload_keeps_large_debts_every_block_and_rotates_small_ones() {
+        let mut schedule = Schedule::default();
+        let keys: Vec<_> = (1..=10)
+            .map(|id| (Protocol::Aave, Address::with_last_byte(id)))
+            .collect();
+        // Two large debts, checked most recently, and eight small ones.
+        for (i, &key) in keys.iter().enumerate() {
+            let debt_usd = if i < 2 { 600.0 } else { 100.0 };
+            let at = if i < 2 { 100 } else { i as u64 };
+            schedule.record(
+                key,
+                1,
+                at,
+                Screen {
+                    health: 1.01,
+                    debt_usd,
+                    assets: Vec::new(),
+                    debt_assets: Vec::new(),
+                },
+            );
+        }
+        let first = schedule.hot(4);
+        assert!(first.contains(&keys[0]) && first.contains(&keys[1]));
+        assert_eq!(&first[2..], &[keys[2], keys[3]]);
+        assert_eq!(schedule.missed(&first), 0);
+        for &key in &first {
+            schedule.rotate(key, 200);
+        }
+        assert_eq!(&schedule.hot(4)[2..], &[keys[4], keys[5]]);
+        assert_eq!(schedule.missed(&schedule.hot(1)), 1);
+    }
+
+    #[test]
     fn restart_warmup_skipped_degraded_and_follower_gaps_keep_exact_ranges() {
         let dir = std::env::temp_dir().join(format!("task7-gaps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2202,6 +2246,7 @@ mod tests {
                     health_ms: 0,
                     near: 20,
                     selected: 10,
+                    missed: 10,
                     failed: 8,
                     prices: 2,
                     price_failures: 0,
