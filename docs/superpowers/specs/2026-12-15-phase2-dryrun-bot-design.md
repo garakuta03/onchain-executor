@@ -1,6 +1,6 @@
 # フェーズ2 設計: dry-run 清算ボットと読み取り専用 MCP
 
-元資料: [docs/memo.md](../../memo.md)(8 章ステップ 3)、[フェーズ1 総括](../../../verification/reports/summary.md)
+元資料: 企画メモ(削除済み、Git 履歴の `docs/memo.md`)(8 章ステップ 3)、[フェーズ1 総括](../../../verification/reports/summary.md)
 
 「(設計側の判断)」と付いた項目は相談で決めたものではなく、設計側で置いた値です。変えて構いません。
 

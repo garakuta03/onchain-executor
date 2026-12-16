@@ -2,17 +2,22 @@
 
 BSC の Venus Core Pool と Aave V3 を対象にした、フラッシュローン原子清算の実行側リポジトリです。調査・検証は別リポジトリ `onchain` で行います。
 
-## 現在の状態(2026-12-15)
+## 現在の状態(2026-12-16)
 
-**フェーズ1(清算コントラクトと過去ブロックのフォーク検証)は実装と検証が完了しています。**
+**フェーズ4(少額の本番送信)の段階です。** 両コントラクトは BSC にデプロイ済みで、ボットは Docker Compose で `SEND_MODE=live` として稼働しています。送るのは手動で武装している間だけです。この日の 13:34 時点では未武装で、送信の記録はありません。最新の状態は管理画面か MCP の `get_bot_health` で確認します。
 
 | 段階 | 内容 | 状態 |
 |---|---|---|
 | フェーズ1 | 清算コントラクトと、過去ブロックのフォーク検証 | 完了([総括](verification/reports/summary.md)) |
-| フェーズ2 | ドライラン監視ボット、読み取り専用 MCP | 実装済み・常駐中 |
-| それ以降 | 少額実弾 | 未着手 |
+| フェーズ2 | ドライラン監視ボット、読み取り専用 MCP、管理画面 | 完了([24 時間測定](docs/reports/2026-12-16-24h-measurement.md)) |
+| フェーズ3 | 送信の経路と安全装置 | 完了 |
+| フェーズ4 | 少額の本番送信 | 稼働中([確認事項](docs/live-checklist.md)) |
+| フェーズ5 | 先着の改善 | [調査中](docs/phase5-notes.md)。有料サービスは未契約 |
 
-メインネットへのデプロイと実弾送金は **HOLD** です。判定条件は [memo](docs/memo.md) にあります。
+| デプロイ先 | アドレス |
+|---|---|
+| `VenusLiquidator` | `0xFD321132D21F7bf914cA14619eAE13FaF60d883E` |
+| `AaveV3Liquidator` | `0xDCBE626f984Ac777ba76677E65721022dEc213b0` |
 
 ## フォルダ構成
 
@@ -25,10 +30,12 @@ verification/
   cases/                検証対象の JSON
   reports/              検証結果と総括
   logs/                 アクションのログ(Git に入れない)
-bot/                    Rust のドライラン監視ボットと読み取り専用 MCP
-deploy/                 systemd ユーザーサービス
+bot/                    Rust の監視・送信ボット、読み取り専用の MCP と管理画面
+compose*.yaml           本番の常駐構成
+scripts/                更新・切り戻し(deploy.sh)とその試験
+deploy/                 旧 systemd ユニット(切り戻し用)
 state/                  bot.sqlite とログ(Git に入れない)
-docs/                   メモ、設計書、実装計画
+docs/                   運用手順、測定と調査の記録、設計書
 ```
 
 ## 準備
@@ -70,7 +77,7 @@ npm run discover -- enrich --protocol venus --refresh  # 既存の行を再計�
 
 `onchain` の実績を足すときは、`verification/cases/*.json` の `cases` に `{"protocol": "venus", "source": "onchain", "txHash": "0x..."}` の行を追加して `enrich` を実行します。
 
-## ドライラン監視ボット
+## 監視・送信ボット
 
 ### 準備
 
@@ -133,7 +140,7 @@ bot/target/release/bot backfill
 nice -n 19 cargo test -j 1 --manifest-path bot/Cargo.toml --test fork_send -- --ignored --test-threads=1
 ```
 
-解除コマンドと今後の作業は[本番送信前の確認](docs/live-checklist.md)を参照してください。
+武装前の確認と詰まったときの手順は[本番送信の確認と運用手順](docs/live-checklist.md)を参照してください。
 
 送信途中で停止し、起動時に本番送信が `Pending` または `Unknown` の場合は、後からレシートが届いても自動再送・自動解除しません。取引と nonce を確認し、`bot send-release --confirm` で解除してから再起動してください。nonce が未消費の場合やレシートの取得に失敗した場合は解除できません。消費済みでレシートが存在しない場合は、ガス上限分を失敗として計上します。
 
@@ -187,6 +194,13 @@ docker compose up -d --no-build
 docker compose logs -f bot
 ```
 
+起動後は未武装です。状態を確認してから、次のコマンドで武装と解除をします。
+
+```bash
+docker compose exec -T bot bot send-arm --hours 24
+docker compose exec -T bot bot send-disarm
+```
+
 `BOT_STATE_DIR`（既定 `./state`）と `BOT_ENV_FILE`（既定 `./.env`）でマウント元を変更できます。UID/GID の既定はともに 1000 です。実行ユーザーに state の書き込み権限を与えます。MCP とダッシュボードはホストの 127.0.0.1 のみで待ち受けます。
 
 鍵は実行 UID が所有する 0600 以下、ハードリンクなしの通常ファイルにします。bot だけが `/run/secrets/send` に読み取り専用でマウントします。ほかの live 設定は「本番送信（live）」を参照してください。
@@ -211,19 +225,6 @@ ss -H -ltnp '( sport = :8787 or sport = :8788 )'
 
 両ポートが空き、他の bot が停止していることを確認します。旧サービスが同じ DB を参照し、スキーマに対応していることを確認し、ホスト側の設定はまず `SEND_MODE=off` に戻します。旧ユニットが残っていれば `systemctl --user enable --now onchain-bot onchain-mcp` で起動し、`systemctl --user status onchain-bot onchain-mcp` と MCP でブロックの更新を確認します。ダッシュボードは必要に応じて別途起動します。
 
-### systemd で常駐
-
-```bash
-mkdir -p ~/.config/systemd/user
-cp deploy/onchain-bot.service deploy/onchain-mcp.service ~/.config/systemd/user/
-loginctl enable-linger "$USER"
-systemctl --user daemon-reload
-systemctl --user enable --now onchain-bot onchain-mcp
-systemctl --user status onchain-bot onchain-mcp
-```
-
-`loginctl enable-linger` はログアウト後の常駐に必要です。権限が必要な場合は管理者に対象ユーザーの linger 有効化を依頼します。稼働状況と欠落区間は MCP の `get_bot_health` で確認できます。`systemctl --user restart onchain-bot` で再起動したあとも、このツールで稼働状況と再起動時の欠落区間を確認します。SQLite は `state/bot.sqlite`、JSONL ログは `state/logs/` に保存されます。日別集計は `bot/target/release/bot report` で表示でき、JST の集計期間は `--from` と `--to` に `YYYY-MM-DD` で指定できます。
-
 ### 手元の端末から MCP を使う
 
 MCP は `127.0.0.1:8787` で待ち受けます。手元の端末で `<host>` を SSH の接続先に置き換えて実行し、接続を開いたままにします。
@@ -246,7 +247,7 @@ MCP の `get_daily_summary` は、JST 日・プロトコル・借り手ごとに
 
 ### 清算に近い口座と発火見込み
 
-監視プロセスは、HF が 1.10 未満で借入が 500 ドル以上の口座を約 5 秒ごとに DB へ書きます。管理画面は清算ラインの手前(HF 1 以上)を低い順に、続けて HF 1 未満を並べて 20 件(借り手は省略表示)、MCP の `list_near_liquidations` は全アドレスを返します(既定 20 件、最大 1,000 件)。更新が 30 秒より古い一覧は「更新が止まっています」(MCP は `stale`)になります。下落率は `1 - 1/HF` の目安です。
+監視プロセスは、HF が 1.10 未満で借入が 500 ドル以上の口座を約 5 秒ごとに DB へ書きます。並び順は、対象(借入銘柄に対応し、想定の粗利益が最低ラインに届く)の口座が先で、それぞれの中では清算ラインの手前(HF 1 以上)を低い順に、続けて HF 1 未満です。管理画面は 20 件まで(最初の 5 件を表示し、残りは畳む)を担保・借入・あと何%下落・近さ・対象の列で出します。MCP の `list_near_liquidations` は全アドレスを返します(既定 20 件、最大 1,000 件)。更新が 30 秒より古い一覧は「更新が止まっています」(MCP は `stale`)になります。下落率は `1 - 1/HF` の目安です。
 
 `get_liquidation_outlook` と管理画面の「発火見込み」は、直近 7 日のうち停止と再起動を除いた時間で割った 1 日あたりの平均です。清算可能になった口座(起動の時点で清算可能だったものは除く)、対象内の実清算、試行で利益が出た口座を分けて出します。確率ではありません。記録が 1 時間未満の間は平均を出しません。
 
@@ -279,7 +280,7 @@ tailscale serve --bg --https=8443 http://127.0.0.1:8787
 | 5 | 赤字 | 締め切り前に終えた最後の試行が黒字でなかった(理由も残す) |
 | 6 | 間に合った | 締め切り前に終えた最後の試行が黒字 |
 
-「間に合った」は実際に先着できた証拠ではありません。リアルタイム監視は公開 RPC のみを使い、過去データの収集と照合には NodeReal を使います。常駐ボットはトランザクションを送信しません。
+「間に合った」は実際に先着できた証拠ではありません。リアルタイム監視は公開 RPC のみを使い、過去データの収集と照合には NodeReal を使います。
 
 ## コントラクト
 
@@ -296,6 +297,7 @@ tailscale serve --bg --https=8443 http://127.0.0.1:8787
 
 ## ルール
 
-- 常駐ボットは秘密鍵を扱わず、本番への送信機能はありません。
+- 秘密鍵を読むのは `SEND_MODE=live` の `bot run` だけです。MCP と管理画面は読み取り専用で、鍵を読まず、送信も停止の解除もできません。
+- 鍵はリポジトリ外に置き、ログ・DB・Git に出しません。
 - すべてのアクションをログに残します。API キーと RPC の URL はログに出しません。
 - コミットメッセージは日本語で書きます。
