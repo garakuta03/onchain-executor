@@ -77,6 +77,13 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Accept a forward nonce gap after checking external signer activity.
+    SendRebaseline {
+        #[arg(long)]
+        signer: alloy::primitives::Address,
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Build or resume the Venus and Aave borrower lists.
     Backfill,
     /// Watch new BSC blocks and simulate liquidations.
@@ -183,11 +190,15 @@ async fn main() -> Result<()> {
         Command::Report { from, to } => return owner_report(&state, from, to),
 
         Command::SendReset => return Store::open(state.join("bot.sqlite"))?.reset_failures(),
+        Command::SendRebaseline { signer, confirm } => {
+            let store = Store::open(state.join("bot.sqlite"))?;
+            return bot::send::rebaseline(&store, signer, confirm).await;
+        }
         Command::SendRelease { confirm } => {
             let store = Store::open(state.join("bot.sqlite"))?;
             let (id, signer, nonce) = store.unresolved_send()?.context("no unresolved send")?;
             let chain = if store.is_live_send(id)? {
-                bot::send::live_nonce(signer).await?
+                return bot::send::release_live(&store, confirm).await;
             } else {
                 let rpc = Rpc::public(
                     PUBLIC_RPC_URLS.map(String::from).to_vec(),
@@ -510,19 +521,40 @@ fn parse_head(value: &Value) -> Result<Head> {
 }
 
 async fn ntp() -> Result<String> {
+    check_ntp("timedatectl").await
+}
+
+async fn check_ntp(program: &str) -> Result<String> {
     let output = time::timeout(
         WS_TIMEOUT,
-        tokio::process::Command::new("timedatectl")
+        tokio::process::Command::new(program)
             .args(["show", "-p", "NTPSynchronized"])
             .kill_on_drop(true)
             .output(),
     )
     .await
-    .context("timedatectl timed out")??;
+    .context("timedatectl timed out")?;
+    let output = match output {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok("timedatectl unavailable. Check NTP synchronization on the host.".into());
+        }
+        result => result?,
+    };
     ensure!(output.status.success(), "timedatectl failed");
     ensure!(
         std::str::from_utf8(&output.stdout)?.trim() == "NTPSynchronized=yes",
         "NTP is unsynchronized"
     );
     Ok("synchronized".into())
+}
+
+#[tokio::test]
+async fn doctor_reports_missing_ntp_tool_without_failing() -> Result<()> {
+    assert!(
+        check_ntp("/nonexistent/timedatectl")
+            .await?
+            .contains("host")
+    );
+    assert!(check_ntp("/bin/false").await.is_err());
+    Ok(())
 }

@@ -69,6 +69,7 @@ struct Fake {
     calls: usize,
     broadcasts: usize,
     receipt: Value,
+    receipt_errors: usize,
     remove_arm: Option<PathBuf>,
 }
 struct Harness {
@@ -178,7 +179,27 @@ impl Harness {
                     }
                     json!(keccak256(p[0].as_str().unwrap().parse::<Bytes>().unwrap()))
                 }
-                "eth_getTransactionReceipt" => s.receipt.clone(),
+                "eth_blockNumber" => {
+                    assert!(s.calls > 0);
+                    if s.fail == "head" {
+                        bail!("head unavailable")
+                    }
+                    json!(if s.fail == "lag" { "0xc" } else { "0xa" })
+                }
+                "eth_getTransactionReceipt" => {
+                    if s.receipt_errors > 0 {
+                        s.receipt_errors -= 1;
+                        if s.receipt_errors % 2 == 1 {
+                            bail!("transport")
+                        }
+                        return Ok(json!({"id":1,"error":"temporarily unavailable"}));
+                    }
+                    let mut receipt = s.receipt.clone();
+                    if receipt.is_object() && receipt.get("transactionHash").is_none() {
+                        receipt["transactionHash"] = p[0].clone();
+                    }
+                    receipt
+                }
                 _ => panic!("unexpected request"),
             };
             Ok(json!({"id":1,"result":result}))
@@ -340,6 +361,7 @@ async fn armed_success_then_restart_checks_latest_and_pending() -> Result<()> {
         .abi_encode();
     h.rpc.lock().unwrap().receipt = json!({"status":"0x1","gasUsed":"0x1234","logs":[{
         "address":Address::with_last_byte(1),"topics":[LiquidationExecuted::SIGNATURE_HASH,B256::ZERO],"data":Bytes::from(data)}]});
+    h.rpc.lock().unwrap().receipt_errors = 2;
     assert_eq!(sender.settle(id).await?, Status::Success);
     let store = Store::open_readonly(h.db())?;
     assert_eq!(stats::recent_sends(&store, 1)?["sends"][0]["profit"], "42");
@@ -421,9 +443,20 @@ async fn interrupted_broadcast_requires_release_even_with_late_receipt() -> Resu
         assert!(stats::health(&store, now_ms())?.send.disabled);
         assert_eq!(sender.submit(candidate(), 10).await?, Submitted::Shadow);
     }
-    store.release_send(id)?;
+    assert!(store.release_send(id).is_err());
+    let sender = h.open(Notifier::default()).await?;
+    sender
+        .chain
+        .as_ref()
+        .unwrap()
+        .transport
+        .release(store.connection(), true)
+        .await?;
+    let ctx = context(store.connection(), now_ms(), Address::ZERO)?;
+    assert_eq!(ctx.consecutive_failures, 1);
+    assert_eq!(ctx.failed_gas_usd, 2.5 * 4660. / 100000.);
     let _sender = h.open(Notifier::default()).await?;
-    assert_eq!(status()?, "Released");
+    assert_eq!(status()?, "Reverted");
     assert!(!stats::health(&store, now_ms())?.send.disabled);
     assert_eq!(h.rpc.lock().unwrap().broadcasts, 1);
     Ok(())
@@ -451,9 +484,22 @@ async fn pending_without_receipt_requires_manual_release_even_if_nonce_passed() 
             "Unknown"
         );
     }
-    store.release_send(id)?;
+    let rpc = &sender.chain.as_ref().unwrap().transport;
+    let db = store.connection();
+    assert!(rpc.rebaseline(db, h.key.address(), true).await.is_err());
+    assert!(rpc.release(db, false).await.is_err());
+    h.rpc.lock().unwrap().nonce = 0;
+    assert!(rpc.release(db, true).await.is_err());
+    h.rpc.lock().unwrap().nonce = 1;
+    h.rpc.lock().unwrap().receipt_errors = 1;
+    assert!(rpc.release(db, true).await.is_err());
+    assert!(stuck(db)?.is_some());
+    rpc.release(db, true).await?;
+    let ctx = context(db, now_ms(), Address::ZERO)?;
+    assert_eq!(ctx.consecutive_failures, 1);
+    assert_eq!(ctx.failed_gas_usd, 3.);
     let logs = actions(&h.dir)?;
-    for status in ["Pending", "Unknown", "Released"] {
+    for status in ["Pending", "Unknown", "Reverted"] {
         assert_eq!(
             logs.iter()
                 .filter(|v| v["input"]["id"] == id && v["input"]["status"] == status)
@@ -547,4 +593,86 @@ fn repay_cap_preserves_one_token_unit_above_float_precision() {
     assert_eq!(live_caps(&Limits::default(), &c), Ok(()));
     c.repay += U256::ONE;
     assert_eq!(live_caps(&Limits::default(), &c), Err(Skip::RepayCap));
+}
+
+#[tokio::test]
+async fn final_head_after_simulation_blocks_stale_or_unverifiable_send() -> Result<()> {
+    let h = Harness::new("final-head");
+    let sender = h.open(Notifier::default()).await?;
+    arm(&h.dir, 1)?;
+    h.rpc.lock().unwrap().fail = "lag";
+    assert_eq!(
+        sender.submit(candidate(), 10).await?,
+        Submitted::Skipped(Skip::Lag)
+    );
+    h.rpc.lock().unwrap().fail = "";
+    let sample = std::cell::Cell::new(10);
+    assert_eq!(
+        sender
+            .submit_with_head(candidate(), || sample.replace(12))
+            .await?,
+        Submitted::Skipped(Skip::Lag)
+    );
+    h.rpc.lock().unwrap().fail = "head";
+    assert!(sender.submit(candidate(), 10).await.is_err());
+    assert_eq!(h.rpc.lock().unwrap().broadcasts, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_validates_receipt_and_baseline_is_scoped_to_last_send() -> Result<()> {
+    let h = Harness::new("baseline");
+    let sender = h.open(Notifier::default()).await?;
+    arm(&h.dir, 1)?;
+    let Submitted::Sent { id, tx_hash } = sender.submit(candidate(), 10).await? else {
+        panic!()
+    };
+    let store = Store::open(h.db())?;
+    let db = store.connection();
+    let rpc = &sender.chain.as_ref().unwrap().transport;
+    let signer = h.key.address();
+    h.rpc.lock().unwrap().nonce = 1;
+    h.rpc.lock().unwrap().receipt =
+        json!({"transactionHash":B256::ZERO,"status":"0x0","gasUsed":"0x10"});
+    assert!(rpc.release(db, true).await.is_err());
+    assert!(stuck(db)?.is_some());
+    let data = (
+        Address::ZERO,
+        Address::ZERO,
+        U256::ONE,
+        U256::ONE,
+        U256::ONE,
+        U256::from(99),
+    )
+        .abi_encode();
+    h.rpc.lock().unwrap().receipt = json!({"transactionHash":tx_hash,"status":"0x1","gasUsed":"0x1234","logs":[{
+        "address":Address::with_last_byte(1),"topics":[LiquidationExecuted::SIGNATURE_HASH,B256::ZERO],"data":Bytes::from(data)}]});
+    rpc.release(db, true).await?;
+    assert!(db.query_row(
+        "SELECT status='Success' AND profit='99' AND failed_gas_usd IS NULL FROM sends WHERE id=?",
+        [id],
+        |r| r.get::<_, bool>(0)
+    )?);
+    h.rpc.lock().unwrap().nonce = 3;
+    assert!(h.open(Notifier::default()).await?.live.unwrap().disabled);
+    assert!(rpc.rebaseline(db, signer, false).await.is_err());
+    h.rpc.lock().unwrap().pending = Some(4);
+    assert!(rpc.rebaseline(db, signer, true).await.is_err());
+    assert_eq!(expected_nonce(db, signer)?, Some((id, 1)));
+    h.rpc.lock().unwrap().pending = None;
+    rpc.rebaseline(db, signer, true).await?;
+    assert_eq!(expected_nonce(db, signer)?, Some((id, 3)));
+    let restarted = h.open(Notifier::default()).await?;
+    assert!(!restarted.live.as_ref().unwrap().disabled);
+    let mut c = candidate();
+    c.borrower = Address::with_last_byte(4);
+    let Submitted::Sent { id: next, .. } = restarted.submit(c, 10).await? else {
+        panic!()
+    };
+    h.rpc.lock().unwrap().receipt = json!({"status":"0x0","gasUsed":"0x10"});
+    assert_eq!(restarted.settle(next).await?, Status::Reverted);
+    assert_eq!(expected_nonce(db, signer)?, Some((next, 4)));
+    h.rpc.lock().unwrap().nonce = 2;
+    assert!(rpc.rebaseline(db, signer, true).await.is_err());
+    Ok(())
 }

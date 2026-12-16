@@ -115,6 +115,8 @@ bot/target/release/bot backfill
 | `SEND_MAX_GAS_GWEI` | ガス価格の上限（既定 3 Gwei） |
 | `WEBHOOK_URL` | 任意。Discord の Webhook（送信結果・停止・異常・毎朝のまとめ） |
 
+`bot run` は毎回、起動時に `state/ARMED` を削除します。削除できなければ起動を中止します。shadow で作ったファイルを引き継がないため、クラッシュ後の自動再起動でも武装は解除されます。live の起動と正常性を確認してから手動で武装してください。
+
 送るのは `bot send-arm --hours N`（1〜72）で武装している間だけです。武装していない・期限切れ・`bot send-disarm` 後は、`Shadow` と同じく記録だけです。`state/STOP` は常に最優先です。送信前に `eth_call` で再シミュレーションし、失敗したら送りません。起動時に保存済みの nonce とチェーンの nonce が食い違う、または未確定の送信が残っているときは、再起動するまで送りません。
 
 `state/STOP` があるとき、未確定の送信があるとき、試行から 2 ブロック以上進んだとき、同じ借り手への送信判断から 60 秒未満のとき、必要な価格やガス見積もりがないときも見送ります。MCP の `get_bot_health` の `send` で状態を、`list_recent_sends` で直近の記録とその範囲の理由別件数を確認できます（既定 20 件、最大 1,000 件）。同じ借り手・同じ理由の見送りは 60 秒間に 1 行まで記録します。
@@ -127,7 +129,9 @@ nice -n 19 cargo test -j 1 --manifest-path bot/Cargo.toml --test fork_send -- --
 
 解除コマンドと今後の作業は[本番送信前の確認](docs/live-checklist.md)を参照してください。
 
-送信途中で停止し、起動時に本番送信が `Pending` または `Unknown` の場合は、後からレシートが届いても自動再送・自動解除しません。取引と nonce を確認し、`bot send-release --confirm` で解除してから再起動してください。
+送信途中で停止し、起動時に本番送信が `Pending` または `Unknown` の場合は、後からレシートが届いても自動再送・自動解除しません。取引と nonce を確認し、`bot send-release --confirm` で解除してから再起動してください。nonce が未消費の場合やレシートの取得に失敗した場合は解除できません。消費済みでレシートが存在しない場合は、ガス上限分を失敗として計上します。
+
+同じ署名アドレスから別の取引を行い、未解決の送信がなくても nonce が先に進んだ場合は、[nonce の再設定手順](docs/live-checklist.md#nonce-の再設定)に従います。
 
 ### 履歴と CSV 出力
 
@@ -150,14 +154,28 @@ USD 金額は送信判断時の価格に基づく推定値で、会計上の確�
 
 ### Docker Compose で常駐・更新
 
-Linux のホスト上で、上の手順で `.env` と `forge build` 済みの `out/` を用意します。systemd 版との二重起動は避けてください。リポジトリ直下で実行します。
+Linux のホスト上で、上の手順で `.env` と `forge build` 済みの `out/` を用意します。リポジトリ直下で実行します。
+
+旧 systemd ユーザーサービスから初めて移行するときは、まず次のコマンドで停止し、自動起動も無効にします。
+
+```bash
+systemctl --user disable --now onchain-bot onchain-mcp
+```
+
+手動起動した bot や、8787・8788 番を使う別の MCP・ダッシュボードも停止します。次のコマンドで両ポートの待ち受けがないこと（出力なし）を確認してください。エラーや出力があれば、解消するまで先に進みません。
+
+```bash
+ss -H -ltnp '( sport = :8787 or sport = :8788 )'
+```
+
+本番送信時は以下の操作と更新の前に `export COMPOSE_FILE=compose.yaml:compose.live.yaml` を実行し、`SEND_KEY_HOST_FILE` にリポジトリ外の鍵の絶対パスを export します。
 
 ```bash
 export COMPOSE_DISABLE_ENV_FILE=1
 export BOT_UID="$(id -u)" BOT_GID="$(id -g)" BOT_TAG="$(git rev-parse --short HEAD)"
 mkdir -p state
-docker compose build bot
-docker compose run --rm bot backfill  # 初回のみ
+docker compose build --build-arg "GIT_SHA=$(git rev-parse HEAD)" bot
+docker compose run --rm bot backfill  # 未実施の場合のみ
 docker compose run --rm bot send-disarm
 docker compose up -d --no-build
 docker compose logs -f bot
@@ -165,11 +183,27 @@ docker compose logs -f bot
 
 `BOT_STATE_DIR`（既定 `./state`）と `BOT_ENV_FILE`（既定 `./.env`）でマウント元を変更できます。UID/GID の既定はともに 1000 です。実行ユーザーに state の書き込み権限を与えます。MCP とダッシュボードはホストの 127.0.0.1 のみで待ち受けます。
 
-本番送信時だけ、上の操作と更新の前に `export COMPOSE_FILE=compose.yaml:compose.live.yaml` を実行し、`SEND_KEY_HOST_FILE` にリポジトリ外の鍵の絶対パスを export します。鍵は実行 UID が所有する 0600 以下、ハードリンクなしの通常ファイルにします。bot だけが `/run/secrets/send` に読み取り専用でマウントします。ほかの live 設定は「本番送信（live）」を参照してください。
+鍵は実行 UID が所有する 0600 以下、ハードリンクなしの通常ファイルにします。bot だけが `/run/secrets/send` に読み取り専用でマウントします。ほかの live 設定は「本番送信（live）」を参照してください。
 
-更新は変更をコミットした状態で `scripts/deploy.sh` を実行します。送信を解除し、未解決の送信があれば中止します。バックアップ後に短縮 SHA でビルドし、切り替え後 120 秒以内に新しいブロック行を確認できなければ旧イメージに戻します。手動で戻す場合は `scripts/deploy.sh --rollback <タグ>` を使います。直前のタグは `state/previous-tag` に保存されます。旧イメージは残し、**DB スキーマの変更は旧版と互換性のある追加だけ**にします。以後の Compose 操作では稼働中のタグに `BOT_TAG` を合わせます。更新・切り戻し後は状態を確認し、必要な場合だけ手動で再度 arm します。
+コンテナには `timedatectl` がないため、`bot doctor` だけでは時刻同期を確認できません。ホストで `timedatectl show -p NTPSynchronized` の結果が `NTPSynchronized=yes` であることと、`timedatectl timesync-status` のオフセットを確認します。
+
+更新は変更をコミットした状態で `scripts/deploy.sh` を実行します。稼働中の bot に鍵のマウントがあり、上記の Compose ファイル指定や鍵のパスが一致しなければ、停止前に中止します。武装を解除し、未解決の送信があれば中止します。バックアップ後に短縮 SHA でビルドし、切り替え後 120 秒以内に新しいブロック行と bot・mcp・dashboard の稼働を確認できなければ旧イメージに戻し、復旧後も同じ検査を行います。復旧失敗時は武装せず、各サービスのログとブロックの進みを確認します。手動で戻す場合は `scripts/deploy.sh --rollback <タグ>` を使います。直前のタグは `state/previous-tag` に保存されます。旧イメージは残し、**DB スキーマの変更は旧版と互換性のある追加だけ**にします。以後の Compose 操作では稼働中のタグに `BOT_TAG` を合わせます。更新・切り戻し後は状態を確認し、必要な場合だけ手動で再度 arm します。
 
 `bot run` は直近の保存から 24 時間ごと（未保存なら起動時）にバックアップします。手動では `docker compose exec bot bot backup` を実行します。`state/backups/` に UTC 日時付きで検査済みの直近 7 件を保存します。復元時は送信を解除し、全サービスを停止してから、現在の `bot.sqlite` と同名の `-wal`、`-shm` があれば一緒に別の場所へ退避します。実行ユーザーで `install -m 600 state/backups/<保存名> state/bot.sqlite` を実行し、`docker compose up -d --no-build` で起動します。復元時点以後の送信履歴が失われるため、再度 arm する前にチェーン上の取引と nonce を照合します。
+
+### Compose から旧 systemd 版に戻す場合
+
+同じ Compose 設定で次を順に実行します。途中で失敗したら中断してください。未解決の送信は切り戻し前に照合します。
+
+```bash
+docker compose exec -T bot bot send-disarm
+docker compose stop bot
+docker compose run --rm --no-deps bot check-sends
+docker compose down
+ss -H -ltnp '( sport = :8787 or sport = :8788 )'
+```
+
+両ポートが空き、他の bot が停止していることを確認します。旧サービスが同じ DB を参照し、スキーマに対応していることを確認し、ホスト側の設定はまず `SEND_MODE=off` に戻します。旧ユニットが残っていれば `systemctl --user enable --now onchain-bot onchain-mcp` で起動し、`systemctl --user status onchain-bot onchain-mcp` と MCP でブロックの更新を確認します。ダッシュボードは必要に応じて別途起動します。
 
 ### systemd で常駐
 

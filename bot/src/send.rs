@@ -14,7 +14,7 @@ pub(crate) use records::context;
 use records::{record, release, reset, stuck};
 use rusqlite::params;
 pub(crate) use sender::LiveConfig;
-pub use sender::{Sender, Submitted, live_nonce};
+pub use sender::{Sender, Submitted, rebaseline, release_live};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendMode {

@@ -83,7 +83,7 @@ pub fn stuck(db: &Connection) -> Result<Option<(i64, Address, u64)>> {
 pub fn release(db: &Connection, id: i64) -> Result<()> {
     anyhow::ensure!(
         db.execute(
-            "UPDATE sends SET status='Released' WHERE id=? AND status IN ('Pending','Unknown')",
+            "UPDATE sends SET status='Released' WHERE id=? AND mode='fork' AND status IN ('Pending','Unknown')",
             [id]
         )? == 1,
         "no matching unresolved send"
@@ -114,7 +114,7 @@ pub(super) fn outcome(db: &Connection, logger: &Logger, id: i64, status: Status)
     use serde_json::json;
 
     let input = db.query_row(
-        "SELECT mode,block,protocol,borrower,nonce,tx_hash,gas_used,gross_usd,gas_usd,failed_gas_usd
+        "SELECT mode,block,protocol,borrower,nonce,tx_hash,gas_used,gross_usd,gas_usd,failed_gas_usd,reason
          FROM sends WHERE id=?",
         [id],
         |r| {
@@ -131,7 +131,7 @@ pub(super) fn outcome(db: &Connection, logger: &Logger, id: i64, status: Status)
                 "gas_usd": r.get::<_, Option<f64>>(8)?,
                 "failed_gas_usd": r.get::<_, Option<f64>>(9)?,
                 "status": format!("{status:?}"),
-                "reason": null,
+                "reason": r.get::<_, Option<String>>(10)?,
             }))
         },
     );

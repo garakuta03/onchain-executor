@@ -961,6 +961,9 @@ CREATE TABLE IF NOT EXISTS price_history (
 );
 CREATE INDEX IF NOT EXISTS price_history_latest ON price_history(protocol,asset,id);
 
+CREATE TABLE IF NOT EXISTS send_baseline(
+ signer BLOB PRIMARY KEY, last_id INTEGER NOT NULL, nonce INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS send_live(singleton INTEGER PRIMARY KEY CHECK(singleton=1),balance_warning INTEGER NOT NULL,disabled INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS send_runtime(singleton INTEGER PRIMARY KEY CHECK(singleton=1),mode TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (

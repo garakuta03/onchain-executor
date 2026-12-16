@@ -111,13 +111,112 @@ impl Transport {
     }
 }
 
-pub async fn live_nonce(signer: Address) -> Result<u64> {
-    let rpc = endpoint(&env_file()?)?;
-    rpc.verify_chain().await?;
-    quantity(
-        &rpc.call("eth_getTransactionCount", json!([signer, "latest"]))
-            .await?,
-    )
+impl Transport {
+    async fn count(&self, signer: Address, tag: &str) -> Result<u64> {
+        quantity(
+            &self
+                .call("eth_getTransactionCount", json!([signer, tag]))
+                .await?,
+        )
+    }
+
+    async fn release(&self, db: &Connection, confirm: bool) -> Result<()> {
+        self.verify_chain().await?;
+        let (id, signer, nonce) = stuck(db)?.context("no unresolved send")?;
+        ensure!(
+            db.query_row("SELECT mode='live' FROM sends WHERE id=?", [id], |r| r
+                .get::<_, bool>(0))?,
+            "expected live send"
+        );
+        let latest = self.count(signer, "latest").await?;
+        println!("Send {id}, stored nonce {nonce}, chain nonce {latest}");
+        ensure!(latest > nonce, "nonce not consumed");
+        ensure!(confirm, "review the nonces and pass --confirm to release");
+        let logger = Logger::new(
+            &Path::new(db.path().context("missing database path")?).with_file_name("logs"),
+            vec![],
+        );
+        let (status, _) = resolve(db, &logger, self, id, signer, true)
+            .await?
+            .context("missing outcome")?;
+        println!("Send {id} recorded as {status:?}");
+        Ok(())
+    }
+
+    async fn rebaseline(&self, db: &Connection, signer: Address, confirm: bool) -> Result<()> {
+        ensure!(stuck(db)?.is_none(), "unresolved send");
+        let old = expected_nonce(db, signer)?.context("no live send for signer")?;
+        self.verify_chain().await?;
+        let latest = self.count(signer, "latest").await?;
+        println!(
+            "Signer {signer}, expected nonce {}, chain nonce {latest}",
+            old.1
+        );
+        ensure!(
+            self.count(signer, "pending").await? == latest,
+            "pending nonce mismatch"
+        );
+        ensure!(latest > old.1, "expected a forward nonce gap");
+        ensure!(
+            confirm,
+            "review the nonces and pass --confirm to rebaseline"
+        );
+        let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        ensure!(
+            stuck(&tx)?.is_none() && expected_nonce(&tx, signer)? == Some(old),
+            "send history changed"
+        );
+        tx.execute(
+            "INSERT OR REPLACE INTO send_baseline(signer,last_id,nonce) VALUES(?,?,?)",
+            params![signer.as_slice(), old.0, i64::try_from(latest)?],
+        )?;
+        tx.commit()?;
+        println!("Nonce baseline updated. Restart the bot before arming.");
+        Ok(())
+    }
+}
+
+pub async fn release_live(store: &Store, confirm: bool) -> Result<()> {
+    endpoint(&env_file()?)?
+        .release(store.connection(), confirm)
+        .await
+}
+
+pub async fn rebaseline(store: &Store, signer: Address, confirm: bool) -> Result<()> {
+    endpoint(&env_file()?)?
+        .rebaseline(store.connection(), signer, confirm)
+        .await
+}
+
+// A manual baseline expires as soon as this signer sends again.
+fn expected_nonce(db: &Connection, signer: Address) -> Result<Option<(i64, u64)>> {
+    let last = db
+        .query_row(
+            "SELECT s.id,s.nonce,s.status,b.nonce FROM sends s
+         LEFT JOIN send_baseline b ON b.signer=s.signer AND b.last_id=s.id
+         WHERE s.mode='live' AND s.signer=? AND s.nonce IS NOT NULL ORDER BY s.id DESC LIMIT 1",
+            [signer.as_slice()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    last.map(|(id, n, status, baseline)| {
+        ensure!(
+            matches!(status.as_str(), "Released" | "Success" | "Reverted"),
+            "invalid previous send"
+        );
+        let next = u64::try_from(n)? + 1;
+        let expected = baseline.map(u64::try_from).transpose()?.unwrap_or(next);
+        ensure!(expected >= next, "invalid nonce baseline");
+        Ok((id, expected))
+    })
+    .transpose()
 }
 
 struct Expected {
@@ -292,23 +391,10 @@ impl Sender {
                 .call("eth_getTransactionCount", json!([signer, "pending"]))
                 .await?,
         )?;
-        let last = db
-            .query_row(
-                "SELECT nonce,status FROM sends
-             WHERE mode='live' AND signer=? AND nonce IS NOT NULL ORDER BY id DESC LIMIT 1",
-                [signer.as_slice()],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
         let unresolved = stuck(&db)?.is_some();
         live.disabled = unresolved
             || pending != nonce
-            || last.is_some_and(|(n, status)| {
-                let Ok(n) = u64::try_from(n) else { return true };
-                !(status == "Released" && n == nonce
-                    || matches!(status.as_str(), "Released" | "Success" | "Reverted")
-                        && n.checked_add(1) == Some(nonce))
-            });
+            || expected_nonce(&db, signer)?.is_some_and(|(_, expected)| expected != nonce);
         let logger = Logger::new(&self.db.with_file_name("logs"), vec![]);
         if warning {
             logger.log("send", "balance_above_200_usd", json!({}), None);

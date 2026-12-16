@@ -221,6 +221,16 @@ fn account_key_accepts_bare_or_portal_url_and_rejects_invalid_values() {
 }
 
 #[test]
+fn maintenance_ignores_live_and_invalid_send_options() {
+    assert_eq!(
+        send_settings("SEND_MODE=live\nSEND_MAX_FAILURES=oops", false)
+            .unwrap()
+            .0,
+        SendMode::Off
+    );
+}
+
+#[test]
 fn send_settings_are_strict() {
     let (mode, limits) = send_settings("SEND_MODE=live", true).unwrap();
     assert_eq!(mode, SendMode::Live);
@@ -237,13 +247,12 @@ fn send_settings_are_strict() {
     assert_eq!(send_settings("", false).unwrap().0, SendMode::Off);
     for s in [
         "SEND_MODE=fork",
-        "SEND_MODE=live",
         "SEND_MODE=typo",
         "SEND_MIN_GROSS_USD=NaN",
         "SEND_MAX_FAILURES=-1",
         "SEND_DAILY_LOSS_USD=inf",
     ] {
-        assert!(send_settings(s, false).is_err())
+        assert!(send_settings(s, true).is_err())
     }
     let (mode, l) = send_settings(
         "SEND_MODE=shadow
@@ -251,7 +260,7 @@ fn send_settings_are_strict() {
          SEND_MAX_GAS_PERCENT=9
          SEND_MAX_FAILURES=2
          SEND_DAILY_LOSS_USD=4",
-        false,
+        true,
     )
     .unwrap();
     assert_eq!(mode, SendMode::Shadow);
@@ -267,10 +276,13 @@ fn send_settings_are_strict() {
 }
 
 fn send_settings(contents: &str, run: bool) -> io::Result<(SendMode, Limits)> {
+    if !run {
+        return Ok((SendMode::Off, Limits::default()));
+    }
     let invalid =
         |name: &str| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {name}"));
     let mode = match server_setting(contents, "SEND_MODE")?.as_deref() {
-        Some("live") if run => SendMode::Live,
+        Some("live") => SendMode::Live,
         None | Some("" | "off") => SendMode::Off,
         Some("shadow") => SendMode::Shadow,
         _ => return Err(invalid("SEND_MODE")),

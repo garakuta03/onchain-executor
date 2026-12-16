@@ -463,11 +463,12 @@ fn outcome(records: &[TrialRecord]) -> Outcome {
 async fn submit_best<'a>(
     sender: Option<&'a Sender>,
     records: &[TrialRecord],
-    head: u64,
+    head: impl Fn() -> u64,
 ) -> Result<Option<(&'a Sender, i64)>> {
     if let Some(sender) = sender
         && let Some(rec) = best(records).filter(|r| r.net_usd.is_some_and(|n| n > 0.))
-        && let Submitted::Sent { id, .. } = sender.submit(Candidate::from(rec), head).await?
+        && let Submitted::Sent { id, .. } =
+            sender.submit_with_head(Candidate::from(rec), head).await?
     {
         return Ok(Some((sender, id)));
     }
@@ -508,7 +509,7 @@ pub(super) async fn run(
         }
         tokio::select! {
             Some(Completed {job, cache, outcome, records, elapsed, exclusions}) = running.next() => {
-                let head = latest.borrow().as_ref().map_or(0, |(_, h)| h.number);
+                let head = || latest.borrow().as_ref().map_or(0, |(_, h)| h.number);
                 match submit_best(sender, &records, head).await {
                     Ok(Some((sender, id))) => receipts.push(sender.settle(id)),
                     Ok(None) => {},
@@ -825,7 +826,7 @@ async fn only_shadow_records_best_profitable_trial() -> Result<()> {
     let mut worse = rec.clone();
     worse.net_usd = Some(1.);
     let records = [worse, rec];
-    submit_best(None, &records, 5).await?;
+    submit_best(None, &records, || 5).await?;
     let count = || {
         store
             .connection()
@@ -833,7 +834,7 @@ async fn only_shadow_records_best_profitable_trial() -> Result<()> {
     };
     assert_eq!(count()?, 0);
     let sender = Sender::shadow(&db, &dir.join("STOP"), Default::default())?;
-    submit_best(Some(&sender), &records, 5).await?;
+    submit_best(Some(&sender), &records, || 5).await?;
     assert_eq!(count()?, 1);
     assert_eq!(
         store

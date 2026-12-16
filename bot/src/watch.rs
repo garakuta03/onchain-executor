@@ -1352,7 +1352,9 @@ async fn telemetry(runtime: &Runtime, probes: &[(&str, Rpc)]) -> Result<()> {
             &runtime.logger,
             "ntp",
             json!({"offset": offset}),
-            offset.is_none().then_some("NTP offset unavailable"),
+            offset
+                .is_none()
+                .then_some("NTP offset unavailable; check synchronization on the host"),
         );
         runtime.flush_usage(probes)?;
     }
@@ -1449,6 +1451,7 @@ fn termination_signal() -> std::io::Result<tokio::signal::unix::Signal> {
 /// Optional feed of observed block numbers for the liquidation matcher. Consumers
 /// should fill gaps by number, including when a broadcast receiver reports lag.
 pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>) -> Result<()> {
+    crate::send::disarm(&cfg.state_dir)?;
     let logger = Logger::background(&cfg.log_dir, cfg.archive_rpc_url.iter().cloned().collect())?;
     let db = cfg.state_dir.join("bot.sqlite");
     let runtime = Runtime::new(&db, logger, cfg.archive_rpc_url.clone())?;
@@ -1555,14 +1558,7 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let db_history = db.clone();
     let history_logger = runtime.logger.clone();
     let writer = tokio::task::spawn_blocking(move || {
-        if let Err(error) = history::write(&db_history, history_rx) {
-            log(
-                &history_logger,
-                "price_history",
-                json!({}),
-                Some(&error.to_string()),
-            );
-        }
+        history::write(&db_history, history_rx, &history_logger);
     });
     log(&runtime.logger, "start", json!({}), None);
     // Capture both hints before receive_heads closes opportunities or publish_near
@@ -1621,6 +1617,26 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
 mod tests {
     use super::*;
     use alloy::primitives::B256;
+
+    #[tokio::test]
+    async fn startup_revokes_old_arm_before_backfill_checks() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("startup-arm-{}", std::process::id()));
+        crate::send::arm(&dir, 1)?;
+        let cfg = Config {
+            state_dir: dir.clone(),
+            log_dir: dir.join("logs"),
+            out_dir: dir.join("out"),
+            send: (crate::send::SendMode::Live, crate::send::Limits::default()),
+            live: None,
+            webhook: None,
+            archive_rpc_url: None,
+            nodereal_account_api_key: None,
+        };
+        assert!(run(cfg).await.is_err());
+        assert!(!dir.join("ARMED").try_exists()?);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn watchdog_and_jst_summary_boundaries() {

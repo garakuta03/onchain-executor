@@ -23,6 +23,13 @@ compose() { docker compose --env-file /dev/null "$@" 2>/dev/null; }
 maintenance() { compose run --rm --no-deps -T bot "$@"; }
 container=$(compose ps -aq bot) || die 'Cannot inspect Compose project.'
 [[ -n $container ]] || die 'Start the initial Compose deployment first.'
+# Inspect mount metadata only. Both deployment and recovery must preserve the bind.
+mounted=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/run/secrets/send"}}{{.Source}}{{end}}{{end}}' "$container" 2>/dev/null) ||
+    die 'Cannot inspect bot mounts.'
+if [[ -n $mounted ]]; then
+    [[ ${COMPOSE_FILE:-} == compose.yaml:compose.live.yaml && ${SEND_KEY_HOST_FILE:-} == "$mounted" ]] ||
+        die 'Live key mounted. Export COMPOSE_FILE=compose.yaml:compose.live.yaml and the original SEND_KEY_HOST_FILE before deploying.'
+fi
 image=$(docker inspect --format '{{.Config.Image}}' "$container" 2>/dev/null)
 previous=${image#onchain-executor:}
 if [[ $image == "$previous" ]] || ! valid_tag "$previous"; then die 'Unexpected bot image.'; fi
@@ -43,13 +50,32 @@ fi
 printf '%s\n' "$previous" > "$state/.previous-tag.tmp"
 mv "$state/.previous-tag.tmp" "$state/previous-tag"
 
-# shellcheck disable=SC2329 # EXIT trap
+healthy() {
+    local baseline=$1 row running deadline=$((SECONDS + 120))
+    while (( SECONDS < deadline )); do
+        if row=$(timeout 10 docker compose --env-file /dev/null exec -T bot bot block-row 2>/dev/null) &&
+            [[ $row =~ ^[0-9]+$ ]] && (( row > baseline )) &&
+            running=$(timeout 10 docker compose --env-file /dev/null ps --services --status running 2>/dev/null) &&
+            grep -qx bot <<<"$running" && grep -qx mcp <<<"$running" && grep -qx dashboard <<<"$running"; then
+            return 0
+        fi
+        sleep 3
+    done
+    return 1
+}
+
 restore_previous() {
     trap - EXIT
     echo 'Deployment failed. Restoring previous image.' >&2
     export BOT_TAG=$previous
-    maintenance send-disarm >/dev/null && compose up -d --no-build >/dev/null ||
-        echo 'Automatic rollback failed. Check the services manually.' >&2
+    local baseline
+    if maintenance send-disarm >/dev/null && compose stop bot >/dev/null &&
+        baseline=$(maintenance block-row) && [[ $baseline =~ ^[0-9]+$ ]] &&
+        compose up -d --no-build >/dev/null && healthy "$baseline"; then
+        echo 'Previous image restored. New block recorded and all services running. Sending remains disarmed.' >&2
+    else
+        echo 'Automatic rollback failed or unhealthy. Check bot block progress, mcp and dashboard manually.' >&2
+    fi
     exit 1
 }
 trap restore_previous EXIT
@@ -61,14 +87,6 @@ before=$(maintenance block-row)
 [[ $before =~ ^[0-9]+$ ]] || die 'Cannot read block baseline.'
 export BOT_TAG=$target
 compose up -d --no-build >/dev/null
-deadline=$((SECONDS + 120))
-while (( SECONDS < deadline )); do
-    if row=$(timeout 10 docker compose --env-file /dev/null exec -T bot bot block-row 2>/dev/null) &&
-        [[ $row =~ ^[0-9]+$ ]] && (( row > before )); then
-        trap - EXIT
-        echo 'New block recorded. Sending remains disarmed.'
-        exit 0
-    fi
-    sleep 3
-done
-die 'No new block within the health check timeout.'
+healthy "$before" || die 'Health check failed. Expected a new block and running bot, mcp and dashboard.'
+trap - EXIT
+echo 'New block recorded and all services running. Sending remains disarmed.'
