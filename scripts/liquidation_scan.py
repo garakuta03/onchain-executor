@@ -36,6 +36,8 @@ SEL = {
     "oracle": "0x7dc0d1d0",
     "idToMarketParams": "0x2c3c9157",
     "isHealthy": "0x2c2c904f",
+    "token0": "0x0dfe1681",
+    "token1": "0xd21220a7",
 }
 ATLAS = "0x21b7d28b882772a1cfe633daee6f42ebb95dec4e"  # Chainlink SVR の入札(BSC)
 WBNB = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
