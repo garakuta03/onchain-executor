@@ -89,6 +89,12 @@ bot/target/release/bot backfill
 
 監視は `forge build` が生成する `out/` の成果物を使います。`backfill` は中断しても続きから実行できます。公開 RPC の継続確認には `bot/target/release/bot doctor --soak` を使います。
 
+### ブロックの受信元
+
+`bot run` は publicnode の WebSocket を購読し、同時に BlockRazor へ `eth_getBlockByNumber` を問い合わせます(次のブロックが出る頃だけ)。同じ番号は先に届いた方を使います。`.env` の `HEAD_POLL=off` で問い合わせを止められます。問い合わせが失敗したときは 60 秒休み、WebSocket はそのまま使います。
+
+操作ログには次を残します。`head`(受け付けたブロックと `source`)、`head_late`(後から届いた方)、`head_poll`(停止と再開)、`head_disconnect`(`covered: true` は問い合わせで受信が続き、欠落にしなかった切断)、`start`(起動時の `head_poll`)、`block`(判定の内訳 `price_ms`・`health_ms`)、`trial_rest`(粗利益が $1 未満で 5 分休ませた口座)。
+
 ### 送信判断の記録
 
 `bot run` の `SEND_MODE` は既定で `off` です。`.env` で `shadow` にすると、借り手ごとに差引利益が最大の黒字試行を判定し、送る場合は `Shadow`、見送る場合は `Skipped` と理由を記録します。`off` と `shadow` は署名も送信も行いません。`fork` は試験専用で `bot run` では受け付けません。`live` は下の「本番送信（live）」の条件をすべて満たしたときだけ起動します。

@@ -1,3 +1,4 @@
+mod heads;
 mod history;
 mod initial;
 mod trials;
@@ -16,6 +17,7 @@ use crate::{
 use alloy::primitives::{Address, U256};
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, future::join_all};
+use heads::receive_heads;
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
@@ -126,111 +128,6 @@ fn price_deadline(now: Instant, deadline: Instant) -> Instant {
 
 fn skipped_block(previous: u64, claimed: u64) -> bool {
     previous > claimed
-}
-
-async fn receive_heads(
-    runtime: &Runtime,
-    latest: watch::Sender<Latest>,
-    blocks: Option<broadcast::Sender<u64>>,
-) -> Result<()> {
-    let store = &runtime.store;
-    let logger = &runtime.logger;
-    let mut tracker = HeadTracker::default();
-    let mut sequence = 0u64;
-    let mut backoff = Duration::from_secs(1);
-    let mut outage = None;
-    loop {
-        let started = now_ms();
-        let disconnect = {
-            let stream = subscribe_observed(WS_URL, "newHeads", || {
-                runtime.rpc.count_request("eth_subscribe")
-            });
-            tokio::pin!(stream);
-            let mut deadline = Instant::now() + Duration::from_millis(STALL_MS);
-            loop {
-                let value = match time::timeout_at(deadline, stream.next()).await {
-                    Ok(Some(Ok(value))) => value,
-                    Ok(Some(Err(error))) => break error.to_string(),
-                    Ok(None) => break "subscription ended".into(),
-                    Err(_) => break "head silence for five seconds".into(),
-                };
-                let head = match Head::parse(&value, now_ms()) {
-                    Ok(head) => head,
-                    Err(error) => {
-                        log(logger, "invalid_head", json!({}), Some(&error.to_string()));
-                        continue;
-                    }
-                };
-                let previous = tracker.last;
-                match tracker.on_head(&head) {
-                    HeadEvent::Stale => continue,
-                    HeadEvent::Gap { from, to } => {
-                        store.record_gap(
-                            previous.unwrap().1,
-                            head.received_ms,
-                            from,
-                            to,
-                            "missing_heads",
-                        )?;
-                        log(
-                            logger,
-                            "missing_heads",
-                            json!({"from": from, "to": to}),
-                            None,
-                        );
-                    }
-                    _ => {}
-                }
-                if let Some(from) = outage.take() {
-                    store.record_gap(
-                        from,
-                        head.received_ms.max(from),
-                        None,
-                        None,
-                        "head_disconnect",
-                    )?;
-                }
-                deadline = Instant::now() + Duration::from_millis(STALL_MS);
-                backoff = Duration::from_secs(1);
-                sequence += 1;
-                log(
-                    logger,
-                    "head",
-                    json!({
-                        "block": head.number, "recv_delay_ms":
-                        i128::from(head.received_ms) - i128::from(head.block_time_ms),
-                    }),
-                    None,
-                );
-                if sequence == 1 {
-                    runtime.start_head(&head)?;
-                } else if sequence.is_multiple_of(4) && !runtime.warmed.get() {
-                    runtime.extend_warmup(head.number, head.received_ms)?;
-                }
-                if let Some(blocks) = &blocks {
-                    let _ = blocks.send(head.number);
-                }
-                let received = head.received_ms;
-                if let Some((old_sequence, old)) = latest.send_replace(Some((sequence, head)))
-                    && skipped_block(old_sequence, runtime.claimed.get())
-                {
-                    runtime.record_skipped(&old, received)?;
-                }
-            }
-        };
-        let detected = now_ms();
-        let from = outage.unwrap_or_else(|| tracker.last.map_or(started, |(_, received)| received));
-        store.record_gap(from.min(detected), detected, None, None, "head_disconnect")?;
-        outage = Some(detected);
-        log(
-            logger,
-            "head_disconnect",
-            json!({"retry_ms": backoff.as_millis()}),
-            Some(&disconnect),
-        );
-        time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
-    }
 }
 
 #[derive(Default)]
@@ -766,6 +663,8 @@ struct Background {
 
 struct Runtime {
     rpc: Rpc,
+    /// Polled for block heads next to the subscription; `None` turns polling off.
+    head_rpc: Option<Rpc>,
     background: Background,
     store: Store,
     logger: Logger,
@@ -787,6 +686,7 @@ impl Runtime {
             })
             .transpose()?;
         Ok(Self {
+            head_rpc: None,
             rpc: public(),
             background: Background {
                 public: public(),
@@ -934,6 +834,7 @@ impl Runtime {
         for rpc in std::iter::once(&self.rpc)
             .chain(std::iter::once(&self.background.public))
             .chain(std::iter::once(self.trial_rpc.as_ref()))
+            .chain(self.head_rpc.iter())
             .chain(probes.iter().map(|(_, rpc)| rpc))
         {
             for (method, count) in rpc.usage() {
@@ -1468,7 +1369,10 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     crate::send::disarm(&cfg.state_dir)?;
     let logger = Logger::background(&cfg.log_dir, cfg.archive_rpc_url.iter().cloned().collect())?;
     let db = cfg.state_dir.join("bot.sqlite");
-    let runtime = Runtime::new(&db, logger, cfg.archive_rpc_url.clone())?;
+    let mut runtime = Runtime::new(&db, logger, cfg.archive_rpc_url.clone())?;
+    runtime.head_rpc = cfg
+        .head_poll
+        .then(|| Rpc::public(vec![PUBLIC_RPC_URLS[0].to_owned()], runtime.logger.clone()));
     let run_id = history::start(&runtime.store, cfg.send)?;
     for protocol in PROTOCOLS {
         runtime
@@ -1574,7 +1478,12 @@ pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>
     let writer = tokio::task::spawn_blocking(move || {
         history::write(&db_history, history_rx, &history_logger);
     });
-    log(&runtime.logger, "start", json!({}), None);
+    log(
+        &runtime.logger,
+        "start",
+        json!({"head_poll": cfg.head_poll}),
+        None,
+    );
     // Capture both hints before receive_heads closes opportunities or publish_near
     // replaces the prior run’s accounts. Only the full borrower scan runs concurrently.
     let started = Instant::now();
@@ -1643,6 +1552,7 @@ mod tests {
             send: (crate::send::SendMode::Live, crate::send::Limits::default()),
             live: None,
             webhook: None,
+            head_poll: false,
             archive_rpc_url: None,
             nodereal_account_api_key: None,
         };

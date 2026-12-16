@@ -15,6 +15,8 @@ pub const MCP_HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
 pub const DEFAULT_MCP_PORT: u16 = 8787;
 
 pub struct Config {
+    /// Poll an HTTP endpoint for block heads next to the subscription.
+    pub head_poll: bool,
     pub(crate) webhook: Option<crate::notify::Webhook>,
     pub(crate) live: Option<crate::send::LiveConfig>,
     pub send: (SendMode, Limits),
@@ -44,6 +46,7 @@ impl Config {
             .transpose()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{err:#}")))?;
         Ok(Self {
+            head_poll: run && head_poll(&contents)?,
             live,
             webhook: server_setting(&contents, "WEBHOOK_URL")?
                 .map(crate::notify::Webhook::parse)
@@ -73,6 +76,17 @@ pub(crate) fn server_setting(contents: &str, name: &str) -> io::Result<Option<St
         Err(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid {name}"),
+        )),
+    }
+}
+
+fn head_poll(contents: &str) -> io::Result<bool> {
+    match server_setting(contents, "HEAD_POLL")?.as_deref() {
+        None | Some("" | "on") => Ok(true),
+        Some("off") => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid HEAD_POLL",
         )),
     }
 }
@@ -228,6 +242,19 @@ fn maintenance_ignores_live_and_invalid_send_options() {
             .0,
         SendMode::Off
     );
+}
+
+#[test]
+fn head_poll_is_strict() {
+    for (contents, expected) in [
+        ("", true),
+        ("HEAD_POLL=", true),
+        ("HEAD_POLL=on", true),
+        ("HEAD_POLL=off", false),
+    ] {
+        assert_eq!(head_poll(contents).unwrap(), expected, "{contents}");
+    }
+    assert!(head_poll("HEAD_POLL=of").is_err());
 }
 
 #[test]
