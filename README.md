@@ -116,6 +116,8 @@ bot/target/release/bot backfill
 
 送信時はガス上限まで使っても粗利益がガス代を上回ることを確認します。`minProfit` はこの上限分のガス代を返済資産に換算し、最小単位に切り上げます。失敗時にはガス代がかかります。
 
+VAI の清算は `SEND_MODE` が何でも送信しません(コントラクトが未デプロイ)。借り手ごとの VAI の最良の試行は、他の送信判断とは別に、モード `shadow` の行として `Shadow` か `Skipped` で記録します。利益は USDT です。
+
 ### 本番送信（live）
 
 `SEND_MODE=live` は少額の本番送信用です。次の項目が1つでも欠けるか照合に失敗すると、起動しません（手順は `docs/live-checklist.md`）。
@@ -276,7 +278,7 @@ tailscale serve --bg --https=8443 http://127.0.0.1:8787
 
 | 順 | 分類 | 条件 |
 |---|---|---|
-| 1 | 対象外 | 借りられない返済資産、VAI、実際の返済額が `MIN_DEBT_USD` 未満、担保不足なしの強制清算(Venus) |
+| 1 | 対象外 | 借りられない返済資産、実際の返済額が `MIN_DEBT_USD` 未満、担保不足なしの強制清算(Venus) |
 | 2 | 同じブロックで決着 | ブロック N−1 の状態では清算可能でなかった(NodeReal で確かめる) |
 | 3 | 見逃し | ボットが N−1 以前の状態で清算可能と判定し試行を終えた記録がない(理由: 一覧にない、遠い扱い、停止中、ブロックを飛ばした、RPC エラーなど) |
 | 4 | 遅れた | 試行が締め切り後に終わった |
@@ -292,6 +294,7 @@ tailscale serve --bg --https=8443 http://127.0.0.1:8787
 | `LiquidatorBase.sol` | Aave V3 からの借入、PancakeSwap V3 での換金、利益確認、回収先への送金 |
 | `VenusLiquidator.sol` | Venus の清算(専用 Liquidator があれば経由する) |
 | `AaveV3Liquidator.sol` | Aave V3 の清算 |
+| `VaiLiquidator.sol` | Venus の VAI の清算(USDT を借りて VAI を買う)。未デプロイ |
 
 - 実行できるのは所有者だけです。利益が `minProfit` に届かなければ全体が revert します。
 - `minProfit` は返済資産の単位で、ガス代の上乗せは呼び出し側が行います。`minProfit` が唯一のスリッページ保護なので、実運用で 0 を渡さないでください。

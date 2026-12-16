@@ -137,11 +137,17 @@ fn persistence() -> Result<()> {
     drop(store);
     let store = Store::open(&path)?;
     let db = store.connection();
-    assert_eq!(context(db, 100, Address::ZERO)?.consecutive_failures, 1);
+    assert_eq!(
+        context(db, 100, Address::ZERO, Address::ZERO)?.consecutive_failures,
+        1
+    );
     reset(db)?;
-    let x = context(db, 100, Address::ZERO)?;
+    let x = context(db, 100, Address::ZERO, Address::ZERO)?;
     assert_eq!((x.consecutive_failures, x.failed_gas_usd), (0, 2.));
-    assert_eq!(context(db, 86400000, Address::ZERO)?.failed_gas_usd, 0.);
+    assert_eq!(
+        context(db, 86400000, Address::ZERO, Address::ZERO)?.failed_gas_usd,
+        0.
+    );
     for t in [100, 60099, 60100] {
         record(db, &candidate(), t, SendMode::Shadow, Some(Skip::Stop))?;
     }
@@ -278,7 +284,12 @@ async fn fork_lifecycle() -> Result<()> {
     let (notifier, mut alerts) = Notifier::capture();
     let sender = open().await?.with_notifier(notifier);
     assert_eq!(status()?, "Reverted");
-    let history = context(store.connection(), crate::stats::now_ms(), Address::ZERO)?;
+    let history = context(
+        store.connection(),
+        crate::stats::now_ms(),
+        Address::ZERO,
+        Address::ZERO,
+    )?;
     assert_eq!(history.consecutive_failures, 1);
     assert!((history.failed_gas_usd - 0.5 * 112.0 / 101.0).abs() < 1e-10);
     let mut c = candidate();
@@ -460,4 +471,55 @@ fn minimum_accounts_for_the_last_fractional_gas_unit() {
     c.gross_usd = 1.;
     c.gas_usd = 0.5;
     assert_eq!(sender::minimum(&c).unwrap(), U256::from(67));
+}
+
+#[tokio::test]
+async fn vai_is_recorded_but_never_sent_and_does_not_delay_other_sends() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("vai-shadow-{}", crate::stats::now_ms()));
+    let db = dir.join("db");
+    let reply = |req: Value| {
+        let result = match req["method"].as_str().unwrap() {
+            "web3_clientVersion" => json!("anvil/v1"),
+            "eth_chainId" => json!("0x38"),
+            method => panic!("VAI must not reach the chain: {method}"),
+        };
+        json!({"jsonrpc":"2.0","id":req["id"],"result":result})
+    };
+    let sender = Sender::fake(
+        reply,
+        PrivateKeySigner::random(),
+        &db,
+        &dir.join("STOP"),
+        Limits::default(),
+    )
+    .await?;
+    let vai = Candidate {
+        debt: crate::trial::VAI,
+        ..candidate()
+    };
+    assert_eq!(sender.submit(vai.clone(), 10).await?, Submitted::Shadow);
+    assert_eq!(
+        sender.submit(vai, 10).await?,
+        Submitted::Skipped(Skip::Cooldown)
+    );
+    let store = Store::open(&db)?;
+    let count =
+        |sql: &str| -> Result<i64> { Ok(store.connection().query_row(sql, [], |r| r.get(0))?) };
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM sends WHERE mode='shadow' AND status='Shadow' AND nonce IS NULL"
+        )?,
+        1
+    );
+    let context = |debt| {
+        records::context(
+            store.connection(),
+            crate::stats::now_ms(),
+            Address::ZERO,
+            debt,
+        )
+    };
+    assert_eq!(context(Address::ZERO)?.last_send_ms, None);
+    assert!(context(crate::trial::VAI)?.last_send_ms.is_some());
+    Ok(())
 }

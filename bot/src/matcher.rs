@@ -89,8 +89,6 @@ fn selected_trial(records: &[TrialRecord], deadline: u64) -> Option<&TrialRecord
 pub fn classify(facts: &Facts) -> (Class, String) {
     let rule = if !facts.asset_supported {
         (Class::OutOfScope, "unsupported debt asset")
-    } else if facts.is_vai {
-        (Class::OutOfScope, "VAI")
     } else if facts
         .repay_usd
         .is_some_and(|repay| repay < crate::config::floors().debt)
@@ -208,9 +206,6 @@ async fn read_facts(archive: &Rpc, store: &mut Store, actual: &ActualLiquidation
         trials: Vec::new(),
         miss_reason: None,
     };
-    if facts.is_vai {
-        return Ok(facts);
-    }
     let at = At::Block(
         actual
             .block
@@ -228,6 +223,8 @@ async fn read_facts(archive: &Rpc, store: &mut Store, actual: &ActualLiquidation
         return Ok(facts);
     }
     let (raw_price, decimals, scale) = match actual.protocol {
+        // The Venus oracle has no VAI market; the protocol treats VAI as $1.
+        Protocol::Venus if facts.is_vai => (U256::from(10u64.pow(18)), 0, 1e36),
         Protocol::Venus => {
             let oracle = state
                 .read(COMPTROLLER, VenusComptroller::oracleCall {})
@@ -272,7 +269,8 @@ async fn read_facts(archive: &Rpc, store: &mut Store, actual: &ActualLiquidation
                 .await?;
             ensure!(data.error.is_zero(), "Venus liquidity error");
             let eligible = !data.shortfall.is_zero();
-            if !eligible {
+            // Forced liquidation is a per-market setting; VAI has no market.
+            if !eligible && !facts.is_vai {
                 let (market, user) = tokio::try_join!(
                     state.read(
                         COMPTROLLER,
@@ -305,6 +303,10 @@ async fn read_facts(archive: &Rpc, store: &mut Store, actual: &ActualLiquidation
         }
     });
     facts.trials = store.opportunity_trials(actual.protocol, actual.borrower, actual.block)?;
+    // VAI trials run in their own job: they say nothing about the other debts.
+    facts
+        .trials
+        .retain(|trial| (trial.debt == VAI) == facts.is_vai);
     facts.miss_reason = store.miss_reason(actual)?;
     Ok(facts)
 }
@@ -409,7 +411,11 @@ async fn resolve_estimate(
         at,
         None,
         receipt_deadline(actual).unwrap_or(actual.block_time_ms),
-        &mut TrialCache::default(),
+        &mut if actual.debt == VAI {
+            TrialCache::vai()
+        } else {
+            TrialCache::default()
+        },
     )
     .await;
     let estimate = best(&records);
@@ -957,7 +963,6 @@ mod tests {
             trials: vec![],
             miss_reason: None,
         };
-        assert_eq!(classify(&facts).0, Class::OutOfScope);
         facts.is_vai = false;
         assert_eq!(classify(&facts).0, Class::OutOfScope);
         facts.repay_usd = Some(20.0);
@@ -1014,6 +1019,7 @@ mod tests {
         let contracts = Contracts {
             venus_code: Default::default(),
             aave_code: Default::default(),
+            vai_code: Default::default(),
         };
         let logger = Logger::new(&std::env::temp_dir().join("task8-matcher"), vec![]);
         (store, actual, contracts, logger)

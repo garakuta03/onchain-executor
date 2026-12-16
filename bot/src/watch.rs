@@ -942,7 +942,9 @@ impl Runtime {
             if Instant::now() >= deadline {
                 break;
             }
-            if self.store.asset_support(protocol, market)?.is_some() {
+            // VAI is only recorded, so it does not count as a supported target.
+            if market == crate::trial::VAI || self.store.asset_support(protocol, market)?.is_some()
+            {
                 continue;
             }
             let lookup = async {

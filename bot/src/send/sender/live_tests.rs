@@ -452,7 +452,7 @@ async fn interrupted_broadcast_requires_release_even_with_late_receipt() -> Resu
         .transport
         .release(store.connection(), true)
         .await?;
-    let ctx = context(store.connection(), now_ms(), Address::ZERO)?;
+    let ctx = context(store.connection(), now_ms(), Address::ZERO, Address::ZERO)?;
     assert_eq!(ctx.consecutive_failures, 1);
     assert_eq!(ctx.failed_gas_usd, 2.5 * 4660. / 100000.);
     let _sender = h.open(Notifier::default()).await?;
@@ -495,7 +495,7 @@ async fn pending_without_receipt_requires_manual_release_even_if_nonce_passed() 
     assert!(rpc.release(db, true).await.is_err());
     assert!(stuck(db)?.is_some());
     rpc.release(db, true).await?;
-    let ctx = context(db, now_ms(), Address::ZERO)?;
+    let ctx = context(db, now_ms(), Address::ZERO, Address::ZERO)?;
     assert_eq!(ctx.consecutive_failures, 1);
     assert_eq!(ctx.failed_gas_usd, 3.);
     let logs = actions(&h.dir)?;

@@ -174,6 +174,7 @@ async fn fixed_trial(supported: bool, at: At, protocol: Protocol) -> (Vec<TrialR
     let contracts = Contracts {
         venus_code: Bytes::new(),
         aave_code: Bytes::new(),
+        vai_code: Bytes::new(),
     };
     (
         trial(
@@ -299,6 +300,7 @@ async fn lagging_public_block_uses_one_resolved_latest_block() {
     let contracts = Contracts {
         venus_code: Bytes::new(),
         aave_code: Bytes::new(),
+        vai_code: Bytes::new(),
     };
     let records = trial(
         &rpc,
@@ -337,7 +339,7 @@ fn aggregate_reply(data: &[u8], reply: impl Fn(Call3) -> Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
-fn vai_does_not_take_a_debt_slot() {
+fn vai_is_tried_apart_from_the_other_debts() {
     let debt = Address::with_last_byte(1);
     let other = Address::with_last_byte(2);
     let collateral = Address::with_last_byte(3);
@@ -353,6 +355,7 @@ fn vai_does_not_take_a_debt_slot() {
         pairs(&position),
         vec![(debt, collateral), (other, collateral)]
     );
+    assert_eq!(vai_pairs(&position), vec![(VAI, collateral)]);
 }
 
 #[derive(Default)]
@@ -425,8 +428,11 @@ fn automatic_rpc(trace: std::sync::Arc<std::sync::Mutex<Trace>>, late_lag: bool)
                 | AaveAddressesProvider::getPoolDataProviderCall::SELECTOR => {
                     fixture_address(22).abi_encode()
                 }
-                MarketToken::underlyingCall::SELECTOR => to.abi_encode(),
-                AavePool::getReservesListCall::SELECTOR => vec![debt].abi_encode(),
+                MarketToken::underlyingCall::SELECTOR => {
+                    assert_ne!(to, VAI, "VAI has no underlying()");
+                    to.abi_encode()
+                }
+                AavePool::getReservesListCall::SELECTOR => vec![debt, USDT].abi_encode(),
                 aggregate3Call::SELECTOR => {
                     let calls = aggregate3Call::abi_decode(&data).unwrap().calls;
                     if calls[0].target == QUOTER {
@@ -538,6 +544,18 @@ fn automatic_rpc(trace: std::sync::Arc<std::sync::Mutex<Trace>>, late_lag: bool)
                         .push((call.repayAmount, call.path));
                     U256::from(10).abi_encode()
                 }
+                VaiLiquidator::liquidateCall::SELECTOR => {
+                    assert_eq!(tx["to"], json!(SIM_ADDRESS));
+                    let call = VaiLiquidator::liquidateCall::abi_decode(&data).unwrap();
+                    assert_eq!(call.vCollateral, fixture_address(12));
+                    assert!(call.path.ends_with(USDT.as_slice()));
+                    trace
+                        .lock()
+                        .unwrap()
+                        .simulations
+                        .push((call.vaiAmount, call.path));
+                    U256::from(10).abi_encode()
+                }
                 _ => panic!("unexpected selector {selector:?}"),
             };
             let value = Bytes::from(bytes);
@@ -569,6 +587,7 @@ async fn automatic(protocol: Protocol, expected: [u64; 3], quote_amounts: &[u64]
     let contracts = Contracts {
         venus_code: Bytes::new(),
         aave_code: Bytes::new(),
+        vai_code: Bytes::new(),
     };
     let account = automatic_account(protocol);
     let mut cache = TrialCache::default();
@@ -643,6 +662,7 @@ async fn automatic_midblock_reads_current_reserve_debt() {
     let contracts = Contracts {
         venus_code: Bytes::new(),
         aave_code: Bytes::new(),
+        vai_code: Bytes::new(),
     };
     let account = automatic_account(Protocol::Aave);
     let records = trial(
@@ -676,6 +696,7 @@ async fn late_lag_keeps_successes_from_the_first_pair() {
     let contracts = Contracts {
         venus_code: Bytes::new(),
         aave_code: Bytes::new(),
+        vai_code: Bytes::new(),
     };
     let mut account = automatic_account(Protocol::Aave);
     account
@@ -785,6 +806,7 @@ impl QuoteFixture {
             contracts: Contracts {
                 venus_code: Bytes::new(),
                 aave_code: Bytes::new(),
+                vai_code: Bytes::new(),
             },
             account: automatic_account(Protocol::Aave),
             cache: TrialCache::default(),
@@ -921,6 +943,7 @@ async fn automatic_trial_skips_cached_debt_but_tries_the_other_debt() {
     let contracts = Contracts {
         venus_code: Bytes::new(),
         aave_code: Bytes::new(),
+        vai_code: Bytes::new(),
     };
     let mut account = automatic_account(Protocol::Venus);
     let unsupported = fixture_address(17);
@@ -946,4 +969,41 @@ async fn automatic_trial_skips_cached_debt_but_tries_the_other_debt() {
             .iter()
             .all(|record| record.debt == fixture_address(11) && record.error.is_none())
     );
+}
+
+#[tokio::test]
+async fn vai_debt_is_sized_from_the_position_and_simulated_with_its_own_contract() {
+    let trace = std::sync::Arc::new(std::sync::Mutex::new(Trace::default()));
+    let rpc = automatic_rpc(trace.clone(), false);
+    let contracts = Contracts {
+        venus_code: Bytes::new(),
+        aave_code: Bytes::new(),
+        vai_code: Bytes::new(),
+    };
+    let mut account = automatic_account(Protocol::Venus);
+    account.position.debts = vec![
+        (fixture_address(11), U256::from(4000), 4000.0),
+        (VAI, U256::from(1000), 1000.0),
+    ];
+    let records = trial(
+        &rpc,
+        &contracts,
+        &account,
+        At::Block(100),
+        None,
+        42,
+        &mut TrialCache::vai(),
+    )
+    .await;
+    assert!(records.iter().all(|r| r.error.is_none()), "{records:?}");
+    assert_eq!(records.len(), 3);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.debt == VAI && r.profit_usd.is_some())
+    );
+    let mut sizes: Vec<_> = records.iter().map(|r| r.repay.to::<u64>()).collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [125, 250, 500]);
+    assert_eq!(trace.lock().unwrap().simulations.len(), 3);
 }
