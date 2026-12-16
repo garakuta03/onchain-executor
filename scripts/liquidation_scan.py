@@ -199,10 +199,18 @@ def prices(tokens, timestamp):
     for i in range(0, len(tokens), 40):
         url = f"https://coins.llama.fi/prices/historical/{timestamp}/" + ",".join("bsc:" + t for t in tokens[i:i + 40])
         request = urllib.request.Request(url, headers={"User-Agent": "research"})
-        with urllib.request.urlopen(request, timeout=30) as r:
-            for key, coin in json.load(r)["coins"].items():
-                if "decimals" in coin:
-                    out[key.split(":")[1].lower()] = coin["price"] / 10 ** coin["decimals"]
+        for attempt in range(5):
+            try:
+                with urllib.request.urlopen(request, timeout=30) as r:
+                    coins = json.load(r)["coins"]
+                break
+            except Exception:
+                if attempt == 4:
+                    raise
+                time.sleep(3 * (attempt + 1))
+        for key, coin in coins.items():
+            if "decimals" in coin:
+                out[key.split(":")[1].lower()] = coin["price"] / 10 ** coin["decimals"]
     return out
 
 
