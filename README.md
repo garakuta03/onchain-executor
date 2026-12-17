@@ -4,7 +4,7 @@ BSC の Venus Core Pool と Aave V3 を対象にした、フラッシュロー�
 
 ## 現在の状態(2026-12-16)
 
-**フェーズ4(少額の本番送信)の段階です。** 両コントラクトは BSC にデプロイ済みで、ボットは Docker Compose で `SEND_MODE=live` として稼働しています。送るのは手動で武装している間だけです。この日の 13:34 時点では未武装で、送信の記録はありません。最新の状態は管理画面か MCP の `get_bot_health` で確認します。
+**フェーズ4(少額の本番送信)の段階です。** 両コントラクトは BSC にデプロイ済みで、ボットは Docker Compose で `SEND_MODE=live` として稼働しています。停止の指示がない限り送ります。最新の状態は管理画面か MCP の `get_bot_health` で確認します。
 
 | 段階 | 内容 | 状態 |
 |---|---|---|
@@ -133,9 +133,9 @@ VAI の清算は `SEND_MODE` が何でも送信しません(コントラクト�
 | `SEND_MAX_GAS_GWEI` | ガス価格の上限（既定 3 Gwei） |
 | `WEBHOOK_URL` | 任意。Discord の Webhook（送信結果・停止・異常・毎朝のまとめ） |
 
-`bot run` は毎回、起動時に `state/ARMED` を削除します。削除できなければ起動を中止します。shadow で作ったファイルを引き継がないため、クラッシュ後の自動再起動でも武装は解除されます。live の起動と正常性を確認してから手動で武装してください。
+停止の指示(`bot send-disarm`)は `state/DISARMED` として残り、再起動や更新をまたいで有効です。指示がなければ、クラッシュ後の自動再起動でも確認なしに送信を続けます。
 
-送るのは `bot send-arm --hours N`（1〜72）で武装している間だけです。武装していない・期限切れ・`bot send-disarm` 後は、`Shadow` と同じく記録だけです。`state/STOP` は常に最優先です。送信前に `eth_call` で再シミュレーションし、失敗したら送りません。起動時に保存済みの nonce とチェーンの nonce が食い違う、または未確定の送信が残っているときは、再起動するまで送りません。
+`live` では `bot send-disarm` で停止するまで送ります。停止中は `Shadow` と同じく記録だけで、`bot send-arm` で再開します。`state/STOP` は常に最優先です。送信前に `eth_call` で再シミュレーションし、失敗したら送りません。起動時に保存済みの nonce とチェーンの nonce が食い違う、または未確定の送信が残っているときは、再起動するまで送りません。
 
 `state/STOP` があるとき、未確定の送信があるとき、試行から 2 ブロック以上進んだとき、同じ借り手への送信判断から 60 秒未満のとき、必要な価格やガス見積もりがないときも見送ります。MCP の `get_bot_health` の `send` で状態を、`list_recent_sends` で直近の記録とその範囲の理由別件数を確認できます（既定 20 件、最大 1,000 件）。同じ借り手・同じ理由の見送りは 60 秒間に 1 行まで記録します。
 
@@ -145,7 +145,7 @@ VAI の清算は `SEND_MODE` が何でも送信しません(コントラクト�
 nice -n 19 cargo test -j 1 --manifest-path bot/Cargo.toml --test fork_send -- --ignored --test-threads=1
 ```
 
-武装前の確認と詰まったときの手順は[本番送信の確認と運用手順](docs/live-checklist.md)を参照してください。
+本番送信の確認と詰まったときの手順は[本番送信の確認と運用手順](docs/live-checklist.md)を参照してください。
 
 送信途中で停止し、起動時に本番送信が `Pending` または `Unknown` の場合は、後からレシートが届いても自動再送・自動解除しません。取引と nonce を確認し、`bot send-release --confirm` で解除してから再起動してください。nonce が未消費の場合やレシートの取得に失敗した場合は解除できません。消費済みでレシートが存在しない場合は、ガス上限分を失敗として計上します。
 
@@ -199,10 +199,10 @@ docker compose up -d --no-build
 docker compose logs -f bot
 ```
 
-起動後は未武装です。状態を確認してから、次のコマンドで武装と解除をします。
+起動後は送信が有効です。次のコマンドで停止と再開をします。
 
 ```bash
-docker compose exec -T bot bot send-arm --hours 24
+docker compose exec -T bot bot send-arm
 docker compose exec -T bot bot send-disarm
 ```
 
@@ -212,7 +212,7 @@ docker compose exec -T bot bot send-disarm
 
 コンテナには `timedatectl` がないため、`bot doctor` だけでは時刻同期を確認できません。ホストで `timedatectl show -p NTPSynchronized` の結果が `NTPSynchronized=yes` であることと、`timedatectl timesync-status` のオフセットを確認します。
 
-更新は変更をコミットした状態で `scripts/deploy.sh` を実行します。稼働中の bot に鍵のマウントがあり、上記の Compose ファイル指定や鍵のパスが一致しなければ、停止前に中止します。武装を解除し、未解決の送信があれば中止します。バックアップ後に短縮 SHA でビルドし、切り替え後 120 秒以内に新しいブロック行と bot・mcp・dashboard の稼働を確認できなければ旧イメージに戻し、復旧後も同じ検査を行います。復旧失敗時は武装せず、各サービスのログとブロックの進みを確認します。手動で戻す場合は `scripts/deploy.sh --rollback <タグ>` を使います。直前のタグは `state/previous-tag` に保存されます。旧イメージは残し、**DB スキーマの変更は旧版と互換性のある追加だけ**にします。以後の Compose 操作では稼働中のタグに `BOT_TAG` を合わせます。更新・切り戻し後は状態を確認し、必要な場合だけ手動で再度 arm します。
+更新は変更をコミットした状態で `scripts/deploy.sh` を実行します。稼働中の bot に鍵のマウントがあり、上記の Compose ファイル指定や鍵のパスが一致しなければ、停止前に中止します。更新中は送信を停止し、未解決の送信があれば中止します。バックアップ後に短縮 SHA でビルドし、切り替え後 120 秒以内に新しいブロック行と bot・mcp・dashboard の稼働を確認できなければ旧イメージに戻し、復旧後も同じ検査を行います。失敗して旧イメージに戻した場合と復旧に失敗した場合は、送信を停止したままにします。復旧失敗時は各サービスのログとブロックの進みを確認します。手動で戻す場合は `scripts/deploy.sh --rollback <タグ>` を使います。直前のタグは `state/previous-tag` に保存されます。旧イメージは残し、**DB スキーマの変更は旧版と互換性のある追加だけ**にします。以後の Compose 操作では稼働中のタグに `BOT_TAG` を合わせます。更新に成功すると、もとから停止の指示があった場合を除いて送信を再開します。
 
 `bot run` は直近の保存から 24 時間ごと（未保存なら起動時）にバックアップします。手動では `docker compose exec bot bot backup` を実行します。`state/backups/` に UTC 日時付きで検査済みの直近 7 件を保存します。復元時は送信を解除し、全サービスを停止してから、現在の `bot.sqlite` と同名の `-wal`、`-shm` があれば一緒に別の場所へ退避します。実行ユーザーで `install -m 600 state/backups/<保存名> state/bot.sqlite` を実行し、`docker compose up -d --no-build` で起動します。復元時点以後の送信履歴が失われるため、再度 arm する前にチェーン上の取引と nonce を照合します。
 

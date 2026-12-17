@@ -161,9 +161,9 @@ function cards(s) {
   } else if (!s.live) {
     ready = card("送れる状態", "実際の送信はしません", s.mode);
   } else if (s.armed) {
-    ready = card("送れる状態", "武装中", `期限 ${time(s.armed_until_ms)}（日本時間）`);
+    ready = card("送れる状態", "送信中", "停止の指示があるまで続きます");
   } else {
-    ready = card("送れる状態", "送れません", "再び武装するには<br><code>docker exec onchain-executor-bot-1 bot send-arm --hours 24</code>", "warn");
+    ready = card("送れる状態", "停止の指示中", "再開するには<br><code>docker exec onchain-executor-bot-1 bot send-arm</code>", "warn");
   }
   const profit = s.month?.estimated_profit_usd;
   return ready + card("今日の送信", s.available ? number(s.today_sent)+"<span>件</span>" : unavailable,
@@ -246,7 +246,7 @@ function sending(s) {
     <h3>見送った理由</h3>${reasons.length ? "<ul>"+reasons.map(([name,n]) => item(name,number(n)+"件")).join("")+"</ul>" : empty(none)}</div>
     <div><h3>送信の安全装置</h3><ul>
     ${item("送信モード", s.mode)}
-    ${s.live ? item("武装", s.armed ? "有効" : "無効") + item("武装期限（日本時間）", s.armed_until_ms ? time(s.armed_until_ms) : "なし") : ""}
+    ${s.live ? item("送信", s.armed ? "有効" : "停止の指示中") : ""}
     ${s.disabled ? item("送信履歴の照合", "送信停止中", "bad") : ""}
     ${s.balance_warning ? item("起動時のBNB残高", "200ドル超", "warn") : ""}
     ${item("連続失敗", s.failures+"回 / "+s.failure_limit+"回", s.failures >= s.failure_limit ? "bad" : "")}

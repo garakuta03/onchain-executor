@@ -355,7 +355,7 @@ impl Sender {
             if live.disabled {
                 return Ok(Err(Skip::Disabled));
             }
-            if !live.armed(&self.notifier, now) {
+            if !live.armed(&self.notifier) {
                 return Ok(Err(Skip::NotArmed));
             }
         }

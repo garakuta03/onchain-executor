@@ -118,7 +118,7 @@ fn status(h: &Health, ratio: Option<f64>, blocks: i64, max_failures: u32) -> Sta
     }
     let critical = !reasons.is_empty();
     if h.send.mode == "live" && !h.send.armed && !critical {
-        reasons.push("本番送信を再開するには武装してください".into());
+        reasons.push("本番送信は停止の指示中です(send-arm で再開)".into());
     }
     if h.send.balance_warning {
         reasons.push("起動時の署名用BNB残高が200ドルを超えています".into());
@@ -182,7 +182,7 @@ fn label(code: &str) -> &'static str {
         "off" => "無効",
         "shadow" => "記録のみ",
         "live" => "本番",
-        "not armed" => "武装なし・期限切れ",
+        "not armed" => "停止の指示中",
         "reconciliation" => "送信履歴の照合で停止中",
         "simulation_failed" => "再シミュレーション失敗",
         "gas_cap" => "ガス価格が上限超過",
@@ -266,7 +266,6 @@ struct Sending {
     month: Option<export::Month>,
     live: bool,
     armed: bool,
-    armed_until_ms: Option<u64>,
     balance_warning: bool,
     disabled: bool,
     available: bool,
@@ -343,7 +342,6 @@ fn sending(store: &Store, send: SendHealth, day: &str) -> Result<Sending> {
             .transpose()?,
         live: send.mode == "live",
         armed: send.armed,
-        armed_until_ms: send.armed_until_ms,
         balance_warning: send.balance_warning,
         disabled: send.disabled,
         available,

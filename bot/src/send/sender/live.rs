@@ -311,23 +311,18 @@ impl Chain {
 }
 
 pub(super) struct Live {
-    path: PathBuf,
-    last_arm: Mutex<(Option<u64>, bool)>,
+    state: PathBuf,
+    was_armed: Mutex<bool>,
     pub(super) disabled: bool,
 }
 impl Live {
-    pub(super) fn armed(&self, notifier: &Notifier, now: u64) -> bool {
-        let until = expiry(&self.path);
-        let armed = arm::active(until, now);
-        let mut previous = self.last_arm.lock().unwrap_or_else(|err| err.into_inner());
-        // The entire armed window may have elapsed between two candidates.
-        if !armed && (previous.1 || (until.is_some() && previous.0 != until)) {
-            if let Some(t) = until.filter(|&t| t <= now) {
-                arm::log(&self.path.with_file_name("logs"), "expired", Some(t));
-            }
-            notifier.notify(Kind::ArmExpired, "Live sending disarmed or expired");
+    pub(super) fn armed(&self, notifier: &Notifier) -> bool {
+        let armed = armed(&self.state);
+        let mut previous = self.was_armed.lock().unwrap_or_else(|err| err.into_inner());
+        if !armed && *previous {
+            notifier.notify(Kind::ArmExpired, "Live sending disarmed");
         }
-        *previous = (until, armed);
+        *previous = armed;
         armed
     }
 }
@@ -372,10 +367,10 @@ impl Sender {
         let signer = chain.key.0.address();
         let db = Connection::open(&self.db)?;
         self.chain = Some(chain);
-        let path = self.stop.with_file_name("ARMED");
+        let state = self.stop.with_file_name("");
         let mut live = Live {
-            last_arm: Mutex::new((None, expiry(&path).is_some())),
-            path,
+            was_armed: Mutex::new(armed(&state)),
+            state,
             disabled: false,
         };
         // An interrupted live attempt requires manual release even if a receipt arrives.

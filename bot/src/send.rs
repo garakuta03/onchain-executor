@@ -1,5 +1,5 @@
 mod arm;
-pub(crate) use arm::{active, expiry};
+pub(crate) use arm::armed;
 pub use arm::{arm, disarm};
 mod gate;
 mod records;
