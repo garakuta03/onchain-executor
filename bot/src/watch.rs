@@ -1463,7 +1463,6 @@ fn termination_signal() -> std::io::Result<tokio::signal::unix::Signal> {
 /// Optional feed of observed block numbers for the liquidation matcher. Consumers
 /// should fill gaps by number, including when a broadcast receiver reports lag.
 pub async fn run_with_blocks(cfg: Config, blocks: Option<broadcast::Sender<u64>>) -> Result<()> {
-    crate::send::disarm(&cfg.state_dir)?;
     let logger = Logger::background(&cfg.log_dir, cfg.archive_rpc_url.iter().cloned().collect())?;
     let db = cfg.state_dir.join("bot.sqlite");
     let mut runtime = Runtime::new(&db, logger, cfg.archive_rpc_url.clone())?;
@@ -1639,9 +1638,9 @@ mod tests {
     use alloy::primitives::B256;
 
     #[tokio::test]
-    async fn startup_revokes_old_arm_before_backfill_checks() -> Result<()> {
+    async fn startup_keeps_the_operator_stop() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("startup-arm-{}", std::process::id()));
-        crate::send::arm(&dir, 1)?;
+        crate::send::disarm(&dir)?;
         let cfg = Config {
             state_dir: dir.clone(),
             log_dir: dir.join("logs"),
@@ -1654,7 +1653,7 @@ mod tests {
             nodereal_account_api_key: None,
         };
         assert!(run(cfg).await.is_err());
-        assert!(!dir.join("ARMED").try_exists()?);
+        assert!(!crate::send::armed(&dir));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

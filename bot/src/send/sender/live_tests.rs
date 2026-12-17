@@ -260,20 +260,20 @@ async fn arming_limits_resimulation_and_health() -> Result<()> {
     let sender = h.open(notify).await?;
     let store = Store::open_readonly(h.db())?;
     assert_eq!(alerts.try_recv()?.0, Kind::BalanceWarning);
+    disarm(&h.dir)?;
     let send = || sender.submit(candidate(), 10);
     assert_eq!(send().await?, Submitted::Shadow);
     let rows = stats::recent_sends(&store, 1)?;
     assert_eq!(rows["sends"][0]["reason"], "not armed");
     assert_eq!(rows["sends"][0]["status"], "Shadow");
+    assert_eq!(alerts.try_recv()?.0, Kind::ArmExpired);
     fs::write(h.dir.join("STOP"), "")?;
     assert_eq!(send().await?, Submitted::Skipped(Skip::Stop));
     assert_eq!(alerts.try_recv()?.0, Kind::Stop);
     fs::remove_file(h.dir.join("STOP"))?;
-    assert!(arm(&h.dir, 0).is_err() && arm(&h.dir, 73).is_err());
-    let until = arm(&h.dir, 72)?;
+    arm(&h.dir)?;
     let health = stats::health(&store, now_ms())?.send;
     assert!(health.armed && health.balance_warning && !health.disabled);
-    assert_eq!(health.armed_until_ms, Some(until));
     let view = serde_json::to_value(stats::overview(&store, now_ms())?)?;
     assert_eq!(view["send"]["armed"], true);
     assert_eq!(view["send"]["balance_warning"], true);
@@ -290,18 +290,18 @@ async fn arming_limits_resimulation_and_health() -> Result<()> {
         sender.submit(c, 10).await?,
         Submitted::Skipped(Skip::GasCap)
     );
-    fs::write(h.dir.join("ARMED"), "1")?;
+    disarm(&h.dir)?;
     for _ in 0..2 {
         assert_eq!(send().await?, Submitted::Shadow);
     }
     assert_eq!(alerts.try_recv()?.0, Kind::ArmExpired);
     assert!(alerts.try_recv().is_err());
-    arm(&h.dir, 1)?;
+    arm(&h.dir)?;
     h.rpc.lock().unwrap().remove_arm = Some(h.dir.clone());
     assert_eq!(send().await?, Submitted::Shadow);
     assert_eq!(alerts.try_recv()?.0, Kind::ArmExpired);
     assert!(!stats::health(&store, now_ms())?.send.armed);
-    arm(&h.dir, 1)?;
+    arm(&h.dir)?;
     h.rpc.lock().unwrap().fail = "simulation";
     assert_eq!(send().await?, Submitted::Skipped(Skip::Simulation));
     let rows = stats::recent_sends(&store, 100)?;
@@ -314,7 +314,12 @@ async fn arming_limits_resimulation_and_health() -> Result<()> {
         .filter(|v| v["action"] == "live_arm")
         .map(|v| v["input"]["status"].as_str().unwrap())
         .collect();
-    assert_eq!(states, ["armed", "expired", "armed", "disarmed", "armed"]);
+    assert_eq!(
+        states,
+        [
+            "disarmed", "armed", "disarmed", "armed", "disarmed", "armed"
+        ]
+    );
     assert_eq!(
         logs.iter()
             .filter(|v| v["input"]["status"] == "Shadow")
@@ -342,7 +347,7 @@ async fn arming_limits_resimulation_and_health() -> Result<()> {
 #[tokio::test]
 async fn armed_success_then_restart_checks_latest_and_pending() -> Result<()> {
     let h = Harness::new("success");
-    arm(&h.dir, 24)?;
+    arm(&h.dir)?;
     let sender = h.open(Notifier::default()).await?;
     let mut c = candidate();
     c.gas_price = 3_000_000_000;
@@ -386,7 +391,7 @@ async fn failed_live_broadcast_never_retries_or_falls_back() -> Result<()> {
     // Rpc::attempt also traps any submission via the public read pool.
     for failure in ["transport", "rpc", "hash_reply"] {
         let h = Harness::new(failure);
-        arm(&h.dir, 1)?;
+        arm(&h.dir)?;
         h.rpc.lock().unwrap().fail = failure;
         let sender = h.open(Notifier::default()).await?;
         let result = BROADCAST_SEEN
@@ -415,7 +420,7 @@ async fn failed_live_broadcast_never_retries_or_falls_back() -> Result<()> {
 #[tokio::test]
 async fn interrupted_broadcast_requires_release_even_with_late_receipt() -> Result<()> {
     let h = Harness::new("interrupt");
-    arm(&h.dir, 1)?;
+    arm(&h.dir)?;
     {
         let sender = h.open(Notifier::default()).await?;
         let mut submit = Box::pin(sender.submit(candidate(), 10));
@@ -465,7 +470,7 @@ async fn interrupted_broadcast_requires_release_even_with_late_receipt() -> Resu
 #[tokio::test]
 async fn pending_without_receipt_requires_manual_release_even_if_nonce_passed() -> Result<()> {
     let h = Harness::new("unknown");
-    arm(&h.dir, 1)?;
+    arm(&h.dir)?;
     let sender = h.open(Notifier::default()).await?;
     let Submitted::Sent { id, .. } = sender.submit(candidate(), 10).await? else {
         panic!()
@@ -558,7 +563,7 @@ async fn armed_anvil_fork() -> Result<()> {
             sender.submit(candidate.clone(), head).await?,
             Submitted::Shadow
         );
-        arm(&dir, 1)?;
+        arm(&dir)?;
         let Submitted::Sent { id, .. } = sender.submit(candidate, head).await? else {
             bail!("armed send skipped")
         };
@@ -599,7 +604,7 @@ fn repay_cap_preserves_one_token_unit_above_float_precision() {
 async fn final_head_after_simulation_blocks_stale_or_unverifiable_send() -> Result<()> {
     let h = Harness::new("final-head");
     let sender = h.open(Notifier::default()).await?;
-    arm(&h.dir, 1)?;
+    arm(&h.dir)?;
     h.rpc.lock().unwrap().fail = "lag";
     assert_eq!(
         sender.submit(candidate(), 10).await?,
@@ -623,7 +628,7 @@ async fn final_head_after_simulation_blocks_stale_or_unverifiable_send() -> Resu
 async fn release_validates_receipt_and_baseline_is_scoped_to_last_send() -> Result<()> {
     let h = Harness::new("baseline");
     let sender = h.open(Notifier::default()).await?;
-    arm(&h.dir, 1)?;
+    arm(&h.dir)?;
     let Submitted::Sent { id, tx_hash } = sender.submit(candidate(), 10).await? else {
         panic!()
     };

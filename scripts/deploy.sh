@@ -39,6 +39,11 @@ old_id=$(docker inspect --format '{{.Image}}' "$container" 2>/dev/null)
 tag_id=$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null)
 [[ $old_id == "$tag_id" && $target != "$previous" ]] || die 'Missing or ambiguous rollback image.'
 
+# Deploying disarms so nothing is sent mid-switch. Keep an operator's earlier stop.
+was_disarmed=0
+[[ -e $state/DISARMED ]] && was_disarmed=1
+rearm() { (( was_disarmed )) || maintenance send-arm >/dev/null || echo 'Sending is still disarmed. Run send-arm.' >&2; }
+trap rearm EXIT
 maintenance send-disarm >/dev/null || die 'Cannot disarm.'
 maintenance check-sends || die 'Unresolved send or unreadable database.'
 maintenance backup >/dev/null || die 'Backup failed.'
@@ -89,4 +94,5 @@ export BOT_TAG=$target
 compose up -d --no-build >/dev/null
 healthy "$before" || die 'Health check failed. Expected a new block and running bot, mcp and dashboard.'
 trap - EXIT
-echo 'New block recorded and all services running. Sending remains disarmed.'
+echo 'New block recorded and all services running.'
+rearm

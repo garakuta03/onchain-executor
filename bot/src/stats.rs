@@ -173,7 +173,6 @@ fn gap_coverage(
 #[derive(Serialize)]
 pub struct SendHealth {
     pub armed: bool,
-    pub armed_until_ms: Option<u64>,
     pub balance_warning: bool,
     pub disabled: bool,
     pub mode: String,
@@ -210,10 +209,10 @@ fn send_health(store: &Store, now: u64) -> Result<SendHealth> {
         .transpose()?
         .unwrap_or(false);
     let live = mode == "live";
-    let armed_until_ms = db
+    let armed = db
         .path()
         .filter(|s| live && !s.is_empty())
-        .and_then(|s| crate::send::expiry(&std::path::Path::new(s).with_file_name("ARMED")));
+        .is_some_and(|s| crate::send::armed(&std::path::Path::new(s).with_file_name("")));
     let (balance_warning, disabled) = if live && db.table_exists(None, "send_live")? {
         db.query_row(
             "SELECT balance_warning,disabled FROM send_live WHERE singleton=1",
@@ -224,8 +223,7 @@ fn send_health(store: &Store, now: u64) -> Result<SendHealth> {
         (false, false)
     };
     Ok(SendHealth {
-        armed: crate::send::active(armed_until_ms, now),
-        armed_until_ms,
+        armed,
         balance_warning,
         disabled,
         mode,

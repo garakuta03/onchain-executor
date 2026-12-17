@@ -63,12 +63,9 @@ enum Command {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
-    /// Arm live sending for 1 to 72 hours.
-    SendArm {
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=72))]
-        hours: u64,
-    },
-    /// Immediately revoke live sending.
+    /// Resume live sending after send-disarm. Sending is on by default.
+    SendArm,
+    /// Stop live sending until send-arm, across restarts.
     SendDisarm,
     /// Clear the consecutive revert count. UTC gas losses remain.
     SendReset,
@@ -167,10 +164,7 @@ async fn main() -> Result<()> {
                 Report::Monthly,
             );
         }
-        Command::SendArm { hours } => {
-            println!("Armed until Unix ms {}", bot::send::arm(&state, hours)?);
-            return Ok(());
-        }
+        Command::SendArm => return bot::send::arm(&state),
         Command::SendDisarm => return bot::send::disarm(&state),
         Command::Dashboard { port } => {
             return bot::dashboard::serve(state.join("bot.sqlite"), port).await;
