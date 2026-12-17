@@ -32,6 +32,7 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 const DUST_REST_MS: u64 = 300_000;
 // VAI is only recorded: keep its share of the public RPC small.
 const VAI_REST_MS: u64 = 5_000;
+const RECHECK: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Job {
@@ -582,6 +583,10 @@ pub(super) async fn run(
     let store = Store::open(db)?;
     let mut running = FuturesUnordered::new();
     let mut receipts = FuturesUnordered::new();
+    // Without this, one send whose receipt is late blocks every later send.
+    let mut rechecks = FuturesUnordered::new();
+    let mut recheck = tokio::time::interval(RECHECK);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let repay_cap_usd = sender.and_then(Sender::repay_cap_usd);
     let mut caches: Vec<_> = (0..CONCURRENCY).map(|_| TrialCache::default()).collect();
     for cache in &mut caches {
@@ -667,6 +672,16 @@ pub(super) async fn run(
             Some(result) = receipts.next() => {
                 if let Err(err) = result {
                     log(logger, "settle", json!({}), Some(&err.to_string()));
+                }
+            }
+            _ = recheck.tick(), if rechecks.is_empty() => {
+                if let Some(sender) = sender {
+                    rechecks.push(sender.recheck());
+                }
+            }
+            Some(result) = rechecks.next() => {
+                if let Err(err) = result {
+                    log(logger, "recheck", json!({}), Some(&err.to_string()));
                 }
             }
             _ = trials.changed.notified() => {}
