@@ -129,7 +129,7 @@ VAI の清算は `SEND_MODE` が何でも送信しません(コントラクト�
 | `SEND_VENUS_LIQUIDATOR` / `SEND_AAVE_LIQUIDATOR` | デプロイ済みコントラクトのアドレス |
 | `SEND_VENUS_CODEHASH` / `SEND_AAVE_CODEHASH` | 期待する `eth_getCode` の keccak256 |
 | `SEND_PROFIT_RECEIVER` | コントラクトに設定した利益の回収先 |
-| `SEND_MAX_REPAY_USD` | 1回の返済額の上限（既定 2000 ドル） |
+| `SEND_MAX_REPAY_USD` | 1回の返済額の上限（既定 2000 ドル）。live では、返せる額が上限を超える口座は上限の大きさ（とその半分、4分の1）で試す |
 | `SEND_MAX_GAS_GWEI` | ガス価格の上限（既定 3 Gwei） |
 | `WEBHOOK_URL` | 任意。Discord の Webhook（送信結果・停止・異常・毎朝のまとめ） |
 

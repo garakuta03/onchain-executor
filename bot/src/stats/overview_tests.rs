@@ -12,23 +12,23 @@ fn status_boundaries_and_priority() {
         .unwrap();
     let mut h = health(&db, 40000).unwrap();
     h.send.consecutive_failures = 2;
-    assert_eq!(status(&h, Some(0.9), 20).level, "正常");
-    assert_eq!(status(&h, Some(0.89999), 20).level, "注意");
+    assert_eq!(status(&h, Some(0.9), 20, 3).level, "正常");
+    assert_eq!(status(&h, Some(0.89999), 20, 3).level, "注意");
     h.send.in_flight = true;
-    assert_eq!(status(&h, Some(1.), 20).level, "注意");
+    assert_eq!(status(&h, Some(1.), 20, 3).level, "注意");
     h.send.in_flight = false;
     h.send.stop_file = true;
-    assert_eq!(status(&h, Some(1.), 20).level, "異常");
+    assert_eq!(status(&h, Some(1.), 20, 3).level, "異常");
     h.send.stop_file = false;
     h.send.consecutive_failures = 3;
-    assert_eq!(status(&h, Some(1.), 20).level, "異常");
+    assert_eq!(status(&h, Some(1.), 20, 3).level, "異常");
     assert_eq!(
-        status(&health(&db, 40001).unwrap(), Some(0.89), 20).level,
+        status(&health(&db, 40001).unwrap(), Some(0.89), 20, 3).level,
         "異常"
     );
     db.record_gap(1, 2, None, None, "restart").unwrap();
     assert_eq!(
-        status(&health(&db, 40000).unwrap(), Some(1.), 20).level,
+        status(&health(&db, 40000).unwrap(), Some(1.), 20, 3).level,
         "注意"
     );
 }
@@ -241,4 +241,17 @@ fn class_rows_explain_the_result() {
     for row in data["liquidations"].as_array().unwrap() {
         assert!(!row["explanation"].as_str().unwrap().is_empty());
     }
+}
+
+#[test]
+fn failure_limit_follows_the_running_config() {
+    let db = Store::open(":memory:").unwrap();
+    assert_eq!(limits(&db).unwrap().0, Limits::default().max_failures);
+    db.connection()
+        .execute_batch(
+            "INSERT INTO runs (started_ms, git_sha, send_mode, config_json)
+             VALUES (1, 'a', 'live', '{\"limits\":{\"max_failures\":20,\"daily_loss_usd\":7.5}}')",
+        )
+        .unwrap();
+    assert_eq!(limits(&db).unwrap(), (20, 7.5));
 }

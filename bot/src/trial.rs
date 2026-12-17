@@ -199,6 +199,9 @@ pub struct TrialCache {
     underlying: HashMap<Address, Address>,
     decimals: HashMap<Address, u8>,
     paths: HashMap<(Address, Address, usize), Bytes>,
+    /// The live repay cap. Larger repay limits are shrunk to fit under it, so
+    /// every simulated size can actually be sent.
+    pub(crate) repay_cap_usd: Option<f64>,
     pub(crate) excluded_debts: HashSet<Address>,
     /// Try only the VAI pairs. A cache never switches between the two.
     pub(crate) vai: bool,
@@ -858,14 +861,26 @@ impl Attempt<'_> {
         snapshot: &Snapshot,
         cache: &TrialCache,
         debt: Address,
+        debt_asset: Address,
         collateral: Address,
     ) -> Result<[U256; 3]> {
         let balance = *snapshot
             .balances
             .get(&debt)
             .context("missing debt balance")?;
+        // Just under the cap, so the gate's own rounding cannot reject it.
+        let cap = match cache.repay_cap_usd {
+            Some(usd) => {
+                U256::from((usd * AAVE_USD as f64) as u128) * cache.unit(debt_asset)?
+                    / snapshot.price(debt_asset)?
+                    * U256::from(999)
+                    / U256::from(1000)
+            }
+            None => U256::MAX,
+        };
         let Some(data) = &snapshot.aave else {
-            return Ok(repay_sizes(balance * snapshot.venus_factor / WAD));
+            let limit = balance * snapshot.venus_factor / WAD;
+            return Ok(repay_sizes(limit.min(cap)));
         };
         let unit = cache.unit(debt)?;
         let price = snapshot.price(debt)?;
@@ -880,7 +895,7 @@ impl Attempt<'_> {
             unit,
             collateral_base,
         );
-        Ok(repay_sizes(limit).map(|repay| {
+        Ok(repay_sizes(limit.min(cap)).map(|repay| {
             if repay.is_zero() {
                 repay
             } else {
@@ -972,7 +987,7 @@ impl Attempt<'_> {
                 let collateral_asset =
                     asset(collateral).context("missing collateral underlying")?;
                 let pricing = snapshot.pricing(cache, debt_asset)?;
-                let sizes = self.sizes(&snapshot, cache, debt, collateral)?;
+                let sizes = self.sizes(&snapshot, cache, debt, debt_asset, collateral)?;
                 ensure!(!sizes[0].is_zero(), "zero repay limit");
                 Ok::<_, anyhow::Error>((debt_asset, collateral_asset, pricing, sizes))
             })();

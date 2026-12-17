@@ -239,6 +239,11 @@ pub(super) fn scaled_amount(
 }
 
 impl Sender {
+    /// The largest repayment this sender would broadcast; only live sends are capped.
+    pub(crate) fn repay_cap_usd(&self) -> Option<f64> {
+        self.live.is_some().then_some(self.limits.max_repay_usd)
+    }
+
     pub(crate) fn with_notifier(mut self, notifier: Notifier) -> Self {
         self.notifier = notifier;
         self

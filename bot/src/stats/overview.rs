@@ -1,6 +1,7 @@
 //! Only expose known labels, numbers and abbreviated addresses to the browser.
 use super::*;
 use crate::{send::Limits, store::Protocol};
+use rusqlite::OptionalExtension as _;
 
 #[cfg(test)]
 #[path = "overview_tests.rs"]
@@ -66,7 +67,35 @@ struct Status {
     reasons: Vec<String>,
 }
 
-fn status(h: &Health, ratio: Option<f64>, blocks: i64) -> Status {
+/// The send limits of the newest run, as (failures, daily failed gas in USD).
+fn limits(store: &Store) -> Result<(u32, f64)> {
+    let default = Limits::default();
+    let db = store.connection();
+    let raw = if db.table_exists(None, "runs")? {
+        db.query_row(
+            "SELECT config_json FROM runs ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let config: serde_json::Value = raw
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    Ok((
+        config["limits"]["max_failures"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(default.max_failures),
+        config["limits"]["daily_loss_usd"]
+            .as_f64()
+            .unwrap_or(default.daily_loss_usd),
+    ))
+}
+
+fn status(h: &Health, ratio: Option<f64>, blocks: i64, max_failures: u32) -> Status {
     let mut reasons = Vec::new();
     let age = h
         .last_recorded_ms
@@ -78,8 +107,8 @@ fn status(h: &Health, ratio: Option<f64>, blocks: i64) -> Status {
             ms.div_ceil(1000)
         ));
     }
-    if h.send.consecutive_failures >= Limits::default().max_failures {
-        reasons.push("連続失敗で送信の安全装置が停止中（初期設定の場合）".into());
+    if h.send.consecutive_failures >= max_failures {
+        reasons.push("連続失敗で送信の安全装置が停止中".into());
     }
     if h.send.stop_file {
         reasons.push("停止ファイルがあります".into());
@@ -253,7 +282,7 @@ struct Sending {
 }
 
 fn sending(store: &Store, send: SendHealth, day: &str) -> Result<Sending> {
-    let limits = Limits::default();
+    let (failure_limit, gas_limit_usd) = limits(store)?;
     let mut would_send = 0;
     let mut skips = BTreeMap::new();
     let available = store.connection().table_exists(None, "sends")?;
@@ -322,9 +351,9 @@ fn sending(store: &Store, send: SendHealth, day: &str) -> Result<Sending> {
         would_send,
         skips,
         failures: send.consecutive_failures,
-        failure_limit: limits.max_failures,
+        failure_limit,
         failed_gas_usd: send.failed_gas_usd,
-        gas_limit_usd: limits.daily_loss_usd,
+        gas_limit_usd,
         stop_file: send.stop_file,
         in_flight: send.in_flight,
     })
@@ -395,7 +424,7 @@ pub fn overview(store: &Store, now_ms: u64) -> Result<Overview> {
     }
     let data = Overview {
         now_ms,
-        status: status(&h, hour.ratio, hour.blocks),
+        status: status(&h, hour.ratio, hour.blocks, limits(store)?.0),
         hour,
         hours: hourly_at(store, 24, now_ms)?,
         borrowers: store.borrower_count(Protocol::Venus)? + store.borrower_count(Protocol::Aave)?,

@@ -582,7 +582,11 @@ pub(super) async fn run(
     let store = Store::open(db)?;
     let mut running = FuturesUnordered::new();
     let mut receipts = FuturesUnordered::new();
+    let repay_cap_usd = sender.and_then(Sender::repay_cap_usd);
     let mut caches: Vec<_> = (0..CONCURRENCY).map(|_| TrialCache::default()).collect();
+    for cache in &mut caches {
+        cache.repay_cap_usd = repay_cap_usd;
+    }
     // VAI has one slot of its own and never touches the main slots or records.
     let mut vai_running = FuturesUnordered::new();
     let mut vai_cache = Some(TrialCache::vai());
