@@ -656,6 +656,22 @@ impl Sender {
         );
         Ok(Some(status))
     }
+    /// Settle a send that timed out as `Unknown`, once its receipt appears. This only
+    /// reads the chain. Sends left over from before a restart stay with the operator.
+    pub(crate) async fn recheck(&self) -> Result<Option<Status>> {
+        if self.live.as_ref().is_none_or(|live| live.disabled) {
+            return Ok(None);
+        }
+        let unknown = Connection::open(&self.db)?
+            .query_row("SELECT id FROM sends WHERE status='Unknown'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match unknown {
+            Some(id) => self.check(id, false).await,
+            None => Ok(None),
+        }
+    }
     pub async fn settle(&self, id: i64) -> Result<Status> {
         let poll = async {
             loop {

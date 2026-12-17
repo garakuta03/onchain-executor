@@ -447,6 +447,9 @@ async fn interrupted_broadcast_requires_release_even_with_late_receipt() -> Resu
         assert_eq!(status()?, "Unknown");
         assert!(stats::health(&store, now_ms())?.send.disabled);
         assert_eq!(sender.submit(candidate(), 10).await?, Submitted::Shadow);
+        // A restart still needs the operator, even though the receipt exists.
+        assert_eq!(sender.recheck().await?, None);
+        assert_eq!(status()?, "Unknown");
     }
     assert!(store.release_send(id).is_err());
     let sender = h.open(Notifier::default()).await?;
@@ -463,6 +466,32 @@ async fn interrupted_broadcast_requires_release_even_with_late_receipt() -> Resu
     let _sender = h.open(Notifier::default()).await?;
     assert_eq!(status()?, "Reverted");
     assert!(!stats::health(&store, now_ms())?.send.disabled);
+    assert_eq!(h.rpc.lock().unwrap().broadcasts, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_send_resolves_from_a_late_receipt_while_running() -> Result<()> {
+    let h = Harness::new("recheck");
+    arm(&h.dir)?;
+    let sender = h.open(Notifier::default()).await?;
+    let Submitted::Sent { id, .. } = sender.submit(candidate(), 10).await? else {
+        panic!("not sent")
+    };
+    let store = Store::open(h.db())?;
+    let reverted = json!({"status":"0x0","gasUsed":"0x1234"});
+    h.rpc.lock().unwrap().receipt = reverted;
+    // A pending send belongs to `settle`.
+    assert_eq!(sender.recheck().await?, None);
+    h.rpc.lock().unwrap().receipt = Value::Null;
+    records::unknown(store.connection(), &sender.logger, id)?;
+    h.rpc.lock().unwrap().nonce = 1;
+    assert_eq!(sender.recheck().await?, None);
+    assert!(store.unresolved_send()?.is_some());
+    h.rpc.lock().unwrap().receipt = json!({"status":"0x0","gasUsed":"0x1234"});
+    assert_eq!(sender.recheck().await?, Some(Status::Reverted));
+    assert!(store.unresolved_send()?.is_none());
+    assert_eq!(sender.recheck().await?, None);
     assert_eq!(h.rpc.lock().unwrap().broadcasts, 1);
     Ok(())
 }
