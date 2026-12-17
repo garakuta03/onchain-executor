@@ -9,3 +9,4 @@ verification/discovery/state/
 .superpowers/
 state/
 bot/target/
+__pycache__/
