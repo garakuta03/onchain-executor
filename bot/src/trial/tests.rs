@@ -655,6 +655,26 @@ async fn automatic_aave_sizes_paths_and_warm_requests() {
     automatic(Protocol::Aave, [4000, 2000, 1000], &[4200]).await;
 }
 
+// The fixture prices the debt at $1 with no decimals, so base units are dollars.
+#[tokio::test]
+async fn repay_cap_shrinks_the_sizes_without_adding_simulations() {
+    for (protocol, cap, expected) in [
+        (Protocol::Venus, 1500., [1498, 749, 374]),
+        (Protocol::Aave, 1500., [1498, 749, 374]),
+        (Protocol::Venus, 5000., [2000, 1000, 500]),
+        (Protocol::Aave, 5000., [4000, 2000, 1000]),
+    ] {
+        let mut fixture = QuoteFixture::new(Trace::default());
+        fixture.account = automatic_account(protocol);
+        fixture.cache.repay_cap_usd = Some(cap);
+        let records = fixture.trial(100).await;
+        assert_eq!(
+            records.iter().map(|r| r.repay).collect::<Vec<_>>(),
+            expected.map(U256::from)
+        );
+    }
+}
+
 #[tokio::test]
 async fn automatic_midblock_reads_current_reserve_debt() {
     let trace = std::sync::Arc::new(std::sync::Mutex::new(Trace::default()));
